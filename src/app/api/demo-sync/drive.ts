@@ -66,7 +66,7 @@ export function parseFolder(html: string, source: Source, maxBytes: number): Dem
     if (row[14][0][1] !== source.owner || size < 1 || size > maxBytes) continue;
     const title = master?.title ?? name.trim().replace(/\.mp3$/i, "").trim()
       .replace(/\s+mit vocals?$/i, "").normalize("NFC");
-    if (!title || title.length > 160 || /[\p{Cc}\p{Cf}<>]/u.test(title)) continue;
+    if (!songKey(title) || title.length > 160 || /[\p{Cc}\p{Cf}<>]/u.test(title)) continue;
     demos.push({ id, title, size, created, modified, expectedHash: master?.expectedHash });
   }
   return demos.sort((a, b) => Number(!!b.expectedHash) - Number(!!a.expectedHash)
@@ -105,4 +105,23 @@ export async function download(demo: Demo) {
 export function songKey(name: string) {
   return name.toLowerCase().replace(/ı/g, "i").normalize("NFD")
     .replace(/\p{M}/gu, "").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+}
+
+// Limit network work per invocation. Rotate larger queues so even several
+// permanently broken files cannot starve the rest. Leave failures unmarked.
+export async function processBatch(
+  pending: Demo[],
+  processOne: (demo: Demo) => Promise<void>,
+  hour = Math.floor(Date.now() / 3600000),
+) {
+  const offset = pending.length > 3 ? (hour * 3) % pending.length : 0;
+  let failed = false;
+  for (const demo of pending.slice(offset).concat(pending.slice(0, offset)).slice(0, 3)) {
+    try {
+      await processOne(demo);
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed) throw Error("Incomplete demo import");
 }

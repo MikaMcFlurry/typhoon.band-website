@@ -1,7 +1,7 @@
 import { revalidatePublicHome } from "@/lib/admin/revalidate";
 import { getAdminSupabase, type AdminSupabase } from "@/lib/supabase/admin";
 import { AUDIO_MAX_BYTES } from "@/lib/validation/upload";
-import { digest, download, listDemos, songKey, sourceFor } from "./drive";
+import { digest, download, listDemos, processBatch, songKey, sourceFor } from "./drive";
 
 export const maxDuration = 90;
 
@@ -17,11 +17,11 @@ async function sync(db: AdminSupabase, source: NonNullable<ReturnType<typeof sou
   if (receipts.error || receipts.data.length >= 1000) throw Error("Receipt read failed");
   const done = new Set(receipts.data.map((r) => r.key));
   const hashes = new Set(receipts.data.map((r) => r.value));
-  const pending = demos.filter((d) => !done.has(keyFor(d.id))).slice(0, 3);
+  const pending = demos.filter((d) => !done.has(keyFor(d.id)));
   if (!pending.length) return 0;
 
   let added = 0;
-  for (const demo of pending) {
+  await processBatch(pending, async (demo) => {
     const slug = songKey(demo.title).slice(0, 80);
     if (!slug) throw Error("Missing slug");
     const rows = await db.from("songs").select("title,slug,sort_order,audio_url");
@@ -61,7 +61,7 @@ async function sync(db: AdminSupabase, source: NonNullable<ReturnType<typeof sou
     });
     if (receipt.error) throw Error("Receipt write failed");
     hashes.add(hash);
-  }
+  });
   return added;
 }
 

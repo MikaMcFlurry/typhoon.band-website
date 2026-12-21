@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseFolder, songKey, sourceFor, download } from "../src/app/api/demo-sync/drive.ts";
+import { parseFolder, processBatch, songKey, sourceFor, download } from "../src/app/api/demo-sync/drive.ts";
 
 const source = { folder: "folder", owner: "owner" };
 const row = ["exampleDriveFileId01", ["folder"], "  Yeni Şarkı mit vocal.mp3 ", "audio/mpeg",
@@ -23,7 +23,7 @@ test("new named and extensionless MP3s, Turkish spelling and stable keys", () =>
 });
 test("exclude earlier tracks, foreign uploaders, other formats and invalid sizes", () => {
   for (const changes of [{9: Date.UTC(2026, 9)}, {14: [[1, "other"]]}, {3: "text/html"},
-    {13: 0}, {13: 101}, {2: "<markup>"}, {2: " " }]) assert.deepEqual(parse(changes), []);
+    {13: 0}, {13: 101}, {2: "<markup>"}, {2: "🎸.mp3"}, {2: " " }]) assert.deepEqual(parse(changes), []);
   assert.equal(parse({13: 99}).length, 1);
   assert.equal(parse({13: 100}).length, 1);
 });
@@ -38,4 +38,21 @@ test("reject a non-MP3 served with an audio MIME type", async (t) => {
   t.mock.method(global, "fetch", async () => new Response(new Uint8Array(100),
     { headers: { "content-type": "audio/mpeg", "content-length": "100" } }));
   await assert.rejects(download(parse()[0]), /Invalid MP3/);
+});
+
+test("failed downloads do not block later files and still fail the run", async () => {
+  const files = [1, 2, 3, 4, 5].map(id => ({ id }));
+  const imported = [];
+  const run = hour => processBatch(files, async ({ id }) => {
+    if (id <= 3) throw Error("unavailable");
+    imported.push(id);
+  }, hour);
+  await assert.rejects(run(0), /Incomplete/);
+  await assert.rejects(run(1), /Incomplete/);
+  assert.deepEqual(imported, [4, 5]);
+  await assert.rejects(processBatch(files.slice(2), async ({ id }) => {
+    if (id === 3) throw Error("bad file");
+    imported.push(id);
+  }), /Incomplete/);
+  assert.deepEqual(imported, [4, 5, 4, 5]);
 });

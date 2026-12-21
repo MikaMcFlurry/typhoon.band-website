@@ -79,8 +79,8 @@ function Row({
         </span>
         <span className="mono text-right text-[rgba(18,17,16,0.72)]">
           {isCurrent && position > 0 ? (
-            <span className="block min-[420px]:inline">
-              {formatTime(position)}<span className="max-[419px]:sr-only"> / </span>
+            <span className="block xs:inline">
+              {formatTime(position)}<span className="sr-only xs:not-sr-only"> / </span>
             </span>
           ) : null}
           {shownDuration ? formatTime(shownDuration) : "–:––"}
