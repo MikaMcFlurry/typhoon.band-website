@@ -63,7 +63,7 @@ function Row({
         </span>
         <span className="min-w-0">
           <span
-            className={`block font-stage [overflow-wrap:normal] text-[1.625rem] font-extrabold uppercase leading-[1.02] sm:text-[1.875rem] lg:text-[1.625rem] ${
+            className={`block font-stage [overflow-wrap:anywhere] text-[1.625rem] font-extrabold uppercase leading-[1.02] sm:text-[1.875rem] lg:text-[1.625rem] ${
               isCurrent ? "" : "group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4"
             }`}
           >
@@ -78,7 +78,11 @@ function Row({
           ) : null}
         </span>
         <span className="mono text-right text-[rgba(18,17,16,0.72)]">
-          {isCurrent && position > 0 ? `${formatTime(position)} / ` : ""}
+          {isCurrent && position > 0 ? (
+            <span className="block min-[420px]:inline">
+              {formatTime(position)}<span className="max-[419px]:sr-only"> / </span>
+            </span>
+          ) : null}
           {shownDuration ? formatTime(shownDuration) : "–:––"}
         </span>
         {/* Accessible name = the visible row text plus the action, so the

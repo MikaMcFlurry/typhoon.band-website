@@ -525,3 +525,28 @@ backup.
 - Real external embeds (always behind `ExternalMediaGate`).
 - Shop/tickets phase.
 - Monitoring and generated Supabase types.
+
+### Drive demo import
+
+The GitHub workflow **Import new demos** calls the production-only POST
+endpoint hourly at minute 23 UTC. Run it manually on main to retry. It needs
+only the Actions secret `DEMO_SYNC_KEY`. No admin login or Supabase key goes
+to GitHub. To rotate the key, join 32 random bytes in hex, the Drive folder
+ID and the owner ID with dots, then replace the SHA-256 digest in
+`src/app/api/demo-sync/drive.ts` and update the secret. Never commit the key.
+
+Only put release-ready, public MP3s (up to 50 MiB) directly in this folder.
+Only uploads by the original owner are eligible. The file name becomes the
+title after trimming an optional .mp3 and trailing “mit vocal”. The two
+December masters are pinned by digest. Other pre-cutover files are excluded.
+The importer appends up to three tracks per run, keeping existing songs,
+featured flags and custom sorting. A private site_settings receipt per
+Drive file prevents reimport after admin changes. Use Admin → Music for
+replacements, removal, title conflicts or rollback. Disable the workflow
+to pause imports. Removing a Drive file does not remove a published song.
+
+The public folder listing is unofficial. Check Actions failures for changes
+to its format, restricted downloads or large listings (guard at 50 entries).
+GitHub may suspend scheduled jobs after 60 days without repo activity.
+Re-enable the workflow in Actions if needed. Run parser checks with
+`node --test tests/demo-sync.test.mjs` on Node 24.

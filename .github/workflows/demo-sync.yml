@@ -1,0 +1,25 @@
+name: Import new demos
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: production-demo-import
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'MikaMcFlurry/typhoon.band-website' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the band's demo folder
+        env:
+          SYNC_KEY: ${{ secrets.DEMO_SYNC_KEY }}
+        run: |
+          test -n "$SYNC_KEY"
+          curl --silent --show-error --fail-with-body --max-time 120 \
+            -X POST -H "Authorization: Bearer $SYNC_KEY" \
+            https://www.typhoon.band/api/demo-sync
