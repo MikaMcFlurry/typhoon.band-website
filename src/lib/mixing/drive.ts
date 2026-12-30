@@ -9,10 +9,39 @@ import type { AudioChunk, Source, SourceItem, SourceListing } from "./types.ts";
 const ID_RE = /^[\w-]{10,100}$/;
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 
+const JS_ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v", "\n": "", "\r": "" };
+
+/**
+ * Undo the escapes of a single-quoted JavaScript string in one pass. Drive
+ * writes the listing as such a string: brackets and quotes as \xNN, and the
+ * listing's own JSON escapes with a doubled backslash ("\\u0026" for "&",
+ * "\\\x22" for a quote inside a name). Decoding only \xNN would leave those
+ * as literal text, so a folder named "Mixing & Mastering" would not match.
+ */
+export function unescapeJsString(s: string): string {
+  return s.replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|([\s\S]))/g, (_, hex?: string, uni?: string, ch?: string) =>
+    hex ? String.fromCharCode(parseInt(hex, 16)) : uni ? String.fromCharCode(parseInt(uni, 16)) : (JS_ESCAPES[ch!] ?? ch!),
+  );
+}
+
+/** The raw (still escaped) listing string, up to its closing quote. */
+function listingLiteral(html: string): string | null {
+  const marker = "_DRIVE_ivd'] = '";
+  const start = html.indexOf(marker);
+  if (start < 0) return null;
+  const from = start + marker.length;
+  for (let i = from; i < html.length; i++) {
+    const c = html[i];
+    if (c === "\\") i++;
+    else if (c === "'") return html.slice(from, i);
+  }
+  return null;
+}
+
 export function decodeListing(html: string, folderId: string): SourceListing {
-  const match = html.match(/_DRIVE_ivd'\] = '([^']*)';/);
-  if (!match) throw Error("Drive listing unavailable");
-  const raw = match[1].replace(/\\x([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  const literal = listingLiteral(html);
+  if (literal === null) throw Error("Drive listing unavailable");
+  const raw = unescapeJsString(literal);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw || "[[],null]");

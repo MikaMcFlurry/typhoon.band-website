@@ -29,7 +29,22 @@ export async function POST(req: Request) {
       complete: result.catalog.complete,
       warnings: result.catalog.warnings,
     });
-  } catch {
-    return fail(502, "Abgleich fehlgeschlagen. Der bisherige Stand bleibt erhalten.");
+  } catch (error) {
+    // Logs and the admin see only a coarse cause, never ids or file names.
+    const cause = syncFailure(error);
+    console.error("mixing sync failed:", cause.log);
+    return fail(502, `${cause.text} Der bisherige Stand bleibt erhalten.`);
   }
+}
+
+function syncFailure(error: unknown): { log: string; text: string } {
+  const message = error instanceof Error ? error.message : "";
+  if (/Mixing & Mastering/.test(message)) {
+    return { log: "folder-missing", text: "Im freigegebenen Drive-Ordner fehlt der Ordner „Mixing & Mastering“." };
+  }
+  if (/^Drive |^Invalid folder id$/.test(message) || (error instanceof Error && error.name === "TimeoutError")) {
+    return { log: "drive", text: "Der Drive-Ordner ist gerade nicht lesbar." };
+  }
+  if (/^Storage /.test(message)) return { log: "storage", text: "Der Speicher ist gerade nicht erreichbar." };
+  return { log: error instanceof Error ? error.name : "unknown", text: "Abgleich fehlgeschlagen." };
 }

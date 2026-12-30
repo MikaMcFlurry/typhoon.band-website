@@ -123,6 +123,12 @@ Each sync adds new folders and files in the admin view, hidden. Admins can re-re
 folder at any time with "Ordner neu einlesen". An automatic re-read also runs when an
 admin opens the page and the last import is older than 15 minutes.
 
+The folder listing comes from the Drive folder page, where it is a JavaScript string
+holding JSON. All of its escapes are undone (`\xNN`, doubled backslashes, the JSON's own
+`\u0026` for `&`), so names like "Mixing & Mastering" match. If a sync fails, the admin
+sees a coarse cause (folder missing, Drive not readable, storage not reachable) and the
+server log gets the same class, never an id or a file name.
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,

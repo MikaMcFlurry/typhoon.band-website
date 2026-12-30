@@ -1,5 +1,6 @@
 // Unit tests for the private mix review (/mixing). Run: node --test tests/
-// Uses only the placeholder source and in-memory / temp-dir stores.
+// Uses the placeholder source, made-up Drive listing pages and in-memory /
+// temp-dir stores; no network.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 import { importCatalog, sanitizeInfo, parseIndex, idLike } from "../src/lib/mixing/importer.ts";
+import { decodeListing, unescapeJsString } from "../src/lib/mixing/drive.ts";
 import { PlaceholderSource, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
 import { MemoryStore, FileStore, putJSON, getJSON } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
@@ -82,6 +84,62 @@ test("import reads only Mixing & Mastering, skips raw data and WAVs", async () =
   assert.deepEqual(cat.songs.map((s) => s.code), ["01", "02", "03"]);
   assert.equal(cat.complete, true);
   assert.ok(cat.indexStand, "Hörindex stand parsed");
+});
+
+// The Drive folder page embeds its listing as a single-quoted JavaScript
+// string holding JSON: the JSON escapes "&", "<", ">", "=" as \u0026 and
+// so on, and the JS string doubles every backslash and writes quotes and
+// brackets as \xNN.
+function drivePage(folderId, items) {
+  const rows = items.map(([id, name, mime, size = 0]) => {
+    const row = [id, [folderId], name, mime];
+    row[10] = Date.UTC(2026, 0, 2);
+    row[13] = size;
+    return row;
+  });
+  const json = JSON.stringify([rows, null]).replace(/[&<>=]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const literal = json
+    .replaceAll("\\", "\\\\")
+    .replace(/["'[\]]/g, (c) => "\\x" + c.charCodeAt(0).toString(16));
+  return `<script>window['_DRIVE_ivd'] = '${literal}';if (window['_DRIVE_ivdc']) {}</script>`;
+}
+
+test("Drive listings decode names with &, quotes and backslashes", async () => {
+  const FOLDER = "application/vnd.google-apps.folder";
+  const names = ["Mixing & Mastering", 'Probe "laut" <1>', "Kurt's Mix = gut", "Pfad\\Teil", "Grün – Ölfass"];
+  const page = drivePage("rootFolder01", names.map((n, i) => [`exampleItem${i}xyz`, n, FOLDER]));
+  const listing = decodeListing(page, "rootFolder01");
+  assert.deepEqual(listing.items.map((i) => i.name), names);
+  assert.equal(listing.complete, true);
+  assert.equal(unescapeJsString("a\\x26b\\\\u0026c\\'d"), "a&b\\u0026c'd");
+
+  // The importer finds the "Mixing & Mastering" folder through such a page.
+  const pages = {
+    rootFolder01: [["mmFolder0001", "Mixing & Mastering", FOLDER], ["rawFolder001", "Rohdaten – Probe", FOLDER]],
+    mmFolder0001: [["songFolder01", "01 – Probe & Test", FOLDER]],
+    songFolder01: [["verFolder001", "V01 – Erste \"Fassung\"", FOLDER]],
+    verFolder001: [["mp3File00001", "Probe-V01-Master.mp3", "audio/mpeg", 1000]],
+  };
+  const listed = [];
+  const source = {
+    kind: "drive",
+    listFolder: async (id) => {
+      listed.push(id);
+      return decodeListing(drivePage(id, pages[id] ?? []), id);
+    },
+    fetchText: async () => "",
+    fetchAudio: async () => {
+      throw Error("no audio in this test");
+    },
+  };
+  const { catalog: cat } = await importCatalog(source, "rootFolder01", ID_KEY, null, Date.UTC(2026, 11, 30));
+  assert.ok(!listed.includes("rawFolder001"), "raw-data folder must never be listed");
+  assert.equal(cat.songs.length, 1);
+  assert.equal(cat.songs[0].label, "Probe & Test");
+  const [entry] = allEntries(cat).map((x) => x.entry);
+  assert.equal(entry.label, 'Erste "Fassung"');
+  assert.equal(entry.files.length, 1);
+  assert.ok(entry.main);
 });
 
 test("versions, candidate, comparison, takes and current markers", async () => {
