@@ -112,34 +112,67 @@ test("Drive listings decode names with &, quotes and backslashes", async () => {
   assert.deepEqual(listing.items.map((i) => i.name), names);
   assert.equal(listing.complete, true);
   assert.equal(unescapeJsString("a\\x26b\\\\u0026c\\'d"), "a&b\\u0026c'd");
+  // Line continuations (LF, CRLF, U+2028/2029) vanish; broken escapes are refused.
+  assert.equal(unescapeJsString("a\\\nb\\\r\nc\\\u2028d\\\u2029e"), "abcde");
+  for (const bad of ["a\\xZZ", "a\\x4", "a\\u12", "a\\u12G4", "a\\1"]) {
+    assert.throws(() => unescapeJsString(bad), /Drive listing unreadable/, bad);
+  }
+  assert.throws(() => decodeListing("window['_DRIVE_ivd'] = '\\x5b\\xZZ';", "rootFolder01"), /Drive listing unreadable/);
 
-  // The importer finds the "Mixing & Mastering" folder through such a page.
+  // The importer finds the "Mixing & Mastering" folder through such a page,
+  // reads known listening subfolders and never lists raw-data folders.
   const pages = {
     rootFolder01: [["mmFolder0001", "Mixing & Mastering", FOLDER], ["rawFolder001", "Rohdaten – Probe", FOLDER]],
     mmFolder0001: [["songFolder01", "01 – Probe & Test", FOLDER]],
     songFolder01: [["verFolder001", "V01 – Erste \"Fassung\"", FOLDER]],
-    verFolder001: [["mp3File00001", "Probe-V01-Master.mp3", "audio/mpeg", 1000]],
+    verFolder001: [
+      ["mp3File00001", "Probe-V01-Master.mp3", "audio/mpeg", 1000],
+      ["cmpFolder001", "Vergleich", FOLDER],
+      ["rawSubFold01", "Rohdaten", FOLDER],
+    ],
+    cmpFolder001: [["mp3File00002", "Probe-V01-Vergleich.mp3", "audio/mpeg", 1000]],
+    rawSubFold01: [["mp3File00003", "Rohspur.mp3", "audio/mpeg", 1000]],
   };
   const listed = [];
-  const source = {
+  const sourceFor = (tree) => ({
     kind: "drive",
     listFolder: async (id) => {
       listed.push(id);
-      return decodeListing(drivePage(id, pages[id] ?? []), id);
+      return decodeListing(drivePage(id, tree[id] ?? []), id);
     },
-    fetchText: async () => "",
+    fetchText: async (id) => {
+      listed.push("read:" + id);
+      return "";
+    },
     fetchAudio: async () => {
       throw Error("no audio in this test");
     },
-  };
-  const { catalog: cat } = await importCatalog(source, "rootFolder01", ID_KEY, null, Date.UTC(2026, 11, 30));
+  });
+  const { catalog: cat } = await importCatalog(sourceFor(pages), "rootFolder01", ID_KEY, null, Date.UTC(2026, 11, 30));
   assert.ok(!listed.includes("rawFolder001"), "raw-data folder must never be listed");
+  assert.ok(!listed.includes("rawSubFold01"), "raw-data subfolder must never be listed");
+  assert.ok(listed.includes("cmpFolder001"), "comparison subfolder is read");
   assert.equal(cat.songs.length, 1);
   assert.equal(cat.songs[0].label, "Probe & Test");
   const [entry] = allEntries(cat).map((x) => x.entry);
   assert.equal(entry.label, 'Erste "Fassung"');
-  assert.equal(entry.files.length, 1);
-  assert.ok(entry.main);
+  assert.deepEqual(entry.files.map((f) => f.name).sort(), ["Probe-V01-Master.mp3", "Probe-V01-Vergleich.mp3"]);
+  assert.ok(entry.main && entry.compare);
+  assert.ok(cat.warnings.some((w) => w.startsWith("Unbekannter Unterordner übersprungen")));
+
+  // Without "Mixing & Mastering" nothing is imported: numbered folders, loose
+  // files and an index next to the raw data are never taken instead.
+  listed.length = 0;
+  const noMm = {
+    rootFolder02: [
+      ["rawSong0001", "01 – Rohaufnahme", FOLDER],
+      ["rawMp300001", "Probe-Spur.mp3", "audio/mpeg", 1000],
+      ["rootIndex01", "Typhoon-Hörindex-2026-01-02.md", "text/markdown", 100],
+    ],
+    rawSong0001: [["rawVersion1", "V01 – Roh", FOLDER]],
+  };
+  await assert.rejects(importCatalog(sourceFor(noMm), "rootFolder02", ID_KEY, null), /Mixing & Mastering/);
+  assert.deepEqual(listed, ["rootFolder02"]);
 });
 
 test("versions, candidate, comparison, takes and current markers", async () => {
