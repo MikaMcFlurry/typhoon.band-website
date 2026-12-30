@@ -4,7 +4,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 import { readServerEnv } from "@/lib/env";
 import { token } from "./crypto.ts";
-import { checkKey, type ListEntry, type Store } from "./store.ts";
+import { checkKey, type ListEntry, type ListOptions, type Store } from "./store.ts";
 
 // Private Supabase Storage bucket used as a server-only document store for
 // the mix review area. The bucket is created non-public and gets NO storage
@@ -85,8 +85,20 @@ export class SupabaseStore implements Store {
     if (error) throw Error("Storage delete failed");
   }
 
-  async list(prefix: string) {
+  async list(prefix: string, opts?: ListOptions) {
     const out: ListEntry[] = [];
+    if (opts?.newest) {
+      // One request for the last N names (+1 for a possible placeholder entry).
+      const { data, error } = await storage()
+        .from(MIX_BUCKET)
+        .list(checkKey(prefix), { limit: opts.newest + 1, offset: 0, sortBy: { column: "name", order: "desc" } });
+      if (error) throw Error("Storage list failed");
+      for (const item of data ?? []) {
+        if (item.name === ".emptyFolderPlaceholder") continue;
+        out.push({ name: item.name, dir: item.id === null });
+      }
+      return out.slice(0, opts.newest).reverse();
+    }
     // Page until the listing is exhausted; never return a silently cut list.
     for (let offset = 0; ; offset += 1000) {
       if (offset >= 500_000) throw Error("Storage list too long");

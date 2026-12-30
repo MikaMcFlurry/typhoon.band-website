@@ -8,6 +8,8 @@ import { randomBytes } from "node:crypto";
 // server only (hashes, opaque ids) and validated here again.
 
 export type ListEntry = { name: string; dir: boolean };
+/** newest: only the last N entries by name (sorted by name either way). */
+export type ListOptions = { newest?: number };
 
 export interface Store {
   readonly kind: "supabase" | "file" | "memory";
@@ -15,7 +17,11 @@ export interface Store {
   /** ifAbsent: create only; returns false when the key already exists. */
   put(key: string, data: string | Uint8Array, opts?: { ifAbsent?: boolean }): Promise<boolean>;
   del(keys: string[]): Promise<void>;
-  list(prefix: string): Promise<ListEntry[]>;
+  list(prefix: string, opts?: ListOptions): Promise<ListEntry[]>;
+}
+
+function lastOf(entries: ListEntry[], opts?: ListOptions) {
+  return opts?.newest ? entries.slice(-opts.newest) : entries;
 }
 
 const KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*(\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/;
@@ -39,14 +45,26 @@ export function putJSON(store: Store, key: string, value: unknown, opts?: { ifAb
   return store.put(key, JSON.stringify(value), opts);
 }
 
-/** Delete every file below a prefix (one level of folders deep is enough here). */
-export async function delTree(store: Store, prefix: string, depth = 3): Promise<number> {
+/**
+ * Delete every file below a prefix (one level of folders deep is enough here).
+ * Stops when the clock passes `until`; the rest is left for a later run.
+ */
+export async function delTree(store: Store, prefix: string, depth = 3, until = Infinity): Promise<number> {
+  if (Date.now() > until) return 0;
   const entries = await store.list(prefix);
   const files = entries.filter((e) => !e.dir).map((e) => prefix + "/" + e.name);
-  let count = files.length;
-  for (let i = 0; i < files.length; i += 500) await store.del(files.slice(i, i + 500));
+  let count = 0;
+  for (let i = 0; i < files.length; i += 500) {
+    if (Date.now() > until) return count;
+    const batch = files.slice(i, i + 500);
+    await store.del(batch);
+    count += batch.length;
+  }
   if (depth > 0) {
-    for (const e of entries.filter((x) => x.dir)) count += await delTree(store, prefix + "/" + e.name, depth - 1);
+    for (const e of entries.filter((x) => x.dir)) {
+      if (Date.now() > until) break;
+      count += await delTree(store, prefix + "/" + e.name, depth - 1, until);
+    }
   }
   return count;
 }
@@ -67,7 +85,7 @@ export class MemoryStore implements Store {
   async del(keys: string[]) {
     for (const k of keys) this.data.delete(checkKey(k));
   }
-  async list(prefix: string) {
+  async list(prefix: string, opts?: ListOptions) {
     const base = checkKey(prefix) + "/";
     const out = new Map<string, boolean>();
     for (const key of this.data.keys()) {
@@ -76,7 +94,7 @@ export class MemoryStore implements Store {
       const slash = rest.indexOf("/");
       out.set(slash === -1 ? rest : rest.slice(0, slash), slash !== -1);
     }
-    return [...out].map(([name, dir]) => ({ name, dir })).sort((a, b) => a.name.localeCompare(b.name));
+    return lastOf([...out].map(([name, dir]) => ({ name, dir })).sort((a, b) => a.name.localeCompare(b.name)), opts);
   }
 }
 
@@ -120,13 +138,16 @@ export class FileStore implements Store {
   async del(keys: string[]) {
     for (const k of keys) await rm(this.path(k), { force: true });
   }
-  async list(prefix: string) {
+  async list(prefix: string, opts?: ListOptions) {
     try {
       const items = await readdir(join(this.path(prefix)), { withFileTypes: true });
-      return items
-        .filter((d) => !d.name.endsWith(".tmp"))
-        .map((d) => ({ name: d.name, dir: d.isDirectory() }))
-        .sort((a, b) => a.name.localeCompare(b.name));
+      return lastOf(
+        items
+          .filter((d) => !d.name.endsWith(".tmp"))
+          .map((d) => ({ name: d.name, dir: d.isDirectory() }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+        opts,
+      );
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw e;

@@ -342,6 +342,20 @@ test("band sessions are capped; stale ones are pruned first", async () => {
   assert.equal((await store.list("sess/b")).length, 0, "housekeeping prunes them too");
 });
 
+test("housekeeping removes old markers within its time budget", async () => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  const old = Math.floor(now / (15 * 60_000)) - 6;
+  for (let i = 0; i < 30; i++) await putJSON(store, `rl/${old}/k${i}/1-x.json`, {});
+  for (let i = 0; i < 30; i++) await putJSON(store, `rl/${old}/fail/${i}-x.json`, {});
+  await putJSON(store, `rl/${old + 6}/fail/${now}-x.json`, {});
+  await housekeeping(store, now, -1);
+  assert.equal((await store.list(`rl/${old}`)).length, 31, "an exhausted budget leaves the rest for the next run");
+  await housekeeping(store, now);
+  assert.equal((await store.list(`rl/${old}`)).length, 0, "old window removed");
+  assert.equal((await store.list(`rl/${old + 6}/fail`)).length, 1, "current window kept");
+});
+
 test("names and login rate limit", async () => {
   assert.equal(cleanName("  Jonas  "), "Jonas");
   assert.equal(cleanName("Ö"), null);
@@ -383,8 +397,33 @@ test("login attempts count before the check, also in parallel", async () => {
   assert.equal((await startAttempt(store, "2001:db8:7:8::1", now + 300)).wait, 0, "other /64 is free");
 });
 
+test("listing only the newest entries keeps name order", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mix-newest-"));
+  try {
+    for (const store of [new MemoryStore(), new FileStore(dir)]) {
+      const names = [1798000000005, 1798000000001, 1798000000300, 1798000000020].map((t) => `${t}-x.json`);
+      for (const n of names) await putJSON(store, `rl/1/fail/${n}`, {});
+      const newest = (await store.list("rl/1/fail", { newest: 2 })).map((e) => e.name);
+      assert.deepEqual(newest, ["1798000000020-x.json", "1798000000300-x.json"], store.kind);
+      assert.equal((await store.list("rl/1/fail")).length, 4, `${store.kind}: without the option every entry`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Remembers the longest listing of a global failure folder.
+class ListCountingStore extends MemoryStore {
+  longestFail = 0;
+  async list(prefix, opts) {
+    const out = await super.list(prefix, opts);
+    if (prefix.endsWith("/fail")) this.longestFail = Math.max(this.longestFail, out.length);
+    return out;
+  }
+}
+
 test("global failure cap bounds distributed guessing", async () => {
-  const store = new MemoryStore();
+  const store = new ListCountingStore();
   const now = Date.now();
   for (let i = 0; i < 200; i++) {
     const a = await startAttempt(store, `10.0.${Math.floor(i / 250)}.${i % 250}`, now + i);
@@ -405,18 +444,27 @@ test("global failure cap bounds distributed guessing", async () => {
   const admin = await startAttempt(store, "192.0.2.7", now + 304, { global: false });
   assert.equal(admin.wait, 0, "password change is not stopped by the global cap");
   await admin.release();
-  // Past the cap failures are not recorded globally any more, so a flood from
-  // many addresses cannot grow the list every login reads …
+  // The flood goes on ten minutes later from 300 new addresses: each gets its
+  // one try, and every failure is recorded …
+  const later = now + 10 * 60_000;
   for (let i = 0; i < 300; i++) {
-    const a = await startAttempt(store, `172.16.${Math.floor(i / 250)}.${i % 250}`, now + 400 + i);
+    const a = await startAttempt(store, `172.16.${Math.floor(i / 250)}.${i % 250}`, later + i);
     assert.equal(a.wait, 0, "each fresh address still gets its one try");
     await a.fail();
   }
+  // … but a login reads only the newest 200 of them.
+  assert.ok(store.longestFail <= 200, `a login reads at most 200 failures, read ${store.longestFail}`);
   let recorded = 0;
   for (const d of await store.list("rl")) if (d.dir) recorded += (await store.list(`rl/${d.name}/fail`)).filter((e) => !e.dir).length;
-  assert.equal(recorded, 200, "global failures stop being recorded at the cap");
-  // … and the cap still holds for them.
-  assert.ok((await startAttempt(store, "172.16.0.1", now + 800)).wait >= 60, "address with a failed try stays blocked");
+  assert.equal(recorded, 501, "every failure is recorded");
+  // When the first 200 have left the window, the 300 later ones keep the cap:
+  // a fresh address gets one try and is blocked after a failure.
+  const after = now + 15 * 60_000 + 1000;
+  const fresh2 = await startAttempt(store, "198.51.100.9", after);
+  assert.equal(fresh2.wait, 0, "fresh address may try once");
+  await fresh2.fail();
+  assert.ok((await startAttempt(store, "198.51.100.9", after + 1)).wait >= 60, "cap still holds while the flood goes on");
+  assert.ok((await startAttempt(store, "172.16.0.1", after + 2)).wait >= 60, "flooding address stays blocked");
 });
 
 test("IPv6 addresses are limited per /64", () => {
@@ -530,9 +578,9 @@ test("feedback order is deterministic within one millisecond", async () => {
 const pause = () => new Promise((r) => setTimeout(r, Math.random() * 2));
 class SlowStore extends MemoryStore {
   landed = [];
-  async list(prefix) {
+  async list(prefix, opts) {
     await pause();
-    return super.list(prefix);
+    return super.list(prefix, opts);
   }
   async get(key) {
     await pause();

@@ -60,15 +60,17 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   failures per IPv4 address or IPv6 /64 in 15 minutes. Each attempt is counted *before*
   the password is checked, so parallel requests count too; a successful one is removed.
   After 200 failures across all addresses in 15 minutes, an address only gets one try
-  (and none after a failure) until the window passes. Failures past that point count only
-  for their own address, so the list every login reads stays small during a flood. A
-  distributed attack then gets one guess per address, while the band and Mika can still
-  sign in from their own devices;
+  (and none after a failure) until the window passes. Every failure is recorded, so the
+  cap holds as long as a flood goes on; a login reads only the newest 200 of them, so a
+  flood from many addresses does not slow logins down. A distributed attack then gets one
+  guess per address, while the band and Mika can still sign in from their own devices;
   existing sessions keep working, and a signed-in admin can still change passwords
   (only the per-address limit applies there). Feedback writes
   are limited to 30 per minute per session and 90 per minute per address; like login
   attempts they are counted before the write, so parallel requests never pass. All counters
-  live in the private store, so they hold across serverless instances. Store reads use a
+  live in the private store, so they hold across serverless instances. Old counter files
+  are removed after each admin sync, within a 20-second budget; what is left goes on the
+  next sync. Store reads use a
   fresh cache nonce, so a revoked share or ended session is never served from a cache.
 - **Passwords.** Changing either password requires the current admin password. A new
   band password ends all band sessions; a new admin password ends all admin sessions.

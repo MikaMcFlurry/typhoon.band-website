@@ -198,12 +198,13 @@ export default function SongPanel({
   const [notes, setNotes] = useState<ClientNote[]>([]);
   const [ratings, setRatings] = useState<ClientRatings>({});
   const [fbError, setFbError] = useState<string | null>(null);
-  const loadFeedback = useCallback(async () => {
+  // keepError: reading back after a failed write keeps that error visible.
+  const loadFeedback = useCallback(async (keepError = false) => {
     try {
       const data = await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${song.id}`);
       setNotes(data.notes);
       setRatings(data.ratings);
-      setFbError(null);
+      if (!keepError) setFbError(null);
     } catch (e) {
       setFbError(e instanceof Error ? e.message : "Feedback nicht ladbar.");
     }
@@ -229,7 +230,7 @@ export default function SongPanel({
       } catch (e) {
         setFbError(e instanceof Error ? e.message : "Nicht gespeichert.");
         // Show what is really stored once no later tap is waiting.
-        if (ticket === rateTicket.current) await loadFeedback();
+        if (ticket === rateTicket.current) await loadFeedback(true);
       }
     });
   }
@@ -292,10 +293,11 @@ export default function SongPanel({
         if (statusQueue.current.get(note.id)?.ticket === ticket) {
           setNotes((list) => list.map((n) => (n.id === note.id ? { ...n, status: res.status, statusAt: res.statusAt } : n)));
         }
+        setFbError(null);
       } catch (err) {
         setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
         // Show what is really stored once no later click is waiting.
-        if (statusQueue.current.get(note.id)?.ticket === ticket) await loadFeedback();
+        if (statusQueue.current.get(note.id)?.ticket === ticket) await loadFeedback(true);
       }
     });
     statusQueue.current.set(note.id, { ticket, done });

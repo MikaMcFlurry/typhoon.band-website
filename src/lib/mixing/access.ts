@@ -214,14 +214,18 @@ function remember(map: Map<string, number[]>, key: string, value: number) {
 // window up to `now` and everything after it: the next folder too, because a
 // parallel request (or another instance's clock) may already be there. Without
 // it two requests on both sides of a window change could miss each other.
-async function stamps(store: Store, dirOf: (win: number) => string, now: number, windowMs: number): Promise<number[]> {
+// `newest` reads only that many of the latest markers (names start with the
+// 13-digit time, so name order is time order, and folders follow each other in
+// time): enough to tell whether a cap is reached, however large the folder.
+async function stamps(store: Store, dirOf: (win: number) => string, now: number, windowMs: number, newest?: number): Promise<number[]> {
   const w = Math.floor(now / windowMs);
   const out: number[] = [];
-  for (const win of [w - 1, w, w + 1]) {
-    for (const e of await store.list(dirOf(win))) {
+  for (const win of [w + 1, w, w - 1]) {
+    for (const e of await store.list(dirOf(win), newest ? { newest } : undefined)) {
       const t = Number(e.name.split("-")[0]);
       if (!e.dir && Number.isFinite(t) && t > now - windowMs) out.push(t);
     }
+    if (newest && out.length >= newest) break;
   }
   return out.sort((a, b) => a - b);
 }
@@ -261,9 +265,11 @@ export async function startAttempt(store: Store, ip: string, now = Date.now(), o
   // open or failed attempt in the window. A flood from many addresses then
   // cannot lock out the band or Mika, and each flooding address gets one
   // guess per window instead of LIMIT.
-  const all = opts.global === false ? [] : await stamps(store, (win) => `rl/${win}/fail`, now, WINDOW);
-  const capped = all.length >= GLOBAL_LIMIT;
-  if (capped && mine.length > 1) {
+  // Every failure is recorded, so the cap holds as long as a flood goes on;
+  // a login reads only the newest GLOBAL_LIMIT of them, so a flood from many
+  // addresses does not make every login slower.
+  const all = opts.global === false ? [] : await stamps(store, (win) => `rl/${win}/fail`, now, WINDOW, GLOBAL_LIMIT);
+  if (all.length >= GLOBAL_LIMIT && mine.length > 1) {
     await drop();
     return { ...NO_ATTEMPT, wait: Math.max(60, Math.ceil((all[all.length - GLOBAL_LIMIT] + WINDOW - now) / 1000)) };
   }
@@ -274,11 +280,7 @@ export async function startAttempt(store: Store, ip: string, now = Date.now(), o
     },
     fail: async () => {
       remember(memory, key, now);
-      // Past the cap a failure is not recorded globally any more (the address
-      // marker still counts), so a flood from many addresses cannot grow the
-      // list every login reads. When old failures leave the window, new ones
-      // are recorded again, so the cap holds as long as the flood goes on.
-      if (!capped) await putJSON(store, `rl/${w}/fail/${now}-${token(6)}.json`, {}, { ifAbsent: true });
+      await putJSON(store, `rl/${w}/fail/${now}-${token(6)}.json`, {}, { ifAbsent: true });
     },
   };
 }
@@ -339,14 +341,17 @@ export async function pruneSessions(store: Store, role: Role, now = Date.now(), 
 }
 
 /** Remove old rate-limit markers and stale sessions. Bounded per run. */
-export async function housekeeping(store: Store, now = Date.now()) {
+// Marker cleanup gets a time budget, so a flood of markers can never push the
+// admin sync past its time limit; what is left goes on the next run.
+export async function housekeeping(store: Store, now = Date.now(), budgetMs = 20_000) {
+  const until = Date.now() + budgetMs;
   const current = Math.floor(now / WINDOW);
   for (const e of await store.list("rl")) {
-    if (e.dir && Number(e.name) < current - 4) await delTree(store, `rl/${e.name}`, 1);
+    if (e.dir && Number(e.name) < current - 4) await delTree(store, `rl/${e.name}`, 1, until);
   }
   const currentWrite = Math.floor(now / WRITE_WINDOW);
   for (const e of await store.list("wl")) {
-    if (e.dir && Number(e.name) < currentWrite - 5) await delTree(store, `wl/${e.name}`, 1);
+    if (e.dir && Number(e.name) < currentWrite - 5) await delTree(store, `wl/${e.name}`, 1, until);
   }
   for (const role of ["admin", "band"] as Role[]) await pruneSessions(store, role, now);
 }
