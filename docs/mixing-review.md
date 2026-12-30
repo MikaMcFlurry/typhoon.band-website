@@ -82,8 +82,9 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   inside the "Mixing & Mastering" folder of the configured root. If that folder is
   missing, the sync stops; the root itself is never read in its place. Inside an entry
   folder only the listening subfolders `Vergleich`, `Hörkopien`/`Hoerkopien` and per-song
-  folders (`02`, `07A`) are read, one level deep, at most 12; any other subfolder is
-  skipped unlisted, with a note. It never reads WAV/premaster files, raw recordings, the
+  folders (`02`, `07A`) are read, one level deep, at most 12 (more marks the import
+  incomplete); any other subfolder is skipped unlisted. Notes about skipped folders give
+  only a count, never a folder name. It never reads WAV/premaster files, raw recordings, the
   raw-data folder or Google Docs. Info texts are sanitised before display: URLs, paths
   and ID-like tokens are removed, and headings never show source file names.
 - **Feedback order.** Each feedback event gets a strictly increasing time, so the latest

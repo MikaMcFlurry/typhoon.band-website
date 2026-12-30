@@ -128,7 +128,7 @@ test("Drive listings decode names with &, quotes and backslashes", async () => {
     verFolder001: [
       ["mp3File00001", "Probe-V01-Master.mp3", "audio/mpeg", 1000],
       ["cmpFolder001", "Vergleich", FOLDER],
-      ["rawSubFold01", "Rohdaten", FOLDER],
+      ["rawSubFold01", "Rohdaten/Archiv/GEHEIM_TAKE.wav", FOLDER],
     ],
     cmpFolder001: [["mp3File00002", "Probe-V01-Vergleich.mp3", "audio/mpeg", 1000]],
     rawSubFold01: [["mp3File00003", "Rohspur.mp3", "audio/mpeg", 1000]],
@@ -158,7 +158,27 @@ test("Drive listings decode names with &, quotes and backslashes", async () => {
   assert.equal(entry.label, 'Erste "Fassung"');
   assert.deepEqual(entry.files.map((f) => f.name).sort(), ["Probe-V01-Master.mp3", "Probe-V01-Vergleich.mp3"]);
   assert.ok(entry.main && entry.compare);
-  assert.ok(cat.warnings.some((w) => w.startsWith("Unbekannter Unterordner übersprungen")));
+  assert.ok(cat.warnings.includes("Song 01 · V01: 1 unbekannter Unterordner übersprungen."));
+  // A skipped folder's name reaches no client: not the sync answer (it sends
+  // catalog.warnings) and not the admin catalog view.
+  const adminView = JSON.stringify(catalogView(cat, session("admin"), new Map(), {}, false));
+  for (const out of [JSON.stringify(cat.warnings), adminView]) {
+    assert.ok(!/Rohdaten|GEHEIM/.test(out), "skipped folder name leaked");
+  }
+  assert.equal(cat.complete, true);
+
+  // More listening subfolders than the cap: the import says it is incomplete.
+  listed.length = 0;
+  const many = {
+    rootFolder01: [["mmFolder0001", "Mixing & Mastering", FOLDER]],
+    mmFolder0001: [["songFolder01", "01 – Probe", FOLDER]],
+    songFolder01: [["verFolder001", "T3-Z Probe – mehrere Songs", FOLDER]],
+    verFolder001: Array.from({ length: 13 }, (_, i) => [`songSub${String(i).padStart(4, "0")}`, String(i + 1).padStart(2, "0"), FOLDER]),
+  };
+  const { catalog: capped } = await importCatalog(sourceFor(many), "rootFolder01", ID_KEY, null);
+  assert.equal(listed.filter((id) => id.startsWith("songSub")).length, 12);
+  assert.equal(capped.complete, false);
+  assert.ok(capped.warnings.includes("Song 01 · T3-Z: nur 12 von 13 Unterordnern gelesen."));
 
   // Without "Mixing & Mastering" nothing is imported: numbered folders, loose
   // files and an index next to the raw data are never taken instead.
