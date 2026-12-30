@@ -60,8 +60,10 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   failures per IPv4 address or IPv6 /64 in 15 minutes. Each attempt is counted *before*
   the password is checked, so parallel requests count too; a successful one is removed.
   After 200 failures across all addresses in 15 minutes, an address only gets one try
-  (and none after a failure) until the window passes. A distributed attack then gets one
-  guess per address, while the band and Mika can still sign in from their own devices;
+  (and none after a failure) until the window passes. Failures past that point count only
+  for their own address, so the list every login reads stays small during a flood. A
+  distributed attack then gets one guess per address, while the band and Mika can still
+  sign in from their own devices;
   existing sessions keep working, and a signed-in admin can still change passwords
   (only the per-address limit applies there). Feedback writes
   are limited to 30 per minute per session and 90 per minute per address; like login
@@ -126,7 +128,9 @@ ratings and status changes, where the latest event wins. `seq` is a gap-free num
 taken with a create-only write (on a clash the writer reads the list again and takes
 the next one), so every server instance sees the same order and the event stored
 last always counts, whatever the clocks say. The admin page and the rating stars send
-quick repeated clicks one after another, so the last click is what stays. Notes store the name, time,
+quick repeated clicks one after another, so the last click is what stays. (This file
+format came before the first release; a local test store from an older build of this
+branch shows no feedback and can simply be deleted.) Notes store the name, time,
 version, position in seconds, category and loudness mode.
 
 Statuses are `offen`, `akzeptiert`, `abgelehnt` and `erledigt`. "Notizen & Export"

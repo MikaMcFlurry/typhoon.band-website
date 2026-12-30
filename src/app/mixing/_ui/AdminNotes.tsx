@@ -36,22 +36,36 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
     return m;
   }, [catalog]);
 
-  // Quick clicks on one note are sent one after another, so the server stores
-  // them in click order and the last click is the status that stays.
-  const queue = useRef(new Map<string, Promise<void>>());
+  // A status click shows at once; clicks on one note are sent one after
+  // another, so the server stores them in click order and the last click is
+  // the status that stays. Only the answer to the last click is applied, so
+  // the buttons never jump back in between.
+  const queue = useRef(new Map<string, { ticket: number; done: Promise<void> }>());
   function setStatus(n: ClientNote, status: NoteStatus) {
-    const next = (queue.current.get(n.id) ?? Promise.resolve()).then(() => saveStatus(n, status));
-    queue.current.set(n.id, next);
+    const prev = queue.current.get(n.id);
+    const ticket = (prev?.ticket ?? 0) + 1;
+    setNotes((list) => (list ? list.map((x) => (x.id === n.id ? { ...x, status } : x)) : list));
+    setTouched((t) => new Set(t).add(n.id));
+    const done = (prev?.done ?? Promise.resolve()).then(() => saveStatus(n, status, ticket));
+    queue.current.set(n.id, { ticket, done });
   }
 
-  async function saveStatus(n: ClientNote, status: NoteStatus) {
+  async function saveStatus(n: ClientNote, status: NoteStatus, ticket: number) {
     try {
       const res = await send<{ status: NoteStatus; statusAt: number }>("/api/mixing/admin/notes", { songId: n.songId, noteId: n.id, status });
-      setNotes((list) => (list ? list.map((x) => (x.id === n.id ? { ...x, status: res.status, statusAt: res.statusAt } : x)) : list));
-      setTouched((t) => new Set(t).add(n.id));
+      if (queue.current.get(n.id)?.ticket === ticket) {
+        setNotes((list) => (list ? list.map((x) => (x.id === n.id ? { ...x, status: res.status, statusAt: res.statusAt } : x)) : list));
+      }
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Nicht gespeichert.");
+      // Show what is really stored, unless a later click is still on its way
+      // (its answer sets the status then).
+      if (queue.current.get(n.id)?.ticket === ticket) {
+        await getJson<{ notes: ClientNote[] }>("/api/mixing/admin/notes")
+          .then((d) => setNotes(d.notes))
+          .catch(() => undefined);
+      }
     }
   }
 

@@ -210,10 +210,14 @@ function remember(map: Map<string, number[]>, key: string, value: number) {
   map.set(key, [...(map.get(key) ?? []), value]);
 }
 
+// Markers live in one folder per fixed window. A count covers the sliding
+// window up to `now` and everything after it: the next folder too, because a
+// parallel request (or another instance's clock) may already be there. Without
+// it two requests on both sides of a window change could miss each other.
 async function stamps(store: Store, dirOf: (win: number) => string, now: number, windowMs: number): Promise<number[]> {
   const w = Math.floor(now / windowMs);
   const out: number[] = [];
-  for (const win of [w - 1, w]) {
+  for (const win of [w - 1, w, w + 1]) {
     for (const e of await store.list(dirOf(win))) {
       const t = Number(e.name.split("-")[0]);
       if (!e.dir && Number.isFinite(t) && t > now - windowMs) out.push(t);
@@ -258,7 +262,8 @@ export async function startAttempt(store: Store, ip: string, now = Date.now(), o
   // cannot lock out the band or Mika, and each flooding address gets one
   // guess per window instead of LIMIT.
   const all = opts.global === false ? [] : await stamps(store, (win) => `rl/${win}/fail`, now, WINDOW);
-  if (all.length >= GLOBAL_LIMIT && mine.length > 1) {
+  const capped = all.length >= GLOBAL_LIMIT;
+  if (capped && mine.length > 1) {
     await drop();
     return { ...NO_ATTEMPT, wait: Math.max(60, Math.ceil((all[all.length - GLOBAL_LIMIT] + WINDOW - now) / 1000)) };
   }
@@ -269,7 +274,11 @@ export async function startAttempt(store: Store, ip: string, now = Date.now(), o
     },
     fail: async () => {
       remember(memory, key, now);
-      await putJSON(store, `rl/${w}/fail/${now}-${token(6)}.json`, {}, { ifAbsent: true });
+      // Past the cap a failure is not recorded globally any more (the address
+      // marker still counts), so a flood from many addresses cannot grow the
+      // list every login reads. When old failures leave the window, new ones
+      // are recorded again, so the cap holds as long as the flood goes on.
+      if (!capped) await putJSON(store, `rl/${w}/fail/${now}-${token(6)}.json`, {}, { ifAbsent: true });
     },
   };
 }

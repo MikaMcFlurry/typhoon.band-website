@@ -213,17 +213,23 @@ export default function SongPanel({
   }, [loadFeedback]);
 
   const rating = entry ? ratings[entry.id] : undefined;
-  // Quick taps are sent one after another, so the last tap is the rating that stays.
+  // A tap shows at once; quick taps are sent one after another, so the last
+  // tap is the rating that stays. The stored state is read back after the last one.
   const rateQueue = useRef<Promise<void>>(Promise.resolve());
+  const rateTicket = useRef(0);
   function rate(value: number) {
     if (!entry) return;
     const entryId = entry.id;
+    const ticket = ++rateTicket.current;
+    setRatings((r) => ({ ...r, [entryId]: { ...(r[entryId] ?? { avg: value, count: 1 }), mine: value } }));
     rateQueue.current = rateQueue.current.then(async () => {
       try {
         await send("/api/mixing/feedback", { entryId, kind: "rating", value });
-        await loadFeedback();
+        if (ticket === rateTicket.current) await loadFeedback();
       } catch (e) {
         setFbError(e instanceof Error ? e.message : "Nicht gespeichert.");
+        // Show what is really stored once no later tap is waiting.
+        if (ticket === rateTicket.current) await loadFeedback();
       }
     });
   }
@@ -272,13 +278,27 @@ export default function SongPanel({
     }
   }
 
-  async function setStatus(note: ClientNote, status: NoteStatus) {
-    try {
-      const res = await send<{ status: NoteStatus; statusAt: number }>("/api/mixing/admin/notes", { songId: song.id, noteId: note.id, status });
-      setNotes((list) => list.map((n) => (n.id === note.id ? { ...n, status: res.status, statusAt: res.statusAt } : n)));
-    } catch (err) {
-      setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
-    }
+  // A status click shows at once; clicks on one note are sent one after
+  // another, so the last click is the status that stays. Only the answer to
+  // the last click is applied, so the buttons never jump back in between.
+  const statusQueue = useRef(new Map<string, { ticket: number; done: Promise<void> }>());
+  function setStatus(note: ClientNote, status: NoteStatus) {
+    const prev = statusQueue.current.get(note.id);
+    const ticket = (prev?.ticket ?? 0) + 1;
+    setNotes((list) => list.map((n) => (n.id === note.id ? { ...n, status } : n)));
+    const done = (prev?.done ?? Promise.resolve()).then(async () => {
+      try {
+        const res = await send<{ status: NoteStatus; statusAt: number }>("/api/mixing/admin/notes", { songId: song.id, noteId: note.id, status });
+        if (statusQueue.current.get(note.id)?.ticket === ticket) {
+          setNotes((list) => list.map((n) => (n.id === note.id ? { ...n, status: res.status, statusAt: res.statusAt } : n)));
+        }
+      } catch (err) {
+        setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
+        // Show what is really stored once no later click is waiting.
+        if (statusQueue.current.get(note.id)?.ticket === ticket) await loadFeedback();
+      }
+    });
+    statusQueue.current.set(note.id, { ticket, done });
   }
 
   const [noteScope, setNoteScope] = useState<"entry" | "all">("entry");

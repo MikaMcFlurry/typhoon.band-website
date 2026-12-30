@@ -405,6 +405,18 @@ test("global failure cap bounds distributed guessing", async () => {
   const admin = await startAttempt(store, "192.0.2.7", now + 304, { global: false });
   assert.equal(admin.wait, 0, "password change is not stopped by the global cap");
   await admin.release();
+  // Past the cap failures are not recorded globally any more, so a flood from
+  // many addresses cannot grow the list every login reads …
+  for (let i = 0; i < 300; i++) {
+    const a = await startAttempt(store, `172.16.${Math.floor(i / 250)}.${i % 250}`, now + 400 + i);
+    assert.equal(a.wait, 0, "each fresh address still gets its one try");
+    await a.fail();
+  }
+  let recorded = 0;
+  for (const d of await store.list("rl")) if (d.dir) recorded += (await store.list(`rl/${d.name}/fail`)).filter((e) => !e.dir).length;
+  assert.equal(recorded, 200, "global failures stop being recorded at the cap");
+  // … and the cap still holds for them.
+  assert.ok((await startAttempt(store, "172.16.0.1", now + 800)).wait >= 60, "address with a failed try stays blocked");
 });
 
 test("IPv6 addresses are limited per /64", () => {
@@ -621,6 +633,11 @@ test("parallel feedback writes never pass the limit", async () => {
   const now = Date.now();
   const calm = await Promise.all(Array.from({ length: 20 }, (_, i) => writeAllowed(store, "sess-calm", now + (i % 5))));
   assert.equal(calm.filter(Boolean).length, 20, "parallel writes under the limit all pass");
+  // Across a window change: requests on both sides still see each other.
+  const edge = (Math.floor(now / 60_000) + 3) * 60_000;
+  const across = await Promise.all(Array.from({ length: 45 }, (_, i) => writeAllowed(store, "sess-edge", edge - 22 + i)));
+  const okAcross = across.filter(Boolean).length;
+  assert.ok(okAcross <= 30, `at most 30 of 45 writes around a window change, got ${okAcross}`);
   const results = await Promise.all(Array.from({ length: 45 }, (_, i) => writeAllowed(store, "sess-race", now + (i % 5))));
   const ok = results.filter(Boolean).length;
   assert.ok(ok <= 30, `at most 30 of 45 parallel writes allowed, got ${ok}`);
