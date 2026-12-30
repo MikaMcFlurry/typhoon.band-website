@@ -136,6 +136,9 @@ type EventBase = {
   id: string;
   songId: string;
   entryId: string;
+  /** Position in the song's event log (its file name); decides "latest wins". */
+  seq: number;
+  /** Wall-clock time, for display only. */
   at: number;
   by: string;
   byRole: Role;

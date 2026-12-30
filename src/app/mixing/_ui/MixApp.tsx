@@ -155,7 +155,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
             {admin ? (
               <section className="mx-box mx-import" aria-label="Import und Freigaben">
                 <div className="min-w-0">
-                  <h2 className="mono-cap text-chalk-2">Ordner &amp; Freigaben</h2>
+                  <h2 className="mx-h2">Ordner &amp; Freigaben</h2>
                   <p className="mono mt-2">
                     Eingelesen: {fmtDate(catalog?.importedAt, { year: true })}
                     {catalog?.indexStand ? ` · Hörindex: ${catalog.indexStand}` : ""}

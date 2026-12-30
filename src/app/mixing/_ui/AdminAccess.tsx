@@ -46,7 +46,7 @@ export default function AdminAccess() {
   return (
     <section aria-label="Zugang">
       <div className="mx-box">
-        <h2 className="mono-cap text-chalk-2">Angemeldete Band-Geräte</h2>
+        <h2 className="mx-h2">Angemeldete Band-Geräte</h2>
         {!sessions && !error && <p className="mx-hint mt-2">Lädt …</p>}
         {sessions && sessions.length === 0 && <p className="mx-hint mt-2">Gerade ist niemand aus der Band angemeldet.</p>}
         {sessions && sessions.length > 0 && (
@@ -143,7 +143,7 @@ function PasswordForm({ kind, title, hint, onDone }: { kind: "band" | "admin"; t
 
   return (
     <form className="mx-box mt-4" onSubmit={submit}>
-      <h2 className="mono-cap text-chalk-2">{title}</h2>
+      <h2 className="mx-h2">{title}</h2>
       <p className="mx-hint mt-1">{hint}</p>
       <div className="st-field mt-4">
         <label htmlFor={`pw-${kind}`}>Neues Passwort (mind. {min} Zeichen)</label>

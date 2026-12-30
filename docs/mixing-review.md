@@ -59,9 +59,13 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
 - **Rate limits.** Password checks (login, password change, setup) are limited to 10
   failures per IPv4 address or IPv6 /64 in 15 minutes. Each attempt is counted *before*
   the password is checked, so parallel requests count too; a successful one is removed.
-  Across all addresses at most 200 failures per 15 minutes are checked, which bounds the
-  cost of a distributed attack; existing sessions keep working meanwhile. Feedback writes
-  are limited to 30 per minute per session and 90 per minute per address. All counters
+  After 200 failures across all addresses in 15 minutes, an address only gets one try
+  (and none after a failure) until the window passes. A distributed attack then gets one
+  guess per address, while the band and Mika can still sign in from their own devices;
+  existing sessions keep working, and a signed-in admin can still change passwords
+  (only the per-address limit applies there). Feedback writes
+  are limited to 30 per minute per session and 90 per minute per address; like login
+  attempts they are counted before the write, so parallel requests never pass. All counters
   live in the private store, so they hold across serverless instances. Store reads use a
   fresh cache nonce, so a revoked share or ended session is never served from a cache.
 - **Passwords.** Changing either password requires the current admin password. A new
@@ -117,8 +121,12 @@ admin opens the page and the last import is older than 15 minutes.
 
 ## Feedback and export
 
-Feedback is an append-only event log per song (`fb/<songId>/<ts>-<id>.json`): notes,
-ratings and status changes, where the latest event wins. Notes store the name, time,
+Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,
+ratings and status changes, where the latest event wins. `seq` is a gap-free number
+taken with a create-only write (on a clash the writer reads the list again and takes
+the next one), so every server instance sees the same order and the event stored
+last always counts, whatever the clocks say. The admin page and the rating stars send
+quick repeated clicks one after another, so the last click is what stays. Notes store the name, time,
 version, position in seconds, category and loudness mode.
 
 Statuses are `offen`, `akzeptiert`, `abgelehnt` and `erledigt`. "Notizen & Export"

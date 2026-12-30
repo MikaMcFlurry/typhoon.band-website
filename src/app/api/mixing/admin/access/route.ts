@@ -34,7 +34,9 @@ export async function POST(req: Request) {
     if (body.action === "band-password" || body.action === "admin-password") {
       // Changing a password always needs the current admin password, so a
       // stolen admin cookie alone cannot lock Mika out.
-      const attempt = await startAttempt(ctx.store, clientIp(req));
+      // Per-address limit only: a flood of failed logins elsewhere must not
+      // block a signed-in admin from changing a password.
+      const attempt = await startAttempt(ctx.store, clientIp(req), Date.now(), { global: false });
       if (attempt.wait) return fail(429, "Zu viele Versuche. Bitte später erneut versuchen.", { "Retry-After": String(attempt.wait) });
       if (!(await checkPassword(ctx.store, "admin", body.current))) {
         await attempt.fail();

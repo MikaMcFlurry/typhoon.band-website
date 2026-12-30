@@ -213,14 +213,19 @@ export default function SongPanel({
   }, [loadFeedback]);
 
   const rating = entry ? ratings[entry.id] : undefined;
-  async function rate(value: number) {
+  // Quick taps are sent one after another, so the last tap is the rating that stays.
+  const rateQueue = useRef<Promise<void>>(Promise.resolve());
+  function rate(value: number) {
     if (!entry) return;
-    try {
-      await send("/api/mixing/feedback", { entryId: entry.id, kind: "rating", value });
-      await loadFeedback();
-    } catch (e) {
-      setFbError(e instanceof Error ? e.message : "Nicht gespeichert.");
-    }
+    const entryId = entry.id;
+    rateQueue.current = rateQueue.current.then(async () => {
+      try {
+        await send("/api/mixing/feedback", { entryId, kind: "rating", value });
+        await loadFeedback();
+      } catch (e) {
+        setFbError(e instanceof Error ? e.message : "Nicht gespeichert.");
+      }
+    });
   }
 
   // A note is pinned to the moment the writer started it (focus or first
@@ -624,7 +629,7 @@ export default function SongPanel({
                 rows={3}
               />
               {text.trim().length === 1 && <p className="st-field-hint">Mindestens 2 Zeichen.</p>}
-              {admin && <p className="st-field-hint">Deine Notizen und Bewertungen sieht nur du, nicht die Band.</p>}
+              {admin && <p className="st-field-hint">Deine Notizen und Bewertungen siehst nur du, nicht die Band.</p>}
             </div>
             <label className="mx-check mt-3">
               <input

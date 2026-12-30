@@ -178,8 +178,9 @@ export async function changePassword(store: Store, role: Role, password: unknown
 
 // ── Login rate limit ──────────────────────────────────────────────────────
 // Password checks per client address (IPv6: per /64): at most LIMIT within
-// WINDOW, plus GLOBAL_LIMIT failures overall, which bounds the scrypt cost of
-// a distributed attack (existing sessions keep working). Every attempt writes
+// WINDOW. Past GLOBAL_LIMIT failures overall each address gets a single try,
+// which bounds a distributed attack without locking out real users (existing
+// sessions keep working anyway). Every attempt writes
 // a create-only marker *before* the password is checked, so parallel requests
 // count too; a successful attempt removes its marker again.
 const WINDOW = 15 * 60 * 1000;
@@ -232,7 +233,12 @@ export type Attempt = {
 
 const NO_ATTEMPT: Attempt = { wait: 0, release: async () => undefined, fail: async () => undefined };
 
-export async function startAttempt(store: Store, ip: string, now = Date.now()): Promise<Attempt> {
+/**
+ * `global: false` skips the global failure cap; only for callers that already
+ * hold an admin session (password change), so a flood of failed logins can
+ * never stop Mika from changing a password.
+ */
+export async function startAttempt(store: Store, ip: string, now = Date.now(), opts: { global?: boolean } = {}): Promise<Attempt> {
   const key = ipKey(ip);
   const local = (memory.get(key) ?? []).filter((t) => t > now - WINDOW);
   memory.set(key, local);
@@ -247,8 +253,12 @@ export async function startAttempt(store: Store, ip: string, now = Date.now()): 
     const others = mine.slice(0, -1);
     return { ...NO_ATTEMPT, wait: Math.max(1, Math.ceil((others[others.length - LIMIT] + WINDOW - now) / 1000)) };
   }
-  const all = await stamps(store, (win) => `rl/${win}/fail`, now, WINDOW);
-  if (all.length >= GLOBAL_LIMIT) {
+  // Over the global cap an address may still try once, if it has no other
+  // open or failed attempt in the window. A flood from many addresses then
+  // cannot lock out the band or Mika, and each flooding address gets one
+  // guess per window instead of LIMIT.
+  const all = opts.global === false ? [] : await stamps(store, (win) => `rl/${win}/fail`, now, WINDOW);
+  if (all.length >= GLOBAL_LIMIT && mine.length > 1) {
     await drop();
     return { ...NO_ATTEMPT, wait: Math.max(60, Math.ceil((all[all.length - GLOBAL_LIMIT] + WINDOW - now) / 1000)) };
   }
@@ -276,7 +286,9 @@ export async function startAttemptSafe(store: Store, ip: string): Promise<Attemp
 // ── Feedback write limit ──────────────────────────────────────────────────
 // At most `limit` feedback writes per scope (a session, or a client address)
 // and minute, counted with create-only marker files so every server instance
-// shares the count.
+// shares the count. Like the login limit, a write first leaves its marker and
+// then counts; over the limit it removes its marker again. Parallel requests
+// on several instances can then only be refused too often, never let through.
 const WRITE_WINDOW = 60 * 1000;
 export const WRITE_LIMIT = 30;
 const writeMemory = new Map<string, number[]>();
@@ -286,10 +298,14 @@ export async function writeAllowed(store: Store, scope: string, now = Date.now()
   const local = (writeMemory.get(key) ?? []).filter((t) => t > now - WRITE_WINDOW);
   writeMemory.set(key, local);
   if (local.length >= limit) return false;
+  const marker = `wl/${Math.floor(now / WRITE_WINDOW)}/${key}/${now}-${token(6)}.json`;
+  await putJSON(store, marker, {}, { ifAbsent: true });
   const count = (await stamps(store, (win) => `wl/${win}/${key}`, now, WRITE_WINDOW)).length;
-  if (count >= limit) return false;
+  if (count > limit) {
+    await store.del([marker]).catch(() => undefined);
+    return false;
+  }
   remember(writeMemory, key, now);
-  await putJSON(store, `wl/${Math.floor(now / WRITE_WINDOW)}/${key}/${now}-${token(6)}.json`, {}, { ifAbsent: true });
   return true;
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, NoteStatus } from "@/lib/mixing/types";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
@@ -36,7 +36,15 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
     return m;
   }, [catalog]);
 
-  async function setStatus(n: ClientNote, status: NoteStatus) {
+  // Quick clicks on one note are sent one after another, so the server stores
+  // them in click order and the last click is the status that stays.
+  const queue = useRef(new Map<string, Promise<void>>());
+  function setStatus(n: ClientNote, status: NoteStatus) {
+    const next = (queue.current.get(n.id) ?? Promise.resolve()).then(() => saveStatus(n, status));
+    queue.current.set(n.id, next);
+  }
+
+  async function saveStatus(n: ClientNote, status: NoteStatus) {
     try {
       const res = await send<{ status: NoteStatus; statusAt: number }>("/api/mixing/admin/notes", { songId: n.songId, noteId: n.id, status });
       setNotes((list) => (list ? list.map((x) => (x.id === n.id ? { ...x, status: res.status, statusAt: res.statusAt } : x)) : list));
@@ -53,7 +61,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
   return (
     <section aria-label="Notizen und Export">
       <div className="mx-box">
-        <h2 className="mono-cap text-chalk-2">Export für die nächste Mix-Version</h2>
+        <h2 className="mx-h2">Export für die nächste Mix-Version</h2>
         <p className="copy mt-2">Enthält nur Notizen mit Status „Akzeptiert“ – mit Song, Version, Zeitstelle und unverändertem Wortlaut.</p>
         {/* Plain links on purpose: these are file downloads from an API route handler, not
             pages, so client-side <Link> navigation/prefetch must not apply. */}
@@ -70,7 +78,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
         <p className="mx-hint mt-2">{counts.akzeptiert} akzeptiert · wird nirgendwohin gesendet.</p>
       </div>
 
-      <h2 className="mono-cap mt-8 text-chalk-2">Alle Notizen</h2>
+      <h2 className="mx-h2 mt-8">Alle Notizen</h2>
       <div className="mx-row mt-3" role="group" aria-label="Filter">
         {(["offen", "akzeptiert", "abgelehnt", "erledigt", "alle"] as const).map((s) => (
           <button key={s} type="button" className="mx-chip mx-chip-n" aria-pressed={filter === s} onClick={() => setFilter(s)}>

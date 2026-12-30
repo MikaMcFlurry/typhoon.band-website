@@ -391,7 +391,20 @@ test("global failure cap bounds distributed guessing", async () => {
     assert.equal(a.wait, 0);
     await a.fail();
   }
-  assert.ok((await startAttempt(store, "192.0.2.7", now + 300)).wait >= 60, "new address blocked while the cap holds");
+  // A flood cannot lock everyone out: a fresh address still gets one try …
+  const fresh = await startAttempt(store, "192.0.2.7", now + 300);
+  assert.equal(fresh.wait, 0, "fresh address may try once while the cap holds");
+  await fresh.release();
+  const second = await startAttempt(store, "192.0.2.7", now + 301);
+  assert.equal(second.wait, 0, "a successful try does not count");
+  await second.fail();
+  // … but an address with a failed try waits until the cap passes.
+  assert.ok((await startAttempt(store, "192.0.2.7", now + 302)).wait >= 60, "failed address blocked while the cap holds");
+  assert.ok((await startAttempt(store, "10.0.0.5", now + 303)).wait >= 60, "flooding address blocked");
+  // A signed-in admin changing a password only meets the per-address limit.
+  const admin = await startAttempt(store, "192.0.2.7", now + 304, { global: false });
+  assert.equal(admin.wait, 0, "password change is not stopped by the global cap");
+  await admin.release();
 });
 
 test("IPv6 addresses are limited per /64", () => {
@@ -490,13 +503,131 @@ test("feedback order is deterministic within one millisecond", async () => {
     }
     await addStatus(store, admin, notes[7], "akzeptiert");
     const events = await loadSongEvents(store, song.id);
-    for (let i = 1; i < events.length; i++) assert.ok(events[i].at > events[i - 1].at, "strictly increasing");
+    assert.deepEqual(events.map((x) => x.seq), events.map((_, i) => i + 1), "one gap-free order");
     assert.equal(viewRatings(events, band, () => true)[e.id].mine, 3, "latest rating wins");
     const rows = acceptedRows(cat, {}, new Map([[song.id, events]]));
     assert.deepEqual(rows.map((r) => r.text), ["Notiz 7"], "only the note accepted last is exported");
   } finally {
     Date.now = realNow;
   }
+});
+
+// A store whose calls take a random moment, so parallel requests interleave
+// like on several server instances. `landed` lists the feedback files in the
+// order in which they were actually created.
+const pause = () => new Promise((r) => setTimeout(r, Math.random() * 2));
+class SlowStore extends MemoryStore {
+  landed = [];
+  async list(prefix) {
+    await pause();
+    return super.list(prefix);
+  }
+  async get(key) {
+    await pause();
+    return super.get(key);
+  }
+  async put(key, data, opts) {
+    await pause();
+    // MemoryStore.put stores synchronously, so this records the real order.
+    const done = super.put(key, data, opts);
+    if (key.startsWith("fb/")) this.landed.push({ data, done });
+    return done;
+  }
+  async del(keys) {
+    await pause();
+    return super.del(keys);
+  }
+  async created() {
+    const out = [];
+    for (const l of this.landed) if (await l.done) out.push(JSON.parse(l.data));
+    return out;
+  }
+}
+
+test("two server instances share one feedback order; the later write wins", async () => {
+  const other = await import("../src/lib/mixing/feedback.ts?instance=two");
+  const { catalog: cat } = await catalog();
+  const song = cat.songs[0];
+  const e = song.takes.flatMap((t) => t.entries).find((x) => x.code === "V02");
+  const store = new SlowStore();
+  const band = session("band");
+  const admin = session("admin");
+  const realNow = Date.now;
+  const fixed = realNow() + 2e7;
+  Date.now = () => fixed;
+  try {
+    const add = (i) => (i % 2 ? other.addNote : addNote)(store, band, song.id, e.id, cleanNoteInput({ text: "Notiz " + i }));
+    const notes = await Promise.all(Array.from({ length: 24 }, (_, i) => add(i)));
+    const [seqA, seqB] = [notes.slice(0, 16), notes.slice(16)];
+    // One after the other per note (on different instances), all notes in parallel.
+    await Promise.all(
+      seqA.map(async (n) => {
+        await addStatus(store, admin, n, "akzeptiert");
+        await other.addStatus(store, admin, n, "erledigt");
+      }),
+    );
+    // Fully parallel per note: the status stored last must be the one that counts.
+    await Promise.all(seqB.map((n) => Promise.all([addStatus(store, admin, n, "akzeptiert"), other.addStatus(store, admin, n, "abgelehnt")])));
+
+    const events = await loadSongEvents(store, song.id);
+    const viaOther = await other.loadSongEvents(store, song.id);
+    assert.equal(events.length, 24 + 32 + 16);
+    assert.deepEqual(events.map((x) => x.seq), events.map((_, i) => i + 1), "unique, gap-free order");
+    assert.deepEqual(viaOther.map((x) => x.id), events.map((x) => x.id), "both instances read the same order");
+
+    const lastStored = new Map();
+    for (const ev of await store.created()) if (ev.t === "status") lastStored.set(ev.noteId, ev.status);
+    const shown = new Map(viewNotes(events, admin, () => true).map((n) => [n.id, n.status]));
+    for (const n of seqA) assert.equal(shown.get(n.id), "erledigt", "write order akzeptiert → erledigt");
+    for (const n of seqB) assert.equal(shown.get(n.id), lastStored.get(n.id), "the status stored last wins");
+    const exported = acceptedRows(cat, {}, new Map([[song.id, events]])).map((r) => r.text).sort();
+    const expected = seqB.filter((n) => lastStored.get(n.id) === "akzeptiert").map((n) => n.text).sort();
+    assert.deepEqual(exported, expected, "export follows the stored order");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("the event cache never mixes up two stores with the same file names", async () => {
+  const { catalog: cat } = await catalog();
+  const song = cat.songs[0];
+  const e = song.takes.flatMap((t) => t.entries)[0];
+  const [one, two] = [new MemoryStore(), new MemoryStore()];
+  const a = await addNote(one, session("band"), song.id, e.id, cleanNoteInput({ text: "aus Speicher eins" }));
+  const b = await addNote(two, session("band"), song.id, e.id, cleanNoteInput({ text: "aus Speicher zwei" }));
+  assert.equal(a.seq, b.seq, "same file name in both stores");
+  assert.deepEqual((await loadSongEvents(one, song.id)).map((x) => x.text), ["aus Speicher eins"]);
+  assert.deepEqual((await loadSongEvents(two, song.id)).map((x) => x.text), ["aus Speicher zwei"]);
+});
+
+test("reading a long feedback log returns every event, also past the cache size", async () => {
+  const { catalog: cat } = await catalog();
+  const song = cat.songs[0];
+  const e = song.takes.flatMap((t) => t.entries)[0];
+  const store = new MemoryStore();
+  const total = 50001;
+  for (let i = 1; i <= total; i++) {
+    const ev = { id: "n" + i, songId: song.id, entryId: e.id, seq: i, at: i, by: "Jonas", byRole: "band", byKey: "k-jonas", t: "note", text: "x" + i, pos: null, cat: null, mode: null };
+    await putJSON(store, `fb/${song.id}/${String(i).padStart(10, "0")}.json`, ev);
+  }
+  const events = await loadSongEvents(store, song.id);
+  assert.equal(events.length, total);
+  assert.equal(events[total - 1].seq, total);
+  assert.equal((await loadSongEvents(store, song.id)).length, total, "second read from the cache is complete too");
+});
+
+test("parallel feedback writes never pass the limit", async () => {
+  const store = new SlowStore();
+  const now = Date.now();
+  const calm = await Promise.all(Array.from({ length: 20 }, (_, i) => writeAllowed(store, "sess-calm", now + (i % 5))));
+  assert.equal(calm.filter(Boolean).length, 20, "parallel writes under the limit all pass");
+  const results = await Promise.all(Array.from({ length: 45 }, (_, i) => writeAllowed(store, "sess-race", now + (i % 5))));
+  const ok = results.filter(Boolean).length;
+  assert.ok(ok <= 30, `at most 30 of 45 parallel writes allowed, got ${ok}`);
+  // Refused writes leave no marker behind.
+  const key = sha256("w:sess-race").slice(0, 32);
+  const markers = (await store.list(`wl/${Math.floor(now / 60_000)}/${key}`)).length + (await store.list(`wl/${Math.floor(now / 60_000) + 1}/${key}`)).length;
+  assert.equal(markers, ok);
 });
 
 test("feedback writes are also limited per client address", async () => {

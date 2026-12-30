@@ -26,7 +26,10 @@ export async function POST(req: Request) {
     if (!(await readAccess(ctx.store))) return fail(503, "Der Bereich ist noch nicht eingerichtet.");
     // Counted before the password check, so parallel guesses count too.
     const attempt = await startAttempt(ctx.store, ip);
-    if (attempt.wait) return fail(429, `Zu viele Versuche. Bitte in ${Math.ceil(attempt.wait / 60)} Minuten erneut versuchen.`, { "Retry-After": String(attempt.wait) });
+    if (attempt.wait) {
+      const min = Math.ceil(attempt.wait / 60);
+      return fail(429, `Zu viele Versuche. Bitte in ${min} ${min === 1 ? "Minute" : "Minuten"} erneut versuchen.`, { "Retry-After": String(attempt.wait) });
+    }
     const access = await checkPassword(ctx.store, role, body.password);
     if (!access) {
       await attempt.fail();

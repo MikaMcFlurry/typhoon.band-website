@@ -14,31 +14,68 @@ import {
   type StatusEvent,
 } from "./types.ts";
 
-// Feedback is an append-only log of small immutable files per song
-// ("fb/<songId>/<time>-<random>.json"). Ratings and note statuses are
-// events too (latest wins), so concurrent writers never overwrite each
-// other. Immutable files are cached per server instance after first read.
+// Feedback is an append-only log of small immutable files per song,
+// "fb/<songId>/<seq>.json". Ratings and note statuses are events too
+// (latest wins), so concurrent writers never overwrite each other.
+//
+// `seq` is the event's place in the log. A writer takes the next free number
+// (highest listed + 1) with a create-only write and, if another writer was
+// faster, reads the list again and takes the next one. Numbers therefore stay
+// gap-free, and an event that is stored later always gets the higher number,
+// on every server instance and regardless of clocks. `at` is display only.
+//
+// Immutable files are cached per server instance and store after first read
+// (the file names repeat from store to store, so never across stores).
 
-const seen = new Map<string, FeedbackEvent>();
+const caches = new WeakMap<Store, Map<string, FeedbackEvent>>();
 const SEEN_MAX = 50000;
+
+function cacheOf(store: Store) {
+  let seen = caches.get(store);
+  if (!seen) {
+    seen = new Map();
+    caches.set(store, seen);
+  }
+  return seen;
+}
+const EVENT_FILE = /^(\d{10})\.json$/;
+// A try fails only when another event was stored in between, so this bounds
+// the wait under heavy parallel writing without ever looping forever.
+const SEQ_TRIES = 100;
+
+async function eventNames(store: Store, songId: string) {
+  return (await store.list(`fb/${songId}`)).filter((e) => !e.dir && EVENT_FILE.test(e.name)).map((e) => e.name);
+}
+
+const seqOf = (name: string) => Number(name.slice(0, 10));
+const fileOf = (seq: number) => `${String(seq).padStart(10, "0")}.json`;
 
 export async function loadSongEvents(store: Store, songId: string): Promise<FeedbackEvent[]> {
   if (!isOpaqueId(songId)) return [];
   const prefix = `fb/${songId}`;
-  const names = (await store.list(prefix)).filter((e) => !e.dir && /^\d{13}-[A-Za-z0-9_-]{8,}\.json$/.test(e.name)).map((e) => e.name);
-  const missing = names.filter((n) => !seen.has(prefix + "/" + n));
+  const names = await eventNames(store, songId);
+  // Collected per call: the shared cache may be cleared at any moment
+  // (size cap) without dropping events from this answer.
+  const seen = cacheOf(store);
+  const found = new Map<string, FeedbackEvent>();
+  const missing: string[] = [];
+  for (const n of names) {
+    const hit = seen.get(prefix + "/" + n);
+    if (hit) found.set(n, hit);
+    else missing.push(n);
+  }
   for (let i = 0; i < missing.length; i += 12) {
     await Promise.all(
       missing.slice(i, i + 12).map(async (n) => {
         const ev = await getJSON<FeedbackEvent>(store, prefix + "/" + n);
-        if (ev && validEvent(ev, songId)) remember(prefix + "/" + n, ev);
+        if (!ev || !validEvent(ev, songId)) return;
+        const read = { ...ev, seq: seqOf(n) };
+        found.set(n, read);
+        remember(store, prefix + "/" + n, read);
       }),
     );
   }
-  return names
-    .map((n) => seen.get(prefix + "/" + n))
-    .filter((e): e is FeedbackEvent => !!e)
-    .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  return [...found.values()].sort((a, b) => a.seq - b.seq);
 }
 
 function validEvent(ev: FeedbackEvent, songId: string) {
@@ -49,40 +86,33 @@ function validEvent(ev: FeedbackEvent, songId: string) {
   return false;
 }
 
-async function append(store: Store, ev: FeedbackEvent) {
-  const name = `${String(ev.at).padStart(13, "0")}-${ev.id}.json`;
-  const key = `fb/${ev.songId}/${name}`;
-  await putJSON(store, key, ev, { ifAbsent: true });
-  remember(key, ev);
+async function append<T extends FeedbackEvent>(store: Store, ev: T): Promise<T> {
+  for (let i = 0; i < SEQ_TRIES; i++) {
+    const names = await eventNames(store, ev.songId);
+    const seq = names.reduce((max, n) => Math.max(max, seqOf(n)), 0) + 1;
+    const stored = { ...ev, seq, at: Date.now() };
+    const key = `fb/${ev.songId}/${fileOf(seq)}`;
+    if (await putJSON(store, key, stored, { ifAbsent: true })) {
+      remember(store, key, stored);
+      return stored;
+    }
+  }
+  throw new Error("feedback log busy");
 }
 
-function remember(key: string, ev: FeedbackEvent) {
+function remember(store: Store, key: string, ev: FeedbackEvent) {
+  const seen = cacheOf(store);
   if (seen.size >= SEEN_MAX) seen.clear();
   seen.set(key, ev);
 }
 
-// Event order must not depend on random ids: "latest wins" for ratings and
-// statuses. `at` is strictly increasing per instance and always after every
-// event already stored for the song (other instances, clock skew), so two
-// writes in the same millisecond keep the order in which they happened.
-let lastAt = 0;
-function nextAt(after = 0) {
-  const at = Math.max(Date.now(), lastAt + 1, after + 1);
-  lastAt = at;
-  return at;
-}
-
-async function latestAt(store: Store, songId: string) {
-  const events = await loadSongEvents(store, songId);
-  return events.length ? events[events.length - 1].at : 0;
-}
-
-function base(session: Session, songId: string, entryId: string, at: number) {
+function base(session: Session, songId: string, entryId: string) {
   return {
     id: token(9),
     songId,
     entryId,
-    at,
+    seq: 0,
+    at: 0,
     by: session.role === "admin" ? "Mika (Admin)" : session.name,
     byRole: session.role,
     byKey: session.role === "admin" ? "admin" : session.nameKey,
@@ -109,22 +139,18 @@ export function cleanNoteInput(body: Record<string, unknown>): { text: string; p
 }
 
 export async function addNote(store: Store, session: Session, songId: string, entryId: string, input: Exclude<ReturnType<typeof cleanNoteInput>, string>) {
-  const ev: NoteEvent = { ...base(session, songId, entryId, nextAt()), t: "note", ...input };
-  await append(store, ev);
-  return ev;
+  const ev: NoteEvent = { ...base(session, songId, entryId), t: "note", ...input };
+  return append(store, ev);
 }
 
 export async function addRating(store: Store, session: Session, songId: string, entryId: string, value: number) {
-  const ev: RatingEvent = { ...base(session, songId, entryId, nextAt(await latestAt(store, songId))), t: "rating", value };
-  await append(store, ev);
-  return ev;
+  const ev: RatingEvent = { ...base(session, songId, entryId), t: "rating", value };
+  return append(store, ev);
 }
 
 export async function addStatus(store: Store, session: Session, note: NoteEvent, status: NoteStatus) {
-  const after = await latestAt(store, note.songId);
-  const ev: StatusEvent = { ...base(session, note.songId, note.entryId, nextAt(after)), t: "status", noteId: note.id, status };
-  await append(store, ev);
-  return ev;
+  const ev: StatusEvent = { ...base(session, note.songId, note.entryId), t: "status", noteId: note.id, status };
+  return append(store, ev);
 }
 
 export function statusMap(events: FeedbackEvent[]) {

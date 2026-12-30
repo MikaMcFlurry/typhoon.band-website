@@ -186,6 +186,16 @@
   text-transform: uppercase;
   overflow-wrap: anywhere;
 }
+/* Section headings of the admin views, in the same stage face as song titles. */
+.mx-h2 {
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.375rem;
+  line-height: 1.1;
+  text-transform: uppercase;
+  color: var(--chalk);
+  overflow-wrap: anywhere;
+}
 .mx-song-meta {
   display: block;
   margin-top: 4px;
