@@ -46,14 +46,18 @@ export default function AdminNotes({ catalog }: { catalog: ClientCatalog | null 
       <div className="mx-box">
         <p className="mono-cap text-chalk-2">Export für die nächste Mix-Version</p>
         <p className="copy mt-2">Enthält nur Notizen mit Status „Akzeptiert“ – mit Song, Version, Zeitstelle und unverändertem Wortlaut.</p>
+        {/* Plain links on purpose: these are file downloads from an API route handler, not
+            pages, so client-side <Link> navigation/prefetch must not apply. */}
+        {/* eslint-disable @next/next/no-html-link-for-pages */}
         <div className="mt-4 flex flex-wrap gap-3">
-          <a className="btn-line btn-sm" href="/api/mixing/admin/export?format=md">
+          <a className="btn-line btn-sm" href="/api/mixing/admin/export?format=md" download>
             Markdown laden
           </a>
-          <a className="btn-line btn-sm" href="/api/mixing/admin/export?format=csv">
+          <a className="btn-line btn-sm" href="/api/mixing/admin/export?format=csv" download>
             CSV laden
           </a>
         </div>
+        {/* eslint-enable @next/next/no-html-link-for-pages */}
         <p className="mx-hint mt-2">{counts.akzeptiert} akzeptiert · wird nirgendwohin gesendet.</p>
       </div>
 
