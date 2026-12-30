@@ -29,6 +29,11 @@ const VERSION_RE = /^V(\d{1,3})\b\s*[–—-]?\s*(.*)$/;
 const CANDIDATE_RE = /^(T3-[A-Z0-9]{1,8})\b\s*[–—-]?\s*(.*)$/;
 const COMPARISON_RE = /^H(?:ö|oe)rvergleich\b/i;
 const INDEX_RE = /^Typhoon-H(?:ö|oe)rindex-(\d{4}-\d{2}-\d{2})\.md$/i;
+// Listening subfolders inside a version / candidate / comparison folder:
+// loudness-matched comparisons, listening copies, and per-song folders of a
+// candidate that covers several songs ("02", "07A").
+const SUBFOLDER_RE = /^(?:Vergleich|H(?:ö|oe)rkopien?|\d{1,2}[A-Z]?)$/i;
+const MAX_SUBFOLDERS = 12;
 
 const isMp3 = (i: SourceItem) =>
   !i.folder && i.mime === "audio/mpeg" && /\.mp3$/i.test(i.name) && i.size > 0 && i.size <= MAX_AUDIO_BYTES;
@@ -123,12 +128,13 @@ export async function importCatalog(
     return res;
   };
 
+  // Only the "Mixing & Mastering" folder inside the configured root is read.
+  // Without it nothing is imported: the root itself (raw recordings, other
+  // folders, loose files) is never taken as a stand-in.
   const root = await list(rootId);
   const mmFolder = root.items.find((i) => i.folder && MM_RE.test(i.name));
-  let mm: SourceListing;
-  if (mmFolder) mm = await list(mmFolder.id);
-  else if (root.items.some((i) => i.folder && SONG_RE.test(i.name))) mm = root;
-  else throw Error('Ordner "Mixing & Mastering" nicht gefunden');
+  if (!mmFolder) throw Error('Ordner "Mixing & Mastering" nicht gefunden');
+  const mm: SourceListing = await list(mmFolder.id);
 
   const prevSongs = new Map((prev?.songs ?? []).map((s) => [s.src, s]));
   const songFolders = mm.items
@@ -156,7 +162,7 @@ export async function importCatalog(
       code = "Hörvergleich";
       label = folder.name.replace(COMPARISON_RE, "").replace(/^\s*[–—-]\s*/, "").trim();
     } else {
-      warnings.push(`Unbekannter Ordner übersprungen: ${songCode} / ${folder.name.slice(0, 60)}`);
+      warnings.push(`Song ${songCode}: ein unbekannter Ordner wurde übersprungen.`);
       return null;
     }
     const listing = await list(folder.id);
@@ -164,7 +170,18 @@ export async function importCatalog(
     const info: SrcRef[] = listing.items.filter(isInfo).map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
     const qcItem = listing.items.find(isQc);
     let modified = folder.modified;
-    for (const sub of listing.items.filter((i) => i.folder).slice(0, 4)) {
+    // Only known listening subfolders, one level deep; anything else (raw
+    // data, stems, working folders) is skipped without being listed. Notes
+    // carry counts only: a skipped folder's name never reaches a client.
+    const subs = listing.items.filter((i) => i.folder);
+    const known = subs.filter((i) => SUBFOLDER_RE.test(i.name));
+    const unknown = subs.length - known.length;
+    if (unknown) warnings.push(`Song ${songCode} · ${code}: ${unknown} unbekannte${unknown === 1 ? "r" : ""} Unterordner übersprungen.`);
+    if (known.length > MAX_SUBFOLDERS) {
+      complete = false;
+      warnings.push(`Song ${songCode} · ${code}: nur ${MAX_SUBFOLDERS} von ${known.length} Unterordnern gelesen.`);
+    }
+    for (const sub of known.slice(0, MAX_SUBFOLDERS)) {
       const subList = await list(sub.id);
       for (const item of subList.items.filter(isMp3)) audio.push({ item, prefix: sub.name });
     }
@@ -218,9 +235,10 @@ export async function importCatalog(
 
   const entriesIn = async (items: SourceItem[], songCode: string) => {
     const folders = items.filter((i) => i.folder && (VERSION_RE.test(i.name) || CANDIDATE_RE.test(i.name) || COMPARISON_RE.test(i.name)));
-    for (const f of items.filter((i) => i.folder && !VERSION_RE.test(i.name) && !CANDIDATE_RE.test(i.name) && !COMPARISON_RE.test(i.name) && !TAKE_RE.test(i.name))) {
-      warnings.push(`Unbekannter Ordner übersprungen: ${songCode} / ${f.name.slice(0, 60)}`);
-    }
+    const unknown = items.filter(
+      (i) => i.folder && !VERSION_RE.test(i.name) && !CANDIDATE_RE.test(i.name) && !COMPARISON_RE.test(i.name) && !TAKE_RE.test(i.name),
+    ).length;
+    if (unknown) warnings.push(`Song ${songCode}: ${unknown} unbekannte${unknown === 1 ? "r" : ""} Ordner übersprungen.`);
     const entries = (await mapLimit(folders, 4, (f) => entryFrom(f, songCode))).filter((e): e is CatEntry => !!e);
     return entries;
   };

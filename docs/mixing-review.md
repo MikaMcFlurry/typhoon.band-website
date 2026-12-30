@@ -79,7 +79,12 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   a configuration exists, the call returns `409`. The Drive folder ID goes in the request
   body and is stored only in the private bucket, never in git.
 - **Imported content.** The importer reads only MP3 files and small info/QC text files
-  inside "Mixing & Mastering". It never reads WAV/premaster files, raw recordings, the
+  inside the "Mixing & Mastering" folder of the configured root. If that folder is
+  missing, the sync stops; the root itself is never read in its place. Inside an entry
+  folder only the listening subfolders `Vergleich`, `Hörkopien`/`Hoerkopien` and per-song
+  folders (`02`, `07A`) are read, one level deep, at most 12 (more marks the import
+  incomplete); any other subfolder is skipped unlisted. Notes about skipped folders give
+  only a count, never a folder name. It never reads WAV/premaster files, raw recordings, the
   raw-data folder or Google Docs. Info texts are sanitised before display: URLs, paths
   and ID-like tokens are removed, and headings never show source file names.
 - **Feedback order.** Each feedback event gets a strictly increasing time, so the latest
@@ -104,6 +109,7 @@ Mixing & Mastering/
   <NN[A|B]> – <name>/              song (folder name is shown; Mika can set a title)
     [Take A – …/ | Take B – …/]    takes, shown as separate tabs
       V<nn> – <label>/             own version → entry
+        [Vergleich/ | Hörkopien/ | 07A/]  listening subfolders, read one level deep
       T3-<X> …/                    T3 candidate → entry
       Hörvergleich …/              listening comparison → entry
     <loose A/B comparison MP3s>    → "Vergleichsdateien" entry
@@ -122,6 +128,18 @@ back to the other one and says so. LUFS values come from `*-QC.json` when presen
 Each sync adds new folders and files in the admin view, hidden. Admins can re-read the
 folder at any time with "Ordner neu einlesen". An automatic re-read also runs when an
 admin opens the page and the last import is older than 15 minutes.
+
+The folder listing comes from the Drive folder page, where it is a JavaScript string
+holding JSON. All of its escapes are undone in one pass (`\xNN`, doubled backslashes, the
+JSON's own `\u0026` for `&`, line continuations), so names like "Mixing & Mastering"
+match. A malformed escape makes the listing unreadable rather than changing a name.
+
+If a sync fails, the admin sees a fixed cause and the server log gets a fixed class
+(`folder-missing`, `drive`, `storage`, `unknown`), never an id, a file name or an error
+text from outside. Only Drive and folder failures promise that the previous state is
+kept, because they happen before anything is saved. Once the new catalog is saved, the
+sync reports success even if the follow-up share check fails; the band side checks every
+share against the current contents on each request anyway.
 
 ## Feedback and export
 

@@ -37,13 +37,17 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
   const runSync = useCallback(async () => {
     setSync({ busy: true, msg: "Ordner wird eingelesen …" });
     try {
-      const res = await send<{ added: number; changed: number; complete: boolean; warnings: string[] }>("/api/mixing/admin/sync", {});
+      const res = await send<{ added: number; changed: number; sharesChecked?: boolean; complete: boolean; warnings: string[] }>(
+        "/api/mixing/admin/sync",
+        {},
+      );
       await load();
       setSync({
         busy: false,
         msg:
           (res.added > 0 ? `${res.added} neue ${res.added === 1 ? "Version" : "Versionen"} eingelesen – verborgen, bis du sie freigibst.` : "Keine neuen Versionen.") +
           (res.changed > 0 ? ` ${res.changed} freigegebene ${res.changed === 1 ? "Version hat" : "Versionen haben"} sich geändert und ${res.changed === 1 ? "ist" : "sind"} für die Band verborgen, bis du erneut freigibst.` : "") +
+          (res.sharesChecked === false ? " Die Freigaben konnten gerade nicht geprüft werden; geänderte Versionen bleiben trotzdem verborgen." : "") +
           (res.complete ? "" : " Hinweis: Nicht alle Ordner konnten vollständig gelesen werden."),
       });
     } catch (e) {

@@ -1,5 +1,6 @@
 // Unit tests for the private mix review (/mixing). Run: node --test tests/
-// Uses only the placeholder source and in-memory / temp-dir stores.
+// Uses the placeholder source, made-up Drive listing pages and in-memory /
+// temp-dir stores; no network.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 import { importCatalog, sanitizeInfo, parseIndex, idLike } from "../src/lib/mixing/importer.ts";
+import { decodeListing, unescapeJsString } from "../src/lib/mixing/drive.ts";
 import { PlaceholderSource, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
 import { MemoryStore, FileStore, putJSON, getJSON } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
@@ -82,6 +84,115 @@ test("import reads only Mixing & Mastering, skips raw data and WAVs", async () =
   assert.deepEqual(cat.songs.map((s) => s.code), ["01", "02", "03"]);
   assert.equal(cat.complete, true);
   assert.ok(cat.indexStand, "Hörindex stand parsed");
+});
+
+// The Drive folder page embeds its listing as a single-quoted JavaScript
+// string holding JSON: the JSON escapes "&", "<", ">", "=" as \u0026 and
+// so on, and the JS string doubles every backslash and writes quotes and
+// brackets as \xNN.
+function drivePage(folderId, items) {
+  const rows = items.map(([id, name, mime, size = 0]) => {
+    const row = [id, [folderId], name, mime];
+    row[10] = Date.UTC(2026, 0, 2);
+    row[13] = size;
+    return row;
+  });
+  const json = JSON.stringify([rows, null]).replace(/[&<>=]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const literal = json
+    .replaceAll("\\", "\\\\")
+    .replace(/["'[\]]/g, (c) => "\\x" + c.charCodeAt(0).toString(16));
+  return `<script>window['_DRIVE_ivd'] = '${literal}';if (window['_DRIVE_ivdc']) {}</script>`;
+}
+
+test("Drive listings decode names with &, quotes and backslashes", async () => {
+  const FOLDER = "application/vnd.google-apps.folder";
+  const names = ["Mixing & Mastering", 'Probe "laut" <1>', "Kurt's Mix = gut", "Pfad\\Teil", "Grün – Ölfass"];
+  const page = drivePage("rootFolder01", names.map((n, i) => [`exampleItem${i}xyz`, n, FOLDER]));
+  const listing = decodeListing(page, "rootFolder01");
+  assert.deepEqual(listing.items.map((i) => i.name), names);
+  assert.equal(listing.complete, true);
+  assert.equal(unescapeJsString("a\\x26b\\\\u0026c\\'d"), "a&b\\u0026c'd");
+  // Line continuations (LF, CRLF, U+2028/2029) vanish; broken escapes are refused.
+  assert.equal(unescapeJsString("a\\\nb\\\r\nc\\\u2028d\\\u2029e"), "abcde");
+  for (const bad of ["a\\xZZ", "a\\x4", "a\\u12", "a\\u12G4", "a\\1"]) {
+    assert.throws(() => unescapeJsString(bad), /Drive listing unreadable/, bad);
+  }
+  assert.throws(() => decodeListing("window['_DRIVE_ivd'] = '\\x5b\\xZZ';", "rootFolder01"), /Drive listing unreadable/);
+
+  // The importer finds the "Mixing & Mastering" folder through such a page,
+  // reads known listening subfolders and never lists raw-data folders.
+  const pages = {
+    rootFolder01: [["mmFolder0001", "Mixing & Mastering", FOLDER], ["rawFolder001", "Rohdaten – Probe", FOLDER]],
+    mmFolder0001: [["songFolder01", "01 – Probe & Test", FOLDER]],
+    songFolder01: [["verFolder001", "V01 – Erste \"Fassung\"", FOLDER]],
+    verFolder001: [
+      ["mp3File00001", "Probe-V01-Master.mp3", "audio/mpeg", 1000],
+      ["cmpFolder001", "Vergleich", FOLDER],
+      ["rawSubFold01", "Rohdaten/Archiv/GEHEIM_TAKE.wav", FOLDER],
+    ],
+    cmpFolder001: [["mp3File00002", "Probe-V01-Vergleich.mp3", "audio/mpeg", 1000]],
+    rawSubFold01: [["mp3File00003", "Rohspur.mp3", "audio/mpeg", 1000]],
+  };
+  const listed = [];
+  const sourceFor = (tree) => ({
+    kind: "drive",
+    listFolder: async (id) => {
+      listed.push(id);
+      return decodeListing(drivePage(id, tree[id] ?? []), id);
+    },
+    fetchText: async (id) => {
+      listed.push("read:" + id);
+      return "";
+    },
+    fetchAudio: async () => {
+      throw Error("no audio in this test");
+    },
+  });
+  const { catalog: cat } = await importCatalog(sourceFor(pages), "rootFolder01", ID_KEY, null, Date.UTC(2026, 11, 30));
+  assert.ok(!listed.includes("rawFolder001"), "raw-data folder must never be listed");
+  assert.ok(!listed.includes("rawSubFold01"), "raw-data subfolder must never be listed");
+  assert.ok(listed.includes("cmpFolder001"), "comparison subfolder is read");
+  assert.equal(cat.songs.length, 1);
+  assert.equal(cat.songs[0].label, "Probe & Test");
+  const [entry] = allEntries(cat).map((x) => x.entry);
+  assert.equal(entry.label, 'Erste "Fassung"');
+  assert.deepEqual(entry.files.map((f) => f.name).sort(), ["Probe-V01-Master.mp3", "Probe-V01-Vergleich.mp3"]);
+  assert.ok(entry.main && entry.compare);
+  assert.ok(cat.warnings.includes("Song 01 · V01: 1 unbekannter Unterordner übersprungen."));
+  // A skipped folder's name reaches no client: not the sync answer (it sends
+  // catalog.warnings) and not the admin catalog view.
+  const adminView = JSON.stringify(catalogView(cat, session("admin"), new Map(), {}, false));
+  for (const out of [JSON.stringify(cat.warnings), adminView]) {
+    assert.ok(!/Rohdaten|GEHEIM/.test(out), "skipped folder name leaked");
+  }
+  assert.equal(cat.complete, true);
+
+  // More listening subfolders than the cap: the import says it is incomplete.
+  listed.length = 0;
+  const many = {
+    rootFolder01: [["mmFolder0001", "Mixing & Mastering", FOLDER]],
+    mmFolder0001: [["songFolder01", "01 – Probe", FOLDER]],
+    songFolder01: [["verFolder001", "T3-Z Probe – mehrere Songs", FOLDER]],
+    verFolder001: Array.from({ length: 13 }, (_, i) => [`songSub${String(i).padStart(4, "0")}`, String(i + 1).padStart(2, "0"), FOLDER]),
+  };
+  const { catalog: capped } = await importCatalog(sourceFor(many), "rootFolder01", ID_KEY, null);
+  assert.equal(listed.filter((id) => id.startsWith("songSub")).length, 12);
+  assert.equal(capped.complete, false);
+  assert.ok(capped.warnings.includes("Song 01 · T3-Z: nur 12 von 13 Unterordnern gelesen."));
+
+  // Without "Mixing & Mastering" nothing is imported: numbered folders, loose
+  // files and an index next to the raw data are never taken instead.
+  listed.length = 0;
+  const noMm = {
+    rootFolder02: [
+      ["rawSong0001", "01 – Rohaufnahme", FOLDER],
+      ["rawMp300001", "Probe-Spur.mp3", "audio/mpeg", 1000],
+      ["rootIndex01", "Typhoon-Hörindex-2026-01-02.md", "text/markdown", 100],
+    ],
+    rawSong0001: [["rawVersion1", "V01 – Roh", FOLDER]],
+  };
+  await assert.rejects(importCatalog(sourceFor(noMm), "rootFolder02", ID_KEY, null), /Mixing & Mastering/);
+  assert.deepEqual(listed, ["rootFolder02"]);
 });
 
 test("versions, candidate, comparison, takes and current markers", async () => {
