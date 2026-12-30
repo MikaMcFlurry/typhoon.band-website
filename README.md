@@ -55,7 +55,7 @@ npm run build   # production build
 
 ```text
 src/
-  middleware.ts                 # locale redirect (Accept-Language) + admin Supabase session refresh
+  middleware.ts                 # locale redirect (Accept-Language) + admin Supabase session refresh; /mixing passthrough (noindex)
   app/
     [locale]/
       layout.tsx                # root layout: <html lang>, fonts (Big Shoulders + Schibsted Grotesk + Martian Mono), metadata, DictProvider
@@ -68,6 +68,8 @@ src/
         layout.tsx              # admin top bar (.admin-root = Version B look); auth gating happens per route
         login/, change-password/, booking/, shows/, media/, music/, members/,
         settings/assets/, legal/, seo/, platform-links/, consent/
+    mixing/                     # private mix review (own root layout, noindex) — docs/mixing-review.md
+    api/mixing/                 # its session, catalog, audio (Range), feedback, setup and admin routes
     api/booking/route.ts        # POST handler (same-origin JSON, rate limit, validation, Supabase + Resend)
     api/admin/auth/logout/      # POST handler — clears Supabase session cookies
     sitemap.ts, robots.ts, manifest.ts
@@ -83,6 +85,7 @@ src/
   i18n/                         # locale registry + dictionaries (de/en/tr)
   lib/
     admin/                      # admin-only helpers (auth guard, bookings, shows, media, songs, members, legal, seo, platform links)
+    mixing/                     # mix review: sessions, private store, Drive/placeholder source, importer, feedback
     content/                    # Supabase-first / static-fallback content provider (request-memoised)
     env.ts, site-url.ts         # env access + canonical site URL
     supabase/                   # typed clients + SSR auth + booking writer
@@ -210,7 +213,13 @@ SUPABASE_SERVICE_ROLE_KEY         # SERVER ONLY — never NEXT_PUBLIC
 RESEND_API_KEY                    # SERVER ONLY — never NEXT_PUBLIC
 BOOKING_EMAIL                     # recipient address (booking@typhoon.band)
 WEBSITE_FROM_EMAIL                # must be a Resend-verified domain
+MIXING_STORE_DIR                  # LOCAL ONLY: enables /mixing with file storage
+MIXING_SOURCE                     # LOCAL ONLY: placeholder (default) | drive
+MIXING_SETUP_TOKEN_SHA256         # LOCAL ONLY: digest of a local setup token
 ```
+
+Production `/mixing` needs no new variables (see
+[Private mix review](#private-mix-review-mixing)).
 
 ### Vercel deploy checklist
 
@@ -515,6 +524,25 @@ JPG/PNG/WebP) and makes the RLS helper functions `SECURITY DEFINER` with an
 empty `search_path`. It was verified against a local Postgres 16 with all
 earlier migrations applied. Apply it in the Supabase SQL editor after a
 backup.
+
+## Private mix review (/mixing)
+
+`/mixing` is a private, noindex area where the band listens to unreleased mixes and
+leaves feedback. It has its own server-side roles: Mika's admin password, plus a
+separate band password with a self-chosen name. Every version stays hidden until Mika
+shares it individually, and a revocation takes effect on the next request, including
+direct audio URLs. A share covers the exact files Mika reviewed: if a sync finds changed
+files in a shared version, the band loses it until Mika shares it again.
+
+Audio streams through an auth-checked Range route from the authorised Drive folder. The
+folder's own link sharing is unchanged: whoever has the Drive link can still open it
+directly (see the known limit in the docs). Data
+lives in a private Supabase bucket `mix-review` that only the service role can reach.
+Vercel previews keep the area disabled. Locally it uses placeholder tones.
+
+Architecture, security model, one-time setup and local tests are described in
+[`docs/mixing-review.md`](docs/mixing-review.md). Never commit passwords, the setup
+token or the Drive folder ID.
 
 ## Deferred / next batches
 

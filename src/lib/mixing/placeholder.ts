@@ -1,0 +1,163 @@
+import { createHash } from "node:crypto";
+import type { AudioChunk, Source, SourceItem, SourceListing } from "./types.ts";
+
+// Synthetic stand-in for the private Drive folder, for local runs, tests and
+// reviewers. It mirrors the real folder SHAPE (songs, takes, versions, T3
+// candidate, listening comparisons, info and QC files) with neutral names
+// and generated sine tones. It contains no real audio and no real names.
+// Never used in production (see runtime.ts).
+
+export const PLACEHOLDER_ROOT = "ph-root";
+
+type Node = { name: string; mime: string; seconds?: number; level?: number; text?: string; children?: string[] };
+
+const SEC = 24;
+const nodes = new Map<string, Node>();
+const folder = (id: string, name: string, children: string[]) =>
+  nodes.set(id, { name, mime: "application/vnd.google-apps.folder", children });
+const mp3 = (id: string, name: string, seconds = SEC, level = 0.42) => nodes.set(id, { name, mime: "audio/mpeg", seconds, level });
+const txt = (id: string, name: string, text: string, mime = "text/plain") => nodes.set(id, { name, mime, text });
+
+const info = (v: string) =>
+  `TYPHOON | PLATZHALTER | ${v}\n\nPROGRAMM / METHODE\nSynthetischer Sinuston für Tests. Kein echtes Audiomaterial.\n` +
+  `Quelle (wird entfernt): https://example.invalid/datei/ABCdef1234567890XYZabc\nPfad (wird entfernt): C:\\Users\\test\\mix\\${v}.wav\n`;
+const qc = (master: string, compare: string, i: number) =>
+  JSON.stringify({ target_LUFS: -18, comparison_target: -23.5, results: { [master]: { I: i, TP: -1.1, LRA: 6.2 }, [compare]: { I: -23.5, TP: -6.1, LRA: 6.2 } } });
+
+folder(PLACEHOLDER_ROOT, "29.12. (Platzhalter)", ["ph-mm", "ph-raw", "ph-raw-wav"]);
+folder("ph-raw", "Rohdaten – Platzhalter (wird nie gelesen)", ["ph-raw-mp3"]);
+mp3("ph-raw-mp3", "Rohspur-Platzhalter.mp3");
+nodes.set("ph-raw-wav", { name: "Stem-Platzhalter.wav", mime: "audio/x-wav", seconds: 4 });
+folder("ph-mm", "Mixing & Mastering", ["ph-s1", "ph-s2", "ph-s3", "ph-index", "ph-doc"]);
+nodes.set("ph-doc", { name: "Workflow-Dokument (Platzhalter)", mime: "application/vnd.google-apps.document" });
+txt(
+  "ph-index",
+  "Typhoon-Hörindex-2030-01-01.md",
+  "# Platzhalter-Hörindex\nStand 01.01.2030, 08:00 MEZ. Testdaten.\n\n| Kennung | Originalblock | Zeit | Dauer | Fassung | Hörkopie | Mix/Info |\n|---|---:|---|---:|---|---|---|\n" +
+    "| 01 | 01 | 00:00 | 00:24 | V02 | [MP3](https://example.invalid/a) | [Ordner](https://example.invalid/b) |\n" +
+    "| 02 – Take A | 02 | 00:30 | 00:24 | V01 | x | x |\n| 02 – Take B | 03 | 01:00 | 00:24 | V01 | x | x |\n| 03 | 04 | 01:30 | 00:24 | V00 unverändert | x | x |\n",
+  "text/markdown",
+);
+
+// Song 01: versions, a T3 candidate and a listening comparison.
+folder("ph-s1", "01 – Testblock (Platzhalter, kein echtes Audio)", ["ph-s1-v00", "ph-s1-v01", "ph-s1-v02", "ph-s1-t3", "ph-s1-cmp"]);
+folder("ph-s1-v00", "V00 – Rohmix (Platzhalter)", ["ph-s1-v00-c", "ph-s1-v00-i"]);
+mp3("ph-s1-v00-c", "Typhoon-01-V00-Songcut-Vergleich.mp3", SEC, 0.2);
+txt("ph-s1-v00-i", "V00-Info.txt", info("V00"));
+folder("ph-s1-v01", "V01 – Testmix hell (Platzhalter)", ["ph-s1-v01-m", "ph-s1-v01-c", "ph-s1-v01-x", "ph-s1-v01-w", "ph-s1-v01-i", "ph-s1-v01-q"]);
+mp3("ph-s1-v01-m", "Typhoon-01-V01-Musikalischer-Mix-Master.mp3", SEC, 0.5);
+mp3("ph-s1-v01-c", "Typhoon-01-V01-Musikalischer-Mix-Vergleich.mp3", SEC, 0.2);
+mp3("ph-s1-v01-x", "Solo-Hoervergleich-V01-00m10s.mp3", 5, 0.2);
+nodes.set("ph-s1-v01-w", { name: "Typhoon-01-V01-Musikalischer-Mix-Master.wav", mime: "audio/x-wav", seconds: 4 });
+txt("ph-s1-v01-i", "V01-Info.txt", info("V01"));
+txt("ph-s1-v01-q", "V01-Master-QC.json", qc("Typhoon-01-V01-Musikalischer-Mix-Master.wav", "Typhoon-01-V01-Musikalischer-Mix-Vergleich.mp3", -17.4), "application/json");
+folder("ph-s1-v02", "V02 – Testmix warm (Platzhalter)", ["ph-s1-v02-m", "ph-s1-v02-c", "ph-s1-v02-i", "ph-s1-v02-q"]);
+mp3("ph-s1-v02-m", "Typhoon-01-V02-Musikalischer-Mix-Master.mp3", SEC, 0.6);
+mp3("ph-s1-v02-c", "Typhoon-01-V02-Musikalischer-Mix-Vergleich.mp3", SEC, 0.2);
+txt("ph-s1-v02-i", "V02-Info.txt", info("V02"));
+txt("ph-s1-v02-q", "V02-Master-QC.json", qc("Typhoon-01-V02-Musikalischer-Mix-Master.wav", "Typhoon-01-V02-Musikalischer-Mix-Vergleich.mp3", -16.1), "application/json");
+folder("ph-s1-t3", "T3-A Testkandidat – Song 01", ["ph-s1-t3-h", "ph-s1-t3-i", "ph-s1-t3-v"]);
+mp3("ph-s1-t3-h", "Typhoon-01-T3-A-Hoerkopie.mp3", SEC, 0.45);
+txt("ph-s1-t3-i", "T3-A-Info.txt", info("T3-A"));
+folder("ph-s1-t3-v", "Vergleich", ["ph-s1-t3-v1", "ph-s1-t3-v2"]);
+mp3("ph-s1-t3-v1", "01-A-vorher-V00-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-s1-t3-v2", "01-B-nachher-T3-A-gleich-laut.mp3", SEC, 0.2);
+folder("ph-s1-cmp", "Hörvergleich – V01 gegen V02 (gleich laut)", ["ph-s1-cmp-a", "ph-s1-cmp-b", "ph-s1-cmp-i"]);
+mp3("ph-s1-cmp-a", "A-V01-gleichlaut.mp3", SEC, 0.2);
+mp3("ph-s1-cmp-b", "B-V02-gleichlaut.mp3", SEC, 0.2);
+txt("ph-s1-cmp-i", "Info.txt", "Hörvergleich (Platzhalter): beide Dateien auf gleiche Lautheit gebracht.");
+
+// Song 02: two takes of the same piece plus a loose take comparison.
+folder("ph-s2", "02 – Zwei Takes (Platzhalter)", ["ph-s2-ta", "ph-s2-tb", "ph-s2-la", "ph-s2-lb"]);
+folder("ph-s2-ta", "Take A – Platzhalter (technisch bevorzugt)", ["ph-s2-ta-v01"]);
+folder("ph-s2-ta-v01", "V01 – Testmix (Platzhalter)", ["ph-s2-ta-m", "ph-s2-ta-c", "ph-s2-ta-i"]);
+mp3("ph-s2-ta-m", "Typhoon-02-Take-A-V01-Songcut-Master.mp3", SEC, 0.5);
+mp3("ph-s2-ta-c", "Typhoon-02-Take-A-V01-Songcut-Vergleich.mp3", SEC, 0.2);
+txt("ph-s2-ta-i", "V01-Songcut-Info.txt", info("Take A V01"));
+folder("ph-s2-tb", "Take B – Platzhalter (Alternative)", ["ph-s2-tb-v01"]);
+folder("ph-s2-tb-v01", "V01 – Testmix (Platzhalter)", ["ph-s2-tb-m", "ph-s2-tb-c"]);
+mp3("ph-s2-tb-m", "Typhoon-02-Take-B-V01-Songcut-Master.mp3", SEC, 0.5);
+mp3("ph-s2-tb-c", "Typhoon-02-Take-B-V01-Songcut-Vergleich.mp3", SEC, 0.2);
+mp3("ph-s2-la", "Typhoon-02-Take-A-V01-Vergleich.mp3", SEC, 0.2);
+mp3("ph-s2-lb", "Typhoon-02-Take-B-V01-Vergleich.mp3", SEC, 0.2);
+
+// Song 03: only a raw mix.
+folder("ph-s3", "03 – Nur Rohmix (Platzhalter)", ["ph-s3-v00"]);
+folder("ph-s3-v00", "V00 – Rohmix (Platzhalter)", ["ph-s3-v00-c"]);
+mp3("ph-s3-v00-c", "Typhoon-03-V00-Songcut-Vergleich.mp3", SEC, 0.2);
+
+const RATE = 16000;
+const wavCache = new Map<string, Uint8Array>();
+
+function seedOf(id: string) {
+  return createHash("sha256").update(id).digest().readUInt32BE(0);
+}
+
+export function placeholderWav(id: string, seconds: number, level: number): Uint8Array {
+  const cached = wavCache.get(id);
+  if (cached) return cached;
+  const samples = Math.round(RATE * seconds);
+  const buf = Buffer.alloc(44 + samples * 2);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + samples * 2, 4);
+  buf.write("WAVEfmt ", 8, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(RATE, 24);
+  buf.writeUInt32LE(RATE * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(samples * 2, 40);
+  const seed = seedOf(id);
+  const freq = 196 * Math.pow(2, (seed % 12) / 12);
+  for (let n = 0; n < samples; n++) {
+    const t = n / RATE;
+    const env = Math.min(1, t / 0.05, (seconds - t) / 0.05);
+    let v = Math.sin(2 * Math.PI * freq * t) * 0.8 + Math.sin(2 * Math.PI * freq * 1.5 * t) * 0.2;
+    // A tick every second (double tick every 5 s) makes seeking audible.
+    const inSec = t % 1;
+    const tick = inSec < 0.03 || (Math.floor(t) % 5 === 0 && inSec > 0.08 && inSec < 0.11);
+    if (tick) v += Math.sin(2 * Math.PI * 1800 * t) * 0.6;
+    buf.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(v * level * env * 32767))), 44 + n * 2);
+  }
+  const out = new Uint8Array(buf);
+  wavCache.set(id, out);
+  return out;
+}
+
+function itemFor(id: string): SourceItem {
+  const n = nodes.get(id)!;
+  const isFolder = n.mime === "application/vnd.google-apps.folder";
+  let size = 0;
+  if (n.text) size = Buffer.byteLength(n.text);
+  else if (n.seconds) size = 44 + Math.round(RATE * n.seconds) * 2;
+  return { id, name: n.name.normalize("NFC"), mime: n.mime, size, modified: Date.UTC(2026, 11, 30, 8), folder: isFolder };
+}
+
+export class PlaceholderSource implements Source {
+  readonly kind = "placeholder" as const;
+
+  async listFolder(id: string): Promise<SourceListing> {
+    const n = nodes.get(id);
+    if (!n?.children) throw Error("Unknown folder");
+    return { items: n.children.map(itemFor), complete: true };
+  }
+
+  async fetchText(id: string, maxBytes: number): Promise<string> {
+    const n = nodes.get(id);
+    if (!n?.text || Buffer.byteLength(n.text) > maxBytes) throw Error("Unknown text");
+    return n.text;
+  }
+
+  async fetchAudio(id: string, range: { start: number; end: number } | null): Promise<AudioChunk> {
+    const n = nodes.get(id);
+    if (!n || n.mime !== "audio/mpeg" || !n.seconds) throw Error("Unknown audio");
+    const wav = placeholderWav(id, n.seconds, n.level ?? 0.4);
+    const total = wav.byteLength;
+    if (!range) return { status: 200, body: wav, start: 0, end: total - 1, total, type: "audio/wav" };
+    const end = Math.min(range.end, total - 1);
+    return { status: 206, body: wav.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/wav" };
+  }
+}

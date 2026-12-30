@@ -1,0 +1,710 @@
+/* Private mix review (/mixing). Stage world tokens from globals.css:
+   square cuts, no gradients or glows, pink = audio / now playing,
+   orange = the one primary action per form, green = shared with the band.
+   Every hit area ≥ 44px; inputs 16px; no horizontal overflow at 320px. */
+
+.mx-gate {
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: 32px 16px calc(32px + env(safe-area-inset-bottom));
+}
+.mx-gate-box {
+  width: 100%;
+  max-width: 440px;
+  border-top: 6px solid var(--tape-pink);
+  background: var(--deck-2);
+  padding: 28px 20px 24px;
+}
+@media (min-width: 640px) {
+  .mx-gate-box {
+    padding: 36px 32px 28px;
+  }
+}
+
+.mx-app {
+  min-height: 100svh;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.mx-top {
+  border-bottom: 1px solid var(--rule);
+  background: var(--deck);
+}
+.mx-top-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-bottom: 14px;
+}
+.mx-who {
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.5rem;
+  text-transform: uppercase;
+  line-height: 1.1;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.mx-tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mx-tabs button {
+  min-height: 44px;
+  padding: 0 14px;
+  background: transparent;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  color: var(--chalk-2);
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.0625rem;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mx-tabs button[aria-pressed="true"] {
+  color: var(--chalk);
+  border-bottom-color: var(--chalk);
+}
+.mx-main {
+  padding-top: 24px;
+  padding-bottom: 96px;
+}
+/* Room for the fixed player dock while a song is open. */
+.mx-app[data-dock] .mx-main {
+  padding-bottom: calc(200px + env(safe-area-inset-bottom));
+}
+
+.mx-banner {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  background: var(--gaffer);
+  color: var(--on-tape);
+  font-weight: 600;
+}
+.mx-box {
+  background: var(--deck-2);
+  border: 1px solid var(--rule);
+  padding: 16px;
+}
+@media (min-width: 640px) {
+  .mx-box {
+    padding: 20px;
+  }
+}
+.mx-import {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  justify-content: space-between;
+}
+.mx-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-start;
+}
+.mx-intro {
+  padding-block: 8px 8px;
+}
+.mx-hint {
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--chalk-2);
+}
+.mx-legend {
+  font-size: 0.8125rem;
+  color: var(--chalk-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mx-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--rule-2);
+  color: var(--chalk-2);
+  font-size: 0.75rem;
+}
+.mx-badge-strong {
+  border-color: var(--chalk);
+  color: var(--chalk);
+}
+
+/* Song list (accordion). */
+.mx-songs {
+  margin-top: 24px;
+  border-top: 1px solid var(--rule);
+}
+.mx-song {
+  border-bottom: 1px solid var(--rule);
+}
+.mx-song-head {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 72px;
+  padding: 12px 4px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mx-song-head:hover .mx-song-title {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1px;
+}
+.mx-song-code {
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 2rem;
+  line-height: 1;
+  min-width: 2.6ch;
+  color: var(--chalk-2);
+}
+.mx-song[data-open] .mx-song-code {
+  color: var(--tape-pink);
+}
+.mx-song-title {
+  display: block;
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.375rem;
+  line-height: 1.1;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+/* Section headings of the admin views, in the same stage face as song titles. */
+.mx-h2 {
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.375rem;
+  line-height: 1.1;
+  text-transform: uppercase;
+  color: var(--chalk);
+  overflow-wrap: anywhere;
+}
+.mx-song-meta {
+  display: block;
+  margin-top: 4px;
+  color: var(--chalk-2);
+  font-size: 0.75rem;
+}
+.mx-song-arrow {
+  width: 44px;
+  text-align: center;
+  font-size: 1.5rem;
+  color: var(--chalk-2);
+}
+
+.mx-panel {
+  padding: 4px 0 28px;
+}
+.mx-title-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+  margin-bottom: 20px;
+}
+.mx-title-form .grow {
+  flex: 1 1 220px;
+}
+.mx-grid {
+  display: grid;
+  gap: 28px;
+}
+@media (min-width: 960px) {
+  .mx-grid {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 40px;
+  }
+}
+
+/* Chips: takes, versions, files, filters. Selected = pink (audio). */
+.mx-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mx-chip {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 4px 14px;
+  border: 2px solid var(--chalk-3);
+  background: var(--deck);
+  color: var(--chalk);
+  font-size: 0.9375rem;
+  line-height: 1.15;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out);
+}
+.mx-chip:hover {
+  border-color: var(--chalk-2);
+}
+.mx-chip[aria-pressed="true"] {
+  background: var(--tape-pink);
+  border-color: var(--tape-pink);
+  color: var(--on-tape);
+}
+.mx-chip-sub {
+  font-size: 0.75rem;
+  opacity: 0.8;
+}
+.mx-chip-v {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-stretch: 87.5%;
+  font-size: 0.875rem;
+  align-items: center;
+}
+/* Admin marker: shared with the band (green corner), current listening
+   version (chalk underline). */
+.mx-chip-v[data-shared="yes"]::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 12px;
+  height: 12px;
+  background: var(--tape-green);
+  outline: 2px solid var(--deck);
+}
+.mx-chip-v[data-current="yes"]::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 4px;
+  height: 2px;
+  background: currentColor;
+}
+.mx-dot {
+  display: inline-block;
+  vertical-align: middle;
+}
+.mx-dot[data-shared="yes"] {
+  width: 10px;
+  height: 10px;
+  background: var(--tape-green);
+}
+.mx-dot[data-current="yes"] {
+  width: 14px;
+  height: 2px;
+  background: var(--chalk);
+}
+.mx-chip-cat > span {
+  min-height: 44px;
+  font-size: 0.875rem;
+}
+/* Category and role chips are not booking: selected = chalk, not orange. */
+.mx-chip-cat > input:checked + span,
+.mx-role > input:checked + span {
+  background: var(--chalk);
+  border-color: var(--chalk);
+  color: var(--on-tape);
+}
+/* Neutral chips (filters): pink stays reserved for audio. */
+.mx-chip-n[aria-pressed="true"] {
+  background: var(--chalk);
+  border-color: var(--chalk);
+  color: var(--on-tape);
+}
+
+.mx-entry {
+  border-left: 3px solid var(--tape-pink);
+  padding-left: 14px;
+}
+.mx-share {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+/* Segmented control (level match, note scope). */
+.mx-seg {
+  display: inline-flex;
+  border: 2px solid var(--chalk-3);
+}
+.mx-seg button {
+  min-height: 44px;
+  padding: 0 16px;
+  background: transparent;
+  border: 0;
+  color: var(--chalk);
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.0625rem;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.mx-seg button + button {
+  border-left: 2px solid var(--chalk-3);
+}
+.mx-seg button[aria-pressed="true"] {
+  background: var(--tape-pink);
+  color: var(--on-tape);
+}
+.mx-seg-sm button[aria-pressed="true"] {
+  background: var(--chalk);
+}
+.mx-seg-sm button {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-stretch: 87.5%;
+  font-weight: 400;
+  font-size: 0.75rem;
+  padding: 0 12px;
+}
+
+/* Transport: one dock fixed to the bottom of the screen while a song is
+   open. It never covers the controls above it (the page reserves room)
+   and stays at hand while writing a note. */
+.mx-transport {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  background: var(--deck-3);
+  border-top: 3px solid var(--tape-pink);
+  padding: 8px 0 calc(6px + env(safe-area-inset-bottom));
+}
+.mx-now {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.75rem;
+}
+.mx-transport-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.mx-ab {
+  margin-left: auto;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 2px 10px;
+  border: 2px solid var(--chalk-3);
+  background: transparent;
+  color: var(--chalk);
+  cursor: pointer;
+  line-height: 1.2;
+  max-width: 60%;
+}
+.mx-ab .mono {
+  font-size: 0.75rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.mx-ab:not([disabled]):hover {
+  border-color: var(--chalk);
+}
+.mx-ab[disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+.mx-seekwrap {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+.mx-time {
+  font-size: 0.75rem;
+  color: var(--chalk-2);
+  min-width: 4ch;
+}
+.mx-seek {
+  position: relative;
+  height: 44px;
+  display: flex;
+  align-items: center;
+}
+.mx-seek input {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.mx-seek input::-webkit-slider-runnable-track {
+  height: 6px;
+  background: linear-gradient(to right, var(--tape-pink) var(--fill, 0%), var(--rule-2) var(--fill, 0%));
+}
+.mx-seek input::-moz-range-track {
+  height: 6px;
+  background: var(--rule-2);
+}
+.mx-seek input::-moz-range-progress {
+  height: 6px;
+  background: var(--tape-pink);
+}
+.mx-seek input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 22px;
+  margin-top: -8px;
+  background: var(--chalk);
+  border: 0;
+}
+.mx-seek input::-moz-range-thumb {
+  width: 14px;
+  height: 22px;
+  border: 0;
+  border-radius: 0;
+  background: var(--chalk);
+}
+.mx-seek input[disabled] {
+  opacity: 0.4;
+  cursor: default;
+}
+.mx-tick {
+  position: absolute;
+  top: 8px;
+  width: 2px;
+  height: 8px;
+  margin-left: -1px;
+  background: var(--gaffer);
+  pointer-events: none;
+}
+
+.mx-details > summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  color: var(--chalk-2);
+  list-style: none;
+}
+.mx-details > summary::-webkit-details-marker {
+  display: none;
+}
+.mx-details > summary::before {
+  content: "+";
+  display: inline-block;
+  width: 1.5em;
+  font-size: 1rem;
+}
+.mx-details[open] > summary::before {
+  content: "–";
+}
+.mx-info {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-stretch: 87.5%;
+  font-size: 0.75rem;
+  line-height: 1.6;
+  color: var(--chalk-2);
+  background: var(--deck);
+  border: 1px solid var(--rule);
+  padding: 12px;
+  max-height: 420px;
+  overflow-y: auto;
+  margin-top: 12px;
+}
+.mx-lufs {
+  font-size: 0.75rem;
+  color: var(--chalk);
+}
+
+/* Rating: five square steps. */
+.mx-stars {
+  display: flex;
+  gap: 6px;
+}
+.mx-stars button {
+  width: 48px;
+  height: 48px;
+  border: 2px solid var(--chalk-3);
+  background: var(--deck);
+  color: var(--chalk);
+  font-family: var(--font-stage), "Arial Narrow", sans-serif;
+  font-weight: 800;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+.mx-stars button[data-on="yes"] {
+  background: var(--chalk);
+  border-color: var(--chalk);
+  color: var(--on-tape);
+}
+.mx-stars button:hover {
+  border-color: var(--chalk);
+}
+
+.mx-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+  font-size: 0.9375rem;
+}
+.mx-check input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--tape-pink);
+}
+
+.mx-notes {
+  display: grid;
+  gap: 10px;
+}
+.mx-note {
+  background: var(--deck-2);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--chalk-3);
+  padding: 10px 12px 12px;
+}
+.mx-note[data-status="akzeptiert"] {
+  border-left-color: var(--tape-green);
+}
+.mx-note[data-status="abgelehnt"] {
+  border-left-color: var(--alert);
+}
+.mx-note[data-status="erledigt"] {
+  border-left-color: var(--rule-2);
+  opacity: 0.85;
+}
+.mx-note-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
+  font-size: 0.75rem;
+  color: var(--chalk-2);
+}
+.mx-note-meta > span + span::before {
+  content: "·";
+  padding: 0 8px;
+  color: var(--chalk-3);
+}
+.mx-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.mx-note-text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mx-timebtn {
+  min-height: 44px;
+  min-width: 44px;
+  margin-block: -10px;
+  padding: 0 6px;
+  background: transparent;
+  border: 0;
+  color: var(--tape-pink);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.mx-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mx-status button {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--rule-2);
+  background: transparent;
+  color: var(--chalk-2);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.mx-status button[aria-pressed="true"] {
+  color: var(--on-tape);
+  background: var(--chalk);
+  border-color: var(--chalk);
+}
+.mx-status button[aria-pressed="true"][data-s="akzeptiert"] {
+  background: var(--tape-green);
+  border-color: var(--tape-green);
+}
+.mx-status button[aria-pressed="true"][data-s="abgelehnt"] {
+  background: var(--alert);
+  border-color: var(--alert);
+}
+
+/* Plain text button (secondary actions in notes and forms). */
+.mx-linkbtn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  background: transparent;
+  border: 0;
+  color: var(--chalk);
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.mx-linkbtn:hover {
+  color: var(--chalk-2);
+}
+
+.mx-song-h {
+  margin: 0;
+  font: inherit;
+}
+.mx-warn {
+  color: var(--chalk);
+  border-left: 3px solid var(--alert);
+  padding-left: 8px;
+}
+.mx-saved {
+  border: 1px solid var(--rule-2);
+  padding: 10px 12px;
+}
+.mx-secret {
+  margin-top: 4px;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* A disabled primary button keeps its colour on hover (globals turn the
+   hover chalk, which reads as active). */
+.mx-app .btn-tape[disabled]:hover,
+.mx-gate .btn-tape[disabled]:hover {
+  background: var(--tape-orange);
+}
