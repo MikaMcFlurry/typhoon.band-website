@@ -127,8 +127,15 @@ curl -X POST localhost:3000/api/mixing/setup -H "Authorization: Bearer $TOKEN" \
 Tests:
 
 - `node --test tests/mixing-unit.test.mjs` runs the unit tests (Node 24).
-- `tests/mixing-e2e.mjs phase1|phase2` checks a running local server with two sessions,
-  then again after a restart. It refuses to run against non-localhost URLs.
+- `bash tests/mixing-local-check.sh` runs after `npm run build` and needs nothing else.
+  It starts a throw-away local server with placeholder audio and runs two test files:
+  - `tests/mixing-e2e.mjs`: admin, band and anonymous clients, then the same again after
+    a restart.
+  - `tests/mixing-ui.mjs`: a headless browser at phone, iPad and desktop widths, covering
+    A/B switching, notes and revocation. It installs `playwright-core` into the work
+    folder.
+
+  Both test files refuse to run against non-localhost URLs.
 
 ## Files
 
