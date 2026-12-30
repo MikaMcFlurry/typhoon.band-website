@@ -9,6 +9,8 @@ import { DEFAULT_LOCALE, isLocale, type Locale } from "@/i18n/locales";
 //    are refreshed here (the documented @supabase/ssr pattern). Server
 //    Components cannot write cookies, so without this admins were logged
 //    out once the access token expired (~1 h).
+// 3. /mixing (private mix review) is passed through without a locale and
+//    gets noindex/no-store headers.
 // API routes, Next internals and static files are excluded by the matcher.
 
 function pickLocale(header: string | null): Locale {
@@ -68,6 +70,16 @@ export async function middleware(request: NextRequest) {
   if (isLocale(first)) {
     if (segments[2] === "admin") return refreshAdminSession(request);
     return NextResponse.next();
+  }
+
+  // Private mix review area (own root layout, German only, never indexed or
+  // cached). Access control happens server side in the page and API routes.
+  if (first === "mixing") {
+    const res = NextResponse.next();
+    res.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+    res.headers.set("Cache-Control", "private, no-store, max-age=0");
+    res.headers.set("Referrer-Policy", "same-origin");
+    return res;
   }
 
   const locale = pickLocale(request.headers.get("accept-language"));

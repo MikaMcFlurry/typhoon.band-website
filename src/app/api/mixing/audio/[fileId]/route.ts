@@ -1,0 +1,66 @@
+import { findFile, isShared, loadCatalog } from "@/lib/mixing/catalog";
+import { capRange, fail, parseRange, PRIVATE_HEADERS } from "@/lib/mixing/http";
+import { guard } from "@/lib/mixing/runtime";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+// Auth-checked audio stream with Range/seek support.
+// - Every request (also every range request of a running playback) checks
+//   the server-side session and, for band members, the share of the entry
+//   freshly in the store. A revoked share stops playback at the next chunk.
+// - Bytes are proxied from the private source; no source link or id is ever
+//   sent to the client. Each response carries at most CHUNK bytes, so one
+//   function call stays short and nothing is offered as a download.
+const CHUNK = 3 * 1024 * 1024;
+
+export async function GET(req: Request, { params }: { params: Promise<{ fileId: string }> }) {
+  const g = await guard(req);
+  if (g instanceof Response) return g;
+  const { ctx, session } = g;
+  const { fileId } = await params;
+
+  let loc: ReturnType<typeof findFile> = null;
+  try {
+    const catalog = await loadCatalog(ctx.store);
+    loc = catalog ? findFile(catalog, fileId) : null;
+    if (!loc) {
+      // A sync on another instance may have added the file just now.
+      const fresh = await loadCatalog(ctx.store, 5000);
+      loc = fresh ? findFile(fresh, fileId) : null;
+    }
+    if (loc && session.role !== "admin" && !(await isShared(ctx.store, loc.entry.id))) loc = null;
+  } catch {
+    return fail(503, "Gerade nicht erreichbar.");
+  }
+  // Hidden and unknown files answer the same way.
+  if (!loc || loc.file.size <= 0) return fail(404, "Nicht gefunden.");
+
+  const size = loc.file.size;
+  const requested = parseRange(req.headers.get("range"), size);
+  if (requested === "invalid") return fail(416, "Ungültiger Bereich.", { "Content-Range": `bytes */${size}` });
+  // Without a Range header the first chunk is sent as a partial response;
+  // media elements always continue with range requests.
+  const range = capRange(requested ?? { start: 0, end: size - 1 }, CHUNK);
+
+  let chunk: Awaited<ReturnType<typeof ctx.source.fetchAudio>>;
+  try {
+    chunk = await ctx.source.fetchAudio(loc.file.src, range, req.signal);
+  } catch {
+    return fail(502, "Audio gerade nicht erreichbar.");
+  }
+  const length = chunk.end - chunk.start + 1;
+  return new Response(chunk.body as BodyInit, {
+    status: 206,
+    headers: {
+      ...PRIVATE_HEADERS,
+      "Content-Type": chunk.type,
+      "Content-Length": String(length),
+      "Content-Range": `bytes ${chunk.start}-${chunk.end}/${chunk.total}`,
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": "inline",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
+}

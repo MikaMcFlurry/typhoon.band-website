@@ -1,0 +1,140 @@
+# Private mix review (`/mixing`)
+
+A private listening and feedback area for unreleased Typhoon mixes. It runs in this
+Next.js project, but stays separate from the public site and the existing `/admin`.
+The website owner is responsible for the integration. The audio owner is responsible for
+the mixes and the Drive folder.
+
+- URL: `https://www.typhoon.band/mixing`. It is noindex, no-store and absent from
+  sitemap, navigation and hreflang.
+- Only **Vercel production** runs it. Vercel previews show "not available", because they
+  share production services. Locally it runs only with `MIXING_STORE_DIR`, and uses
+  synthetic placeholder tones unless `MIXING_SOURCE=drive`.
+- No new services, packages, OAuth scopes or costs. Data goes into a new **private**
+  bucket `mix-review` in the existing Supabase project, used through the server-side
+  service role only. Audio is read from the already authorised Drive folder.
+
+## Roles
+
+| | Admin (Mika) | Band |
+|---|---|---|
+| Login | admin password (≥ 20 characters) | separate band password (≥ 16 characters) plus a short name of the member's own choice. The name is a label, **not** proof of identity. |
+| Session | 14 days | 30 days |
+| Sees | every imported version, all notes and statuses, ratings by name | only versions Mika has shared, one at a time. Never statuses or other admin data. |
+| Can | import, share or hide each version, hide everything, set song titles, set note status, export, rotate passwords, end band sessions | play, switch A/B, seek, rate 1–5, add general or timestamped notes (optional category) |
+
+Sessions are random 256-bit tokens. The store keeps only their SHA-256, under a separate
+prefix per role, and cookies carry the role prefix. Swapping the prefix cannot raise a
+role, because each lookup only searches its own prefix. Cookie: `__Host-tymix` (Secure,
+HttpOnly, SameSite=Lax, Path=/). Passwords are hashed with scrypt (N=2¹⁵).
+
+## Security model
+
+- **Default hidden.** Every imported version starts hidden. A sync never shares anything.
+- **Fresh checks per request.** Every band request (catalog, audio range, info, feedback)
+  re-reads `share/<entryId>.json` and the session from the private store. A revocation
+  works on the **next request**, including direct API and audio URLs. Hidden and unknown
+  files both return `404`.
+- **Audio.** Audio goes only through `/api/mixing/audio/<opaqueId>`. The server streams
+  it from Drive in Range chunks of at most 3 MB each, always as `206`, with headers
+  `private, no-store`, `noindex`, `inline` and CORP `same-origin`. The browser never sees
+  Drive IDs, file names or paths: ids are HMAC-derived opaque 22-character ids.
+- **Mutations.** Every state-changing request needs: Fetch Metadata `same-origin`, an
+  `Origin` equal to the host, the header `x-mix: 1`, a JSON content type, and a body of
+  at most 8 KB.
+- **Rate limits.** Logins and password changes are limited to 10 failures per IP per
+  15 minutes. Feedback writes are limited to 30 per minute per session.
+- **Passwords.** Changing either password requires the current admin password. A new
+  band password ends all band sessions; a new admin password ends all admin sessions.
+- **Setup.** Setup is create-once. `POST /api/mixing/setup` only works with the private
+  setup token: the repo holds just its SHA-256, in `src/lib/mixing/setup-digest.ts`. Once
+  a configuration exists, the call returns `409`. The Drive folder ID goes in the request
+  body and is stored only in the private bucket, never in git.
+- **Imported content.** The importer reads only MP3 files and small info/QC text files
+  inside "Mixing & Mastering". It never reads WAV/premaster files, raw recordings, the
+  raw-data folder or Google Docs. Info texts are sanitised before display: URLs, paths
+  and ID-like tokens are removed.
+- **No outbound messages.** Comments never trigger emails, T3 messages or mix changes.
+- **Known limit.** Drive's own sharing of the folder is unchanged and outside this site.
+  Hiding a version here does not change who can open the Drive folder directly.
+
+## Content model
+
+The importer walks the following structure:
+
+```
+Mixing & Mastering/
+  <NN[A|B]> – <name>/              song (folder name is shown; Mika can set a title)
+    [Take A – …/ | Take B – …/]    takes, shown as separate tabs
+      V<nn> – <label>/             own version → entry
+      T3-<X> …/                    T3 candidate → entry
+      Hörvergleich …/              listening comparison → entry
+    <loose A/B comparison MP3s>    → "Vergleichsdateien" entry
+  Typhoon-Hörindex-YYYY-MM-DD.md   newest index marks the current version per song/take
+```
+
+Within an entry, roles come from the file names:
+
+- `…-Vergleich` and `gleich-laut` files are loudness-matched (**Pegelgleich**).
+- `…-Master` / `Hoerkopie` / `Rohmix` files are the original (**Original**).
+- Short solo files are extras.
+
+The player switches between Pegelgleich and Original. When a file is missing, it falls
+back to the other one and says so. LUFS values come from `*-QC.json` when present.
+
+Each sync adds new folders and files in the admin view, hidden. Admins can re-read the
+folder at any time with "Ordner neu einlesen". An automatic re-read also runs when an
+admin opens the page and the last import is older than 15 minutes.
+
+## Feedback and export
+
+Feedback is an append-only event log per song (`fb/<songId>/<ts>-<id>.json`): notes,
+ratings and status changes, where the latest event wins. Notes store the name, time,
+version, position in seconds, category and loudness mode.
+
+Statuses are `offen`, `akzeptiert`, `abgelehnt` and `erledigt`. "Notizen & Export"
+downloads **only accepted** notes as Markdown or CSV, with song, take, version,
+timestamp, category, verbatim text, name and date. The CSV is guarded against formula
+injection.
+
+## Setup (production, once)
+
+1. Deploy main. The first request needs nothing else: the bucket is created privately on
+   setup.
+2. From a private machine, send `POST https://www.typhoon.band/api/mixing/setup` with:
+   - header `Authorization: Bearer <setup token>`;
+   - JSON body `{ "adminPassword", "bandPassword", "root": "<Drive folder id>" }`.
+
+   Keep the token, the passwords and the folder ID in a private note, never in git or
+   chat logs.
+3. Log in as admin. The first import runs automatically. Check versions and names, then
+   share individual versions.
+
+To rotate the setup token, replace the digest in `setup-digest.ts` (setup is closed
+anyway once configured). To reset everything, delete the `mix-review` bucket in the
+Supabase dashboard; this deletes all feedback.
+
+## Local run (placeholder audio)
+
+```bash
+export MIXING_STORE_DIR=.mixing-data          # git-ignored
+export MIXING_SETUP_TOKEN_SHA256=$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)
+npm run build && npm start
+curl -X POST localhost:3000/api/mixing/setup -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"adminPassword":"…","bandPassword":"…"}'
+```
+
+Tests:
+
+- `node --test tests/mixing-unit.test.mjs` runs the unit tests (Node 24).
+- `tests/mixing-e2e.mjs phase1|phase2` checks a running local server with two sessions,
+  then again after a restart. It refuses to run against non-localhost URLs.
+
+## Files
+
+| | |
+|---|---|
+| `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css` |
+| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access}` |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer, catalog, feedback, views, HTTP guards |
+| `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |
