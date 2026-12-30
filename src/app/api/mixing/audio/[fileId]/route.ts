@@ -30,7 +30,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       const fresh = await loadCatalog(ctx.store, 5000);
       loc = fresh ? findFile(fresh, fileId) : null;
     }
-    if (loc && session.role !== "admin" && !(await isShared(ctx.store, loc.entry.id))) loc = null;
+    if (loc && session.role !== "admin" && !(await isShared(ctx.store, loc.entry))) loc = null;
   } catch {
     return fail(503, "Gerade nicht erreichbar.");
   }
@@ -49,6 +49,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
     chunk = await ctx.source.fetchAudio(loc.file.src, range, req.signal);
   } catch {
     return fail(502, "Audio gerade nicht erreichbar.");
+  }
+  // A file replaced in the source since the import is not the approved one.
+  if (chunk.total !== size) {
+    if (chunk.body instanceof ReadableStream) await chunk.body.cancel().catch(() => undefined);
+    return fail(409, "Datei hat sich geändert. Bitte neu einlesen.");
   }
   const length = chunk.end - chunk.start + 1;
   return new Response(chunk.body as BodyInit, {

@@ -91,17 +91,3 @@ export async function guard(req: Request, opts: { role?: Role; mutation?: boolea
   if (opts.role && session.role !== opts.role) return fail(403, "Keine Berechtigung.");
   return { ctx, session };
 }
-
-// Per-instance write throttle for feedback (defence in depth; the store
-// keeps every event, so this only limits floods).
-const writes = new Map<string, number[]>();
-export function writeAllowed(session: Session, now = Date.now()): boolean {
-  const list = (writes.get(session.hash) ?? []).filter((t) => t > now - 60_000);
-  if (list.length >= 30) {
-    writes.set(session.hash, list);
-    return false;
-  }
-  list.push(now);
-  writes.set(session.hash, list);
-  return true;
-}

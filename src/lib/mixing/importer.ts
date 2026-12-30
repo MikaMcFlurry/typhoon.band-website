@@ -69,7 +69,7 @@ export function classifyFiles(
     else if (/h(oe|ö)rkopie/.test(n)) role = "hoerkopie";
     else role = "other";
     const label = (prefix ? prefix + " · " : "") + humanLabel(item.name, songCode);
-    return { id: opaqueId(idKey, "f", item.id), src: item.id, name: item.name, label, size: item.size, role };
+    return { id: opaqueId(idKey, "f", item.id), src: item.id, name: item.name, label, size: item.size, modified: item.modified, role };
   });
   const pref = (f: CatFile) => (/songcut|musikalischer-mix/i.test(f.name) ? 0 : 1) + (/praesenter|präsenter/i.test(f.name) ? 2 : 0);
   const byPref = (a: CatFile, b: CatFile) => pref(a) - pref(b) || a.name.localeCompare(b.name);
@@ -300,7 +300,7 @@ export async function importCatalog(
   };
 }
 
-/** Parse the listing index table: "| 04 – Take A | … | V20 | …". */
+/** Parse the listing index table: "| 08 – Take A | … | V31 | …". */
 export function parseIndex(text: string): { stand: string | null; current: Set<string> } {
   const current = new Set<string>();
   const stand = /Stand\s+([0-9.]+\s*\d{4}(?:,\s*[0-9:]+\s*[A-Z]*)?)/.exec(text)?.[1]?.trim() ?? null;
@@ -339,18 +339,27 @@ export function parseQc(text: string): Record<string, number> {
 }
 
 /** Strip links, local paths and id-like tokens from method/info texts. */
+/**
+ * Drive-style id? In file names and German text a word starts with a capital
+ * at most (or is all caps), while a random id has many capitals inside
+ * mixed-case segments. One long segment mixing all three classes counts too.
+ */
+export function idLike(token: string): boolean {
+  const segs = token.split(/[-_]/);
+  if (segs.some((seg) => seg.length >= 10 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /\d/.test(seg))) return true;
+  let inner = 0;
+  for (const seg of segs) if (/[a-z]/.test(seg)) inner += (seg.slice(1).match(/[A-Z]/g) ?? []).length;
+  return inner >= 3;
+}
+
 export function sanitizeInfo(text: string, maxChars = 40000): string {
   return text
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
     .replace(/\bhttps?:\/\/[^\s)\]"'>]+/gi, "[Link entfernt]")
     .replace(/\b[A-Za-z]:\\[^\s"'<>]+/g, "[Pfad]")
     .replace(/(^|[\s"'(=])\/(?:Users|home|mnt|tmp|var|opt|private|Volumes)\/[^\s"'<>]+/g, "$1[Pfad]")
-    // Drive/file ids: a long segment mixing upper case, lower case and digits.
-    // File names ("Typhoon-01-V22-Musikalischer-Mix") and JSON keys stay.
-    .replace(/[A-Za-z0-9_-]{20,}/g, (m) =>
-      m.split(/[-_]/).some((seg) => seg.length >= 10 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /\d/.test(seg))
-        ? "[ID]"
-        : m,
-    )
+    // Drive/file ids: random mixes of upper case, lower case and digits.
+    // File names ("Typhoon-09-V37-Platzhalter-Mix") and JSON keys stay.
+    .replace(/[A-Za-z0-9_-]{20,}/g, (m) => (idLike(m) ? "[ID]" : m))
     .slice(0, maxChars);
 }

@@ -152,13 +152,22 @@ if (phase === "phase1") {
     }
   });
 
+  await check("a share must name the reviewed contents (rev)", async () => {
+    assert.match(v01.entry.rev ?? "", /^[0-9a-f]{32}$/, "admin view carries the content fingerprint");
+    for (const body of [{ entryId: v01.entry.id, shared: true }, { entryId: v01.entry.id, shared: true, rev: "0".repeat(32) }]) {
+      assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body })).status, 409, JSON.stringify(body));
+    }
+    assert.deepEqual((await json(await band.req("/api/mixing/catalog"))).songs, [], "still hidden");
+  });
+
   await check("admin shares V01: band sees exactly V01 and can stream ranges", async () => {
-    const res = await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true } });
+    const res = await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true, rev: v01.entry.rev } });
     assert.equal(res.status, 200);
     const bc = await json(await band.req("/api/mixing/catalog"));
     const be = entries(bc);
     assert.deepEqual(be.map((x) => x.entry.id), [v01.entry.id]);
     assert.equal(be[0].entry.shared, undefined, "band gets no share flags");
+    assert.equal(be[0].entry.rev, undefined, "band gets no fingerprints");
     const a = await band.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=0-1023" } });
     assert.equal(a.status, 206);
     assert.match(a.headers.get("content-range") ?? "", /^bytes 0-1023\/\d+$/);
@@ -175,6 +184,8 @@ if (phase === "phase1") {
     const bad = await band.req(`/api/mixing/audio/${v01.entry.main.id}`, { headers: { range: "bytes=99999999-" } });
     assert.equal(bad.status, 416);
     assert.equal((await band.req(`/api/mixing/audio/${v02.entry.main.id}`, { headers: { range: "bytes=0-1" } })).status, 404, "V02 still hidden");
+    const info = await json(await band.req(`/api/mixing/info/${v01.entry.id}`));
+    assert.doesNotMatch(info.text, /\.txt|\.json|\.mp3/i, "info carries no source file names");
   });
 
   let noteId = "";
@@ -217,7 +228,17 @@ if (phase === "phase1") {
   });
 
   await check("leave V02 shared for the restart check", async () => {
-    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true } })).status, 200);
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true, rev: v02.entry.rev } })).status, 200);
+  });
+
+  await check("Mika's own notes and ratings stay admin-only on a shared version", async () => {
+    assert.equal((await admin.req("/api/mixing/feedback", { method: "POST", body: { entryId: v02.entry.id, kind: "rating", value: 1 } })).status, 201);
+    const fb = await json(await band.req(`/api/mixing/feedback?song=${songId}`));
+    assert.ok(!fb.notes.some((n) => /Nur intern/.test(n.text) || n.byRole === "admin"), "band sees no admin note");
+    assert.equal(fb.ratings[v02.entry.id], undefined, "band sees no admin rating");
+    const fa = await json(await admin.req(`/api/mixing/feedback?song=${songId}`));
+    assert.ok(fa.notes.some((n) => /Nur intern/.test(n.text)));
+    assert.equal(fa.ratings[v02.entry.id].mine, 1);
   });
 
   await check("logout ends the server session", async () => {
@@ -238,6 +259,18 @@ if (phase === "phase1") {
     assert.equal(last, 429);
     const other = await c.req("/api/mixing/session", { method: "POST", body: { role: "band", name: "RL", password: BAND_PW }, headers: { "x-real-ip": "203.0.113.78" } });
     assert.equal(other.status, 200);
+  });
+
+  await check("login rate limit holds for parallel guesses", async () => {
+    const c = client("rlp");
+    const statuses = await Promise.all(
+      Array.from({ length: 40 }, () =>
+        c.req("/api/mixing/session", { method: "POST", body: { role: "band", name: "RL", password: "wrong-wrong-wrong" }, headers: { "x-real-ip": "203.0.113.90" } }).then((r) => r.status),
+      ),
+    );
+    const checked = statuses.filter((s) => s === 401).length;
+    assert.ok(checked <= 10, `password checked ${checked} times`);
+    assert.equal(statuses.filter((s) => s !== 401 && s !== 429).length, 0, statuses.join(","));
   });
 
   // Persist session cookies for phase 2.

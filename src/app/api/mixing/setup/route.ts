@@ -1,4 +1,4 @@
-import { initAccess, loginBlocked, recordFailure } from "@/lib/mixing/access";
+import { initAccess, startAttemptSafe } from "@/lib/mixing/access";
 import { safeEqual, sha256 } from "@/lib/mixing/crypto";
 import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
 import { PLACEHOLDER_ROOT } from "@/lib/mixing/placeholder";
@@ -15,21 +15,18 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   const ctx = mixContext();
   if ("disabled" in ctx) return fail(404, "Nicht verfügbar.");
-  const ip = clientIp(req);
-  try {
-    const wait = await loginBlocked(ctx.store, ip).catch(() => 0);
-    if (wait) return fail(429, "Zu viele Versuche.", { "Retry-After": String(wait) });
-  } catch {
-    // Store not ready before the first setup: fine.
-  }
+  // The store may not exist before the first setup: then nothing is counted.
+  const attempt = await startAttemptSafe(ctx.store, clientIp(req));
+  if (attempt.wait) return fail(429, "Zu viele Versuche.", { "Retry-After": String(attempt.wait) });
 
   const auth = req.headers.get("authorization") ?? "";
   const digest = ctx.production ? SETUP_DIGEST : process.env.MIXING_SETUP_TOKEN_SHA256 ?? "";
   const given = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   if (!/^[0-9a-f]{64}$/.test(digest) || given.length < 32 || !safeEqual(sha256(given), digest)) {
-    await recordFailure(ctx.store, ip).catch(() => undefined);
+    await attempt.fail().catch(() => undefined);
     return fail(403, "Abgelehnt.");
   }
+  await attempt.release();
 
   const body = await readBody(req, 4096);
   if (!body) return fail(400, "Ungültige Anfrage.");

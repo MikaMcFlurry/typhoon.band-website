@@ -5,12 +5,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 
-import { importCatalog, sanitizeInfo, parseIndex } from "../src/lib/mixing/importer.ts";
+import { importCatalog, sanitizeInfo, parseIndex, idLike } from "../src/lib/mixing/importer.ts";
 import { PlaceholderSource, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
 import { MemoryStore, FileStore, putJSON, getJSON } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
-import { allEntries, findFile, isShared, setShared, sharedMap, revokeAll } from "../src/lib/mixing/catalog.ts";
+import { allEntries, entryInfo, entrySig, findFile, isShared, liveShares, setShared, shareDocs, revokeAll } from "../src/lib/mixing/catalog.ts";
 import { parseRange, capRange, mutationProblem, readBody } from "../src/lib/mixing/http.ts";
 import {
   initAccess,
@@ -20,10 +21,17 @@ import {
   endAllSessions,
   changePassword,
   cleanName,
-  loginBlocked,
-  recordFailure,
+  startAttempt,
+  writeAllowed,
+  feedbackWriteAllowed,
+  ipPrefix,
+  readAccess,
+  sessionRoom,
+  housekeeping,
+  listSessions,
+  BAND_SESSION_CAP,
 } from "../src/lib/mixing/access.ts";
-import { isOpaqueId, passwordProblem, hashPassword, verifyPassword } from "../src/lib/mixing/crypto.ts";
+import { isOpaqueId, passwordProblem, hashPassword, verifyPassword, sha256 } from "../src/lib/mixing/crypto.ts";
 import {
   addNote,
   addRating,
@@ -128,24 +136,72 @@ test("band view lists nothing until shared, then only the shared entry; no sourc
 });
 
 test("share, unshare and revoke-all persist in the store", async () => {
+  const { catalog: cat } = await catalog();
+  const [a, b] = allEntries(cat).map((x) => x.entry);
   const dir = mkdtempSync(join(tmpdir(), "mix-store-"));
   try {
     const store = new FileStore(dir);
-    const id = "A".repeat(22);
-    assert.equal(await isShared(store, id), false);
-    await setShared(store, id, true);
-    assert.equal(await isShared(new FileStore(dir), id), true, "visible to a fresh instance");
-    await setShared(store, id, false);
-    assert.equal(await isShared(new FileStore(dir), id), false, "revocation visible to a fresh instance");
-    await setShared(store, id, true);
-    await setShared(store, "B".repeat(22), true);
-    assert.equal((await sharedMap(store)).size, 2);
+    assert.equal(await isShared(store, a), false);
+    await setShared(store, a.id, { sig: entrySig(a) });
+    assert.equal(await isShared(new FileStore(dir), a), true, "visible to a fresh instance");
+    await setShared(store, a.id, null);
+    assert.equal(await isShared(new FileStore(dir), a), false, "revocation visible to a fresh instance");
+    await setShared(store, a.id, { sig: entrySig(a) });
+    await setShared(store, b.id, { sig: entrySig(b) });
+    assert.equal(liveShares(cat, await shareDocs(store)).live.size, 2);
     await revokeAll(store);
-    assert.equal((await sharedMap(new FileStore(dir))).size, 0);
-    assert.equal(await isShared(store, "../../etc"), false, "non-opaque ids never match");
+    assert.equal((await shareDocs(new FileStore(dir))).size, 0);
+    assert.equal(await isShared(store, { ...a, id: "../../etc" }), false, "non-opaque ids never match");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a share approves only the reviewed contents; a new file hides the version again", async () => {
+  // Same source, but one more MP3 appears in the already shared V01 folder.
+  class Grown extends PlaceholderSource {
+    async listFolder(id) {
+      const res = await super.listFolder(id);
+      if (id !== "ph-s1-v01") return res;
+      const master = res.items.find((i) => i.id === "ph-s1-v01-m");
+      const extra = { ...master, id: "ph-s1-v01-new", name: "Typhoon-01-V01-Neuer-Bounce.mp3", modified: master.modified + 3600_000 };
+      return { ...res, items: [...res.items, extra] };
+    }
+  }
+  const store = new MemoryStore();
+  const { catalog: before } = await catalog();
+  const pick = (cat) => allEntries(cat).find((x) => x.song.code === "01" && x.entry.code === "V01").entry;
+  const v01 = pick(before);
+  await setShared(store, v01.id, { sig: entrySig(v01) });
+  assert.ok(liveShares(before, await shareDocs(store)).live.has(v01.id));
+
+  const { catalog: after } = await importCatalog(new Grown(), PLACEHOLDER_ROOT, ID_KEY, before, Date.UTC(2026, 11, 30, 13));
+  const v01b = pick(after);
+  assert.equal(v01b.id, v01.id, "same version entry");
+  assert.equal(v01b.files.length, v01.files.length + 1, "new file imported for the admin");
+  assert.equal(await isShared(store, v01b), false, "changed contents are not approved");
+  const { live, changed } = liveShares(after, await shareDocs(store));
+  assert.equal(live.size, 0);
+  assert.ok(changed.has(v01.id));
+  assert.deepEqual(catalogView(after, session("band"), live, {}, true).songs, [], "band sees nothing of it");
+  const ae = catalogView(after, session("admin"), live, {}, true, changed).songs[0].takes.flatMap((t) => t.entries).find((e) => e.id === v01.id);
+  assert.equal(ae.shared, false);
+  assert.equal(ae.changed, true);
+  assert.equal(ae.rev, entrySig(v01b));
+  assert.notEqual(ae.rev, entrySig(v01));
+
+  await setShared(store, v01.id, { sig: ae.rev });
+  assert.equal(await isShared(store, v01b), true, "re-approved by the admin");
+});
+
+test("info texts carry no source file names", async () => {
+  const { catalog: cat } = await catalog();
+  const v01 = allEntries(cat).find((x) => x.song.code === "01" && x.entry.code === "V01").entry;
+  const info = await entryInfo(new MemoryStore(), new PlaceholderSource(), v01);
+  assert.ok(info.text.includes("PLATZHALTER"), info.text);
+  assert.doesNotMatch(info.text, /V01-Info|\.txt|\.json|\.mp3/i);
+  assert.ok(Object.keys(info.lufs).length > 0, "loudness mapped to opaque file ids");
+  for (const id of Object.keys(info.lufs)) assert.ok(isOpaqueId(id));
 });
 
 test("FileStore create-once and key checks", async () => {
@@ -230,17 +286,18 @@ test("passwords, one-time setup and roles", async () => {
   assert.match(await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: ADMIN_PW, root: "r" }), /verschieden/);
   assert.equal(await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: BAND_PW, root: "r" }), "ok");
   assert.equal(await initAccess(store, { adminPassword: "other-Admin-pass-123456", bandPassword: "other-band-pass-99", root: "x" }), "exists");
-  assert.equal(await checkPassword(store, "admin", ADMIN_PW), true);
-  assert.equal(await checkPassword(store, "band", ADMIN_PW), false, "admin password is not the band password");
-  assert.equal(await checkPassword(store, "admin", BAND_PW), false, "band password never grants admin");
-  assert.equal(await checkPassword(store, "band", BAND_PW), true);
+  assert.ok(await checkPassword(store, "admin", ADMIN_PW));
+  assert.equal(await checkPassword(store, "band", ADMIN_PW), null, "admin password is not the band password");
+  assert.equal(await checkPassword(store, "admin", BAND_PW), null, "band password never grants admin");
+  assert.ok(await checkPassword(store, "band", BAND_PW));
 });
 
 test("sessions: role bound to the server record, band sessions can be ended", async () => {
   const store = new MemoryStore();
   await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: BAND_PW, root: "r" });
-  const b = await createSession(store, "band", "Jonas");
-  const a = await createSession(store, "admin", "Mika");
+  const acc = await readAccess(store);
+  const b = await createSession(store, "band", "Jonas", acc);
+  const a = await createSession(store, "admin", "Mika", acc);
   assert.equal((await readSession(store, b.cookie)).role, "band");
   assert.equal((await readSession(store, a.cookie)).role, "admin");
   // Swapping the role prefix of a band cookie does not raise it.
@@ -250,11 +307,39 @@ test("sessions: role bound to the server record, band sessions can be ended", as
   await endAllSessions(store, "band");
   assert.equal(await readSession(store, b.cookie), null);
   assert.ok(await readSession(store, a.cookie), "admin stays signed in");
-  const b2 = await createSession(store, "band", "Lea");
+  const b2 = await createSession(store, "band", "Lea", acc);
   assert.equal(await changePassword(store, "band", "new-Band-pass-24680"), null);
   assert.equal(await readSession(store, b2.cookie), null, "new band password ends band sessions");
-  assert.equal(await checkPassword(store, "band", BAND_PW), false);
+  assert.equal(await checkPassword(store, "band", BAND_PW), null);
   assert.match(await changePassword(store, "band", ADMIN_PW), /verschieden/);
+  // A login that checked the old password but stores its session after the
+  // change (a race with the purge) is invalid from the start.
+  const late = await createSession(store, "band", "Late", acc);
+  assert.equal(await readSession(store, late.cookie), null, "session of the old password is rejected");
+  const fresh = await createSession(store, "band", "Neu", await checkPassword(store, "band", "new-Band-pass-24680"));
+  assert.ok(await readSession(store, fresh.cookie), "new password works");
+  assert.ok(await readSession(store, a.cookie), "admin unaffected by a band password change");
+  assert.equal(await changePassword(store, "admin", "new-Admin-pass-Abc-97531"), null);
+  assert.equal(await readSession(store, a.cookie), null, "new admin password ends admin sessions");
+});
+
+test("band sessions are capped; stale ones are pruned first", async () => {
+  const store = new MemoryStore();
+  await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: BAND_PW, root: "r" });
+  const acc = await readAccess(store);
+  for (let i = 0; i < BAND_SESSION_CAP; i++) await createSession(store, "band", "Jonas", acc);
+  assert.equal(await sessionRoom(store, "band"), false, "cap reached");
+  assert.equal(await sessionRoom(store, "admin"), true, "admin login is never blocked by band sessions");
+  assert.equal((await listSessions(store, "band")).length, BAND_SESSION_CAP);
+  await changePassword(store, "band", "new-Band-pass-24680");
+  // Logins that raced with the change: stored, but for the old password.
+  for (let i = 0; i < BAND_SESSION_CAP; i++) await createSession(store, "band", "Lea", acc);
+  assert.equal((await listSessions(store, "band")).length, 0, "outdated sessions are not listed");
+  assert.equal(await sessionRoom(store, "band"), true, "outdated sessions are pruned to make room");
+  assert.equal((await store.list("sess/b")).length, 0);
+  await createSession(store, "band", "Lea", acc);
+  await housekeeping(store);
+  assert.equal((await store.list("sess/b")).length, 0, "housekeeping prunes them too");
 });
 
 test("names and login rate limit", async () => {
@@ -264,11 +349,58 @@ test("names and login rate limit", async () => {
   assert.equal(cleanName("x".repeat(41)), null);
   const store = new MemoryStore();
   const now = Date.now();
-  for (let i = 0; i < 9; i++) await recordFailure(store, "1.2.3.4", now + i);
-  assert.equal(await loginBlocked(store, "1.2.3.4", now + 20), 0);
-  await recordFailure(store, "1.2.3.4", now + 30);
-  assert.ok((await loginBlocked(store, "1.2.3.4", now + 40)) > 0);
-  assert.equal(await loginBlocked(store, "5.6.7.8", now + 40), 0);
+  for (let i = 0; i < 9; i++) {
+    const a = await startAttempt(store, "1.2.3.4", now + i);
+    assert.equal(a.wait, 0);
+    await a.fail();
+  }
+  const ok = await startAttempt(store, "1.2.3.4", now + 20);
+  assert.equal(ok.wait, 0, "10th attempt still allowed");
+  await ok.release();
+  const tenth = await startAttempt(store, "1.2.3.4", now + 30);
+  await tenth.fail();
+  assert.ok((await startAttempt(store, "1.2.3.4", now + 40)).wait > 0, "blocked after 10 failures");
+  assert.equal((await startAttempt(store, "5.6.7.8", now + 40)).wait, 0, "per address");
+  assert.ok((await startAttempt(store, "1.2.3.4", now + 15 * 60_000 + 50)).wait === 0, "window passes");
+});
+
+test("login attempts count before the check, also in parallel", async () => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  // 60 parallel guesses from one IPv6 /64, each with its own address.
+  const attempts = await Promise.all(
+    Array.from({ length: 60 }, (_, i) => startAttempt(store, `2001:db8:1:2::${(i + 1).toString(16)}`, now + i)),
+  );
+  const admitted = attempts.filter((a) => a.wait === 0);
+  assert.ok(admitted.length <= 10, `admitted ${admitted.length}`);
+  await Promise.all(admitted.map((a) => a.fail()));
+  // Sequential failures from changing addresses of one /64 share one limit.
+  for (let i = 0; i < 10; i++) {
+    const a = await startAttempt(store, `2001:db8:7:7::${i + 1}`, now + 200 + i);
+    if (a.wait === 0) await a.fail();
+  }
+  assert.ok((await startAttempt(store, "2001:db8:7:7:ffff::1", now + 300)).wait > 0, "same /64 stays blocked");
+  assert.equal((await startAttempt(store, "2001:db8:7:8::1", now + 300)).wait, 0, "other /64 is free");
+});
+
+test("global failure cap bounds distributed guessing", async () => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  for (let i = 0; i < 200; i++) {
+    const a = await startAttempt(store, `10.0.${Math.floor(i / 250)}.${i % 250}`, now + i);
+    assert.equal(a.wait, 0);
+    await a.fail();
+  }
+  assert.ok((await startAttempt(store, "192.0.2.7", now + 300)).wait >= 60, "new address blocked while the cap holds");
+});
+
+test("IPv6 addresses are limited per /64", () => {
+  assert.equal(ipPrefix("1.2.3.4"), "1.2.3.4");
+  assert.equal(ipPrefix("::ffff:1.2.3.4"), "1.2.3.4");
+  assert.equal(ipPrefix("2001:DB8:0:0:1::5"), "2001:db8:0:0::/64");
+  assert.equal(ipPrefix("2001:db8::1"), "2001:db8:0:0::/64");
+  assert.equal(ipPrefix("[2001:db8:aa:bb:cc:dd:ee:ff]"), "2001:db8:aa:bb::/64");
+  assert.equal(ipPrefix("fe80::1%eth0"), "fe80:0:0:0::/64");
 });
 
 test("feedback visibility, statuses and accepted-only export", async () => {
@@ -308,6 +440,15 @@ test("feedback visibility, statuses and accepted-only export", async () => {
   assert.equal(r.mine, 5);
   assert.equal(r.all, undefined);
 
+  // Mika's own notes and ratings stay admin-only, also on shared versions.
+  const own = await addNote(store, admin, song.id, shown.id, cleanNoteInput({ text: "Nur für mich" }));
+  await addRating(store, admin, song.id, shown.id, 1);
+  const all2 = await loadSongEvents(store, song.id);
+  assert.ok(!viewNotes(all2, band, visible).some((n) => n.id === own.id || n.id === n2.id), "band never sees admin notes");
+  assert.equal(viewRatings(all2, band, visible)[shown.id].avg, 5, "admin rating not in the band average");
+  assert.equal(viewRatings(all2, admin, () => true)[shown.id].count, 2);
+  assert.ok(viewNotes(all2, admin, () => true).some((n) => n.id === own.id));
+
   const rows = acceptedRows(cat, {}, new Map([[song.id, all]]));
   assert.equal(rows.length, 1);
   assert.equal(rows[0].text, "=Gesang zu leise", "wording unchanged");
@@ -316,6 +457,68 @@ test("feedback visibility, statuses and accepted-only export", async () => {
   const csv = toCsv(rows);
   assert.ok(csv.includes(`"'=Gesang zu leise"`), "CSV formula injection neutralised");
   assert.ok(!toMarkdown(rows, "jetzt").includes("Snare heller"), "rejected notes are not exported");
+
+  const md = toMarkdown([{ ...rows[0], text: "a \\| b | c ![x](http://e.invalid) <img src=x>" }], "jetzt");
+  const line = md.trim().split("\n").pop();
+  // Count cell borders like a GFM table parser: a backslash escapes the next character.
+  let borders = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\") i++;
+    else if (line[i] === "|") borders++;
+  }
+  assert.equal(borders, 9, "8 cells: " + line);
+  assert.ok(!line.includes("<img") && line.includes("!\\[x\\](http"), "no HTML, image markup escaped: " + line);
+});
+
+test("feedback order is deterministic within one millisecond", async () => {
+  const { catalog: cat } = await catalog();
+  const song = cat.songs[0];
+  const e = song.takes.flatMap((t) => t.entries).find((x) => x.code === "V02");
+  const store = new MemoryStore();
+  const band = session("band");
+  const admin = session("admin");
+  const realNow = Date.now;
+  const fixed = realNow() + 1e7;
+  Date.now = () => fixed;
+  try {
+    for (const v of [1, 2, 3, 4, 5, 3]) await addRating(store, band, song.id, e.id, v);
+    const notes = [];
+    for (let i = 0; i < 32; i++) notes.push(await addNote(store, band, song.id, e.id, cleanNoteInput({ text: "Notiz " + i })));
+    for (const n of notes) {
+      await addStatus(store, admin, n, "akzeptiert");
+      await addStatus(store, admin, n, "erledigt");
+    }
+    await addStatus(store, admin, notes[7], "akzeptiert");
+    const events = await loadSongEvents(store, song.id);
+    for (let i = 1; i < events.length; i++) assert.ok(events[i].at > events[i - 1].at, "strictly increasing");
+    assert.equal(viewRatings(events, band, () => true)[e.id].mine, 3, "latest rating wins");
+    const rows = acceptedRows(cat, {}, new Map([[song.id, events]]));
+    assert.deepEqual(rows.map((r) => r.text), ["Notiz 7"], "only the note accepted last is exported");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("feedback writes are also limited per client address", async () => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  let ok = 0;
+  for (let i = 0; i < 100; i++) if (await feedbackWriteAllowed(store, "sess-" + i, "2001:db8:9:9::" + (i + 1), now + i)) ok++;
+  assert.equal(ok, 90, "one address (/64) gets 90 writes a minute across sessions");
+});
+
+test("feedback write limit per session, shared through the store", async () => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  for (let i = 0; i < 30; i++) assert.equal(await writeAllowed(store, "sess-a", now + i), true);
+  assert.equal(await writeAllowed(store, "sess-a", now + 40), false);
+  assert.equal(await writeAllowed(store, "sess-b", now + 40), true, "per session");
+  assert.equal(await writeAllowed(store, "sess-a", now + 61_000), true, "window passes");
+  // Markers written by other instances count too.
+  const key = sha256("w:sess-c").slice(0, 32);
+  const w = Math.floor(now / 60_000);
+  for (let i = 0; i < 30; i++) await putJSON(store, `wl/${w}/${key}/${now - i}-m${i}abc.json`, {});
+  assert.equal(await writeAllowed(store, "sess-c", now + 1), false);
 });
 
 test("info sanitising removes links, paths and id-like tokens", () => {
@@ -323,11 +526,21 @@ test("info sanitising removes links, paths and id-like tokens", () => {
   assert.ok(!/https?:|example\.invalid|C:\\|\/home\//.test(out), out);
   assert.ok(!out.includes("1TestOnlyQwertz"), out);
   assert.ok(out.includes("Kompressor 4:1"));
+  // Random Drive-style ids are removed, file names and plain words stay.
+  // Deterministic pseudo-random ids (no flaky runs), shaped like Drive ids.
+  for (let i = 0; i < 5000; i++) {
+    const id = "1" + createHash("sha256").update("drive-id-" + i).digest("base64url").slice(0, 32);
+    assert.ok(idLike(id), id);
+    assert.equal(sanitizeInfo("ID " + id + " Ende"), "ID [ID] Ende", id);
+  }
+  for (const keep of ["Typhoon-09-V37-Platzhalter-Mix-Master", "Typhoon-02-Take-B-V01-Songcut-Vergleich", "TYPHOON-PLATZHALTER-V01-LANG", "Hoerkopie-TruePeak-Limiter"]) {
+    assert.equal(sanitizeInfo(keep), keep);
+  }
 });
 
 test("Hörindex parsing marks the listed version per song and take", () => {
-  const { current, stand } = parseIndex("Stand 30.12.2026, 09:17 MEZ.\n| 01 | 01 | x | x | V22 | x |\n| 04 – Take B | 05 | x | x | V20 | x |\n");
+  const { current, stand } = parseIndex("Stand 01.01.2030, 08:00 MEZ.\n| 09 | 01 | x | x | V37 | x |\n| 08 – Take B | 05 | x | x | V31 | x |\n");
   assert.ok(stand);
-  assert.ok([...current].some((k) => k.includes("01") && k.includes("V22")));
-  assert.ok([...current].some((k) => k.includes("04") && k.includes("B") && k.includes("V20")));
+  assert.ok([...current].some((k) => k.includes("09") && k.includes("V37")));
+  assert.ok([...current].some((k) => k.includes("08") && k.includes("B") && k.includes("V31")));
 });

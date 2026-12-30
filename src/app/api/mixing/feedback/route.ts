@@ -1,8 +1,9 @@
-import { findEntry, isShared, loadCatalog, sharedMap } from "@/lib/mixing/catalog";
+import { findEntry, isShared, liveShares, loadCatalog, shareDocs } from "@/lib/mixing/catalog";
 import { isOpaqueId } from "@/lib/mixing/crypto";
 import { addNote, addRating, cleanNoteInput, loadSongEvents, viewNotes, viewRatings } from "@/lib/mixing/feedback";
-import { fail, json, readBody } from "@/lib/mixing/http";
-import { guard, writeAllowed } from "@/lib/mixing/runtime";
+import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
+import { feedbackWriteAllowed } from "@/lib/mixing/access";
+import { guard } from "@/lib/mixing/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,9 +23,9 @@ export async function GET(req: Request) {
     const ids = new Set(song.takes.flatMap((t) => t.entries.map((e) => e.id)));
     let visible = (id: string) => ids.has(id);
     if (session.role !== "admin") {
-      const shared = await sharedMap(ctx.store);
-      if (![...ids].some((id) => shared.has(id))) return fail(404, "Nicht gefunden.");
-      visible = (id: string) => ids.has(id) && shared.has(id);
+      const { live } = liveShares(catalog, await shareDocs(ctx.store));
+      if (![...ids].some((id) => live.has(id))) return fail(404, "Nicht gefunden.");
+      visible = (id: string) => ids.has(id) && live.has(id);
     }
     const events = await loadSongEvents(ctx.store, songId);
     return json({ notes: viewNotes(events, session, visible), ratings: viewRatings(events, session, visible) });
@@ -40,11 +41,11 @@ export async function POST(req: Request) {
   const { ctx, session } = g;
   const body = await readBody(req);
   if (!body || typeof body.entryId !== "string") return fail(400, "Ungültige Anfrage.");
-  if (!writeAllowed(session)) return fail(429, "Bitte kurz warten.", { "Retry-After": "60" });
   try {
+    if (!(await feedbackWriteAllowed(ctx.store, session.hash, clientIp(req)))) return fail(429, "Bitte kurz warten.", { "Retry-After": "60" });
     const catalog = await loadCatalog(ctx.store);
     const loc = catalog ? findEntry(catalog, body.entryId) : null;
-    if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry.id)))) return fail(404, "Nicht gefunden.");
+    if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry)))) return fail(404, "Nicht gefunden.");
     if (body.kind === "note") {
       const input = cleanNoteInput(body);
       if (typeof input === "string") return fail(400, input);

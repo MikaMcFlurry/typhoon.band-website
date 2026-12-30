@@ -20,6 +20,7 @@ import {
 // other. Immutable files are cached per server instance after first read.
 
 const seen = new Map<string, FeedbackEvent>();
+const SEEN_MAX = 50000;
 
 export async function loadSongEvents(store: Store, songId: string): Promise<FeedbackEvent[]> {
   if (!isOpaqueId(songId)) return [];
@@ -30,7 +31,7 @@ export async function loadSongEvents(store: Store, songId: string): Promise<Feed
     await Promise.all(
       missing.slice(i, i + 12).map(async (n) => {
         const ev = await getJSON<FeedbackEvent>(store, prefix + "/" + n);
-        if (ev && validEvent(ev, songId)) seen.set(prefix + "/" + n, ev);
+        if (ev && validEvent(ev, songId)) remember(prefix + "/" + n, ev);
       }),
     );
   }
@@ -52,15 +53,36 @@ async function append(store: Store, ev: FeedbackEvent) {
   const name = `${String(ev.at).padStart(13, "0")}-${ev.id}.json`;
   const key = `fb/${ev.songId}/${name}`;
   await putJSON(store, key, ev, { ifAbsent: true });
+  remember(key, ev);
+}
+
+function remember(key: string, ev: FeedbackEvent) {
+  if (seen.size >= SEEN_MAX) seen.clear();
   seen.set(key, ev);
 }
 
-function base(session: Session, songId: string, entryId: string) {
+// Event order must not depend on random ids: "latest wins" for ratings and
+// statuses. `at` is strictly increasing per instance and always after every
+// event already stored for the song (other instances, clock skew), so two
+// writes in the same millisecond keep the order in which they happened.
+let lastAt = 0;
+function nextAt(after = 0) {
+  const at = Math.max(Date.now(), lastAt + 1, after + 1);
+  lastAt = at;
+  return at;
+}
+
+async function latestAt(store: Store, songId: string) {
+  const events = await loadSongEvents(store, songId);
+  return events.length ? events[events.length - 1].at : 0;
+}
+
+function base(session: Session, songId: string, entryId: string, at: number) {
   return {
     id: token(9),
     songId,
     entryId,
-    at: Date.now(),
+    at,
     by: session.role === "admin" ? "Mika (Admin)" : session.name,
     byRole: session.role,
     byKey: session.role === "admin" ? "admin" : session.nameKey,
@@ -87,19 +109,20 @@ export function cleanNoteInput(body: Record<string, unknown>): { text: string; p
 }
 
 export async function addNote(store: Store, session: Session, songId: string, entryId: string, input: Exclude<ReturnType<typeof cleanNoteInput>, string>) {
-  const ev: NoteEvent = { ...base(session, songId, entryId), t: "note", ...input };
+  const ev: NoteEvent = { ...base(session, songId, entryId, nextAt()), t: "note", ...input };
   await append(store, ev);
   return ev;
 }
 
 export async function addRating(store: Store, session: Session, songId: string, entryId: string, value: number) {
-  const ev: RatingEvent = { ...base(session, songId, entryId), t: "rating", value };
+  const ev: RatingEvent = { ...base(session, songId, entryId, nextAt(await latestAt(store, songId))), t: "rating", value };
   await append(store, ev);
   return ev;
 }
 
 export async function addStatus(store: Store, session: Session, note: NoteEvent, status: NoteStatus) {
-  const ev: StatusEvent = { ...base(session, note.songId, note.entryId), t: "status", noteId: note.id, status };
+  const after = await latestAt(store, note.songId);
+  const ev: StatusEvent = { ...base(session, note.songId, note.entryId, nextAt(after)), t: "status", noteId: note.id, status };
   await append(store, ev);
   return ev;
 }
@@ -111,14 +134,16 @@ export function statusMap(events: FeedbackEvent[]) {
 }
 
 /**
- * Notes as a client may see them. Band members only get notes of entries
- * that are shared right now and never see the admin status.
+ * Notes as a client may see them. Band members only get band notes of
+ * entries that are shared right now; Mika's own notes and the admin status
+ * stay admin-only.
  */
 export function viewNotes(events: FeedbackEvent[], session: Session, visible: (entryId: string) => boolean): ClientNote[] {
   const statuses = statusMap(events);
   const out: ClientNote[] = [];
   for (const ev of events) {
     if (ev.t !== "note" || !visible(ev.entryId)) continue;
+    if (session.role !== "admin" && ev.byRole === "admin") continue;
     const note: ClientNote = {
       id: ev.id,
       songId: ev.songId,
@@ -144,7 +169,12 @@ export function viewNotes(events: FeedbackEvent[], session: Session, visible: (e
 
 export function viewRatings(events: FeedbackEvent[], session: Session, visible: (entryId: string) => boolean): ClientRatings {
   const latest = new Map<string, RatingEvent>();
-  for (const ev of events) if (ev.t === "rating" && visible(ev.entryId)) latest.set(ev.entryId + "|" + ev.byKey, ev);
+  for (const ev of events) {
+    if (ev.t !== "rating" || !visible(ev.entryId)) continue;
+    // The band's average never includes (and so never reveals) Mika's rating.
+    if (session.role !== "admin" && ev.byRole === "admin") continue;
+    latest.set(ev.entryId + "|" + ev.byKey, ev);
+  }
   const out: ClientRatings = {};
   const myKey = session.role === "admin" ? "admin" : session.nameKey;
   for (const ev of latest.values()) {
@@ -213,8 +243,14 @@ export function acceptedRows(catalog: Catalog, titles: Record<string, string>, e
     .map((r) => ({ song: r.song, take: r.take, version: r.version, time: r.time, category: r.category, text: r.text, by: r.by, date: r.date }));
 }
 
+// Cell text stays literal: backslashes, pipes, brackets and "<" are escaped,
+// so a note can neither leave its cell nor become a link, image or HTML.
 function mdCell(s: string) {
-  return s.replace(/\|/g, "\\|").replace(/\n+/g, " <br> ");
+  return s
+    .replace(/\\/g, "\\\\")
+    .replace(/[|[\]]/g, (c) => "\\" + c)
+    .replace(/</g, "&lt;")
+    .replace(/\n+/g, " <br> ");
 }
 
 export function toMarkdown(rows: ExportRow[], stamp: string) {

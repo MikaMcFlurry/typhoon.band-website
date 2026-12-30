@@ -20,7 +20,7 @@ the mixes and the Drive folder.
 |---|---|---|
 | Login | admin password (≥ 20 characters) | separate band password (≥ 16 characters) plus a short name of the member's own choice. The name is a label, **not** proof of identity. |
 | Session | 14 days | 30 days |
-| Sees | every imported version, all notes and statuses, ratings by name | only versions Mika has shared, one at a time. Never statuses or other admin data. |
+| Sees | every imported version, all notes and statuses, ratings by name | only versions Mika has shared, one at a time, and band feedback on them. Never statuses, Mika's own notes or ratings, or other admin data. |
 | Can | import, share or hide each version, hide everything, set song titles, set note status, export, rotate passwords, end band sessions | play, switch A/B, seek, rate 1–5, add general or timestamped notes (optional category) |
 
 Sessions are random 256-bit tokens. The store keeps only their SHA-256, under a separate
@@ -28,9 +28,22 @@ prefix per role, and cookies carry the role prefix. Swapping the prefix cannot r
 role, because each lookup only searches its own prefix. Cookie: `__Host-tymix` (Secure,
 HttpOnly, SameSite=Lax, Path=/). Passwords are hashed with scrypt (N=2¹⁵).
 
+Each session also stores a tag of the password hash it was created with, and every
+request compares it with the current hash. A password change therefore ends all older
+sessions of that role at once, including a login that raced with the change; deleting
+the session files afterwards is only cleanup. At most 200 band sessions can be active;
+expired and outdated ones are pruned first, and Mika can end all band sessions.
+
 ## Security model
 
 - **Default hidden.** Every imported version starts hidden. A sync never shares anything.
+- **A share approves exact contents.** `share/<entryId>.json` stores a fingerprint of the
+  version's files (id, size, modification time) and info/QC files. When Mika shares, the
+  request must name the fingerprint shown in the admin view (`rev`); if the version
+  changed in the meantime the server answers `409`. If a later sync finds a new, removed
+  or replaced file in a shared version, the share no longer matches: the band loses the
+  version until Mika listens again and re-shares it. The admin view marks it as changed.
+  The audio route also refuses (`409`) a file whose size no longer matches the import.
 - **Fresh checks per request.** Every band request (catalog, audio range, info, feedback)
   re-reads `share/<entryId>.json` and the session from the private store. A revocation
   works on the **next request**, including direct API and audio URLs. Hidden and unknown
@@ -38,12 +51,19 @@ HttpOnly, SameSite=Lax, Path=/). Passwords are hashed with scrypt (N=2¹⁵).
 - **Audio.** Audio goes only through `/api/mixing/audio/<opaqueId>`. The server streams
   it from Drive in Range chunks of at most 3 MB each, always as `206`, with headers
   `private, no-store`, `noindex`, `inline` and CORP `same-origin`. The browser never sees
-  Drive IDs, file names or paths: ids are HMAC-derived opaque 22-character ids.
+  Drive IDs or paths: ids are HMAC-derived opaque 22-character ids. Version and file
+  labels are readable names derived from the MP3 names (e.g. "Musikalischer Mix · Master").
 - **Mutations.** Every state-changing request needs: Fetch Metadata `same-origin`, an
   `Origin` equal to the host, the header `x-mix: 1`, a JSON content type, and a body of
   at most 8 KB.
-- **Rate limits.** Logins and password changes are limited to 10 failures per IP per
-  15 minutes. Feedback writes are limited to 30 per minute per session.
+- **Rate limits.** Password checks (login, password change, setup) are limited to 10
+  failures per IPv4 address or IPv6 /64 in 15 minutes. Each attempt is counted *before*
+  the password is checked, so parallel requests count too; a successful one is removed.
+  Across all addresses at most 200 failures per 15 minutes are checked, which bounds the
+  cost of a distributed attack; existing sessions keep working meanwhile. Feedback writes
+  are limited to 30 per minute per session and 90 per minute per address. All counters
+  live in the private store, so they hold across serverless instances. Store reads use a
+  fresh cache nonce, so a revoked share or ended session is never served from a cache.
 - **Passwords.** Changing either password requires the current admin password. A new
   band password ends all band sessions; a new admin password ends all admin sessions.
 - **Setup.** Setup is create-once. `POST /api/mixing/setup` only works with the private
@@ -53,10 +73,19 @@ HttpOnly, SameSite=Lax, Path=/). Passwords are hashed with scrypt (N=2¹⁵).
 - **Imported content.** The importer reads only MP3 files and small info/QC text files
   inside "Mixing & Mastering". It never reads WAV/premaster files, raw recordings, the
   raw-data folder or Google Docs. Info texts are sanitised before display: URLs, paths
-  and ID-like tokens are removed.
+  and ID-like tokens are removed, and headings never show source file names.
+- **Feedback order.** Each feedback event gets a strictly increasing time, so the latest
+  rating and the latest note status always win, even within one millisecond.
+- **Admin feedback.** Mika's own notes and ratings are visible only in the admin view;
+  the band's average never includes them.
 - **No outbound messages.** Comments never trigger emails, T3 messages or mix changes.
-- **Known limit.** Drive's own sharing of the folder is unchanged and outside this site.
-  Hiding a version here does not change who can open the Drive folder directly.
+- **Known limit: Drive link sharing.** The server reads the folder through its existing
+  link sharing (no OAuth, no new rights). Shares and revocations here control only what
+  this site serves. Anyone who has the Drive link itself can open every file in the
+  folder directly, hidden versions included. Closing that needs a decision by Mika: end
+  the folder's link sharing and give the site its own read access (a credential), or copy
+  the shared MP3s into the private bucket. The admin view states this limit under
+  "Grenze dieser Freigaben".
 
 ## Content model
 
@@ -133,7 +162,10 @@ Tests:
     a restart.
   - `tests/mixing-ui.mjs`: a headless browser at phone, iPad and desktop widths, covering
     A/B switching, notes and revocation. It installs `playwright-core` into the work
-    folder.
+    folder. `PW_ENGINES="chromium webkit"` adds WebKit. Playwright's WebKit build for
+    Windows cannot play any audio (it fails even on a local WAV), so there the test
+    first checks the engine and reports the playback steps as `skip`. Chromium must
+    always play; playback on iPhone and iPad still needs a short check on a real device.
 
   Both test files refuse to run against non-localhost URLs.
 

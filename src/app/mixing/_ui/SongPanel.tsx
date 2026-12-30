@@ -7,11 +7,15 @@ import { fmtClock, fmtDate, getJson, send } from "./api";
 
 type Mode = "matched" | "original";
 
-const KIND_LABEL: Record<ClientEntry["kind"], string> = {
-  version: "Eigene Version",
+/** Where the admin wants the player to start (from the notes overview). */
+export type PlayerFocus = { songId: string; entryId: string; pos: number | null };
+
+const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
+  version: "Mix-Version",
   candidate: "T3-Kandidat",
-  comparison: "Hörvergleich",
-  loose: "Vergleichsdateien",
+  // The code already says what these are.
+  comparison: null,
+  loose: null,
 };
 
 const STATUS_LABEL: Record<NoteStatus, string> = {
@@ -21,10 +25,12 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
   erledigt: "Erledigt",
 };
 
-type Located = { entry: ClientEntry; takeId: string; takeLabel: string };
+type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string };
+
+const playable = (e: ClientEntry) => !!(e.main || e.compare);
 
 function pickDefault(entries: ClientEntry[]): ClientEntry | undefined {
-  return entries.find((e) => e.current && (e.main || e.compare)) ?? [...entries].reverse().find((e) => e.kind === "version" && (e.main || e.compare)) ?? entries[0];
+  return entries.find((e) => e.current && playable(e)) ?? [...entries].reverse().find((e) => e.kind === "version" && playable(e)) ?? entries[0];
 }
 
 /** Which file plays for an entry in a mode (or an explicitly chosen extra). */
@@ -41,22 +47,28 @@ function fileFor(entry: ClientEntry | undefined, mode: Mode, extraId: string | n
 export default function SongPanel({
   song,
   role,
+  focus,
   onShared,
   onTitle,
 }: {
   song: ClientSong;
   role: Role;
-  onShared: (shared: Record<string, number>) => void;
+  focus?: PlayerFocus | null;
+  onShared: (shared: Record<string, number>, changed: string[]) => void;
   onTitle: (songId: string, title: string) => void;
 }) {
   const admin = role === "admin";
   const all = useMemo<Located[]>(
-    () => song.takes.flatMap((t) => t.entries.map((entry) => ({ entry, takeId: t.id, takeLabel: t.code ? (t.code === "A/B" ? "Takes im Vergleich" : `Take ${t.code}`) : "" }))),
+    () =>
+      song.takes.flatMap((t) =>
+        t.entries.map((entry) => ({ entry, takeId: t.id, takeCode: t.code && t.code !== "A/B" ? t.code : null, takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "" })),
+      ),
     [song],
   );
+  const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
   const firstTake = song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
-  const [takeId, setTakeId] = useState(firstTake.id);
-  const [entryId, setEntryId] = useState(() => pickDefault(firstTake.entries)?.id ?? "");
+  const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
+  const [entryId, setEntryId] = useState(() => focusLoc?.entry.id ?? pickDefault(firstTake.entries)?.id ?? "");
   const [prevId, setPrevId] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("matched");
   const [extraId, setExtraId] = useState<string | null>(null);
@@ -66,8 +78,10 @@ export default function SongPanel({
   const entry = loc?.entry;
   const prev = prevId ? all.find((x) => x.entry.id === prevId) : undefined;
   const { file, fallback } = fileFor(entry, mode, extraId);
+  const canAB = all.filter((x) => playable(x.entry)).length >= 2;
 
   // ── Audio element ──────────────────────────────────────────────────────
+  const rootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const loaded = useRef<string | null>(null);
   const pendingSeek = useRef<number | null>(null);
@@ -94,7 +108,10 @@ export default function SongPanel({
     const wasPlaying = !a.paused && !a.ended;
     const t = opts.at ?? (opts.keep ? a.currentTime : 0);
     if (loaded.current === fileId) {
-      if (opts.at !== undefined) a.currentTime = opts.at;
+      if (opts.at !== undefined) {
+        a.currentTime = opts.at;
+        setTime(opts.at);
+      }
       if (opts.autoplay && a.paused) a.play().catch(() => undefined);
       return;
     }
@@ -107,9 +124,10 @@ export default function SongPanel({
     if (wasPlaying || opts.autoplay) a.play().catch(() => undefined);
   }, []);
 
-  // Initial file (no autoplay).
+  // Initial file (no autoplay); from the notes overview at the note's position.
   useEffect(() => {
-    load(file?.id ?? null);
+    load(file?.id ?? null, focusLoc && focus?.pos ? { at: focus.pos } : {});
+    if (focusLoc) rootRef.current?.closest("li")?.scrollIntoView({ block: "start" });
     const a = audioRef.current;
     return () => {
       a?.pause();
@@ -165,6 +183,17 @@ export default function SongPanel({
     setTime(a.currentTime);
   }
 
+  /** Jump to a note: right version, right place, and play. */
+  function playNote(n: ClientNote) {
+    const at = n.pos ?? 0;
+    if (n.entryId === entry?.id) {
+      seekTo(at);
+      audioRef.current?.play().catch(() => undefined);
+    } else {
+      select(n.entryId, { at, autoplay: true });
+    }
+  }
+
   // ── Feedback ───────────────────────────────────────────────────────────
   const [notes, setNotes] = useState<ClientNote[]>([]);
   const [ratings, setRatings] = useState<ClientRatings>({});
@@ -194,11 +223,23 @@ export default function SongPanel({
     }
   }
 
+  // A note is pinned to the moment the writer started it (focus or first
+  // keystroke), not to wherever playback is when they press save.
   const [text, setText] = useState("");
-  const [withTime, setWithTime] = useState(true);
+  const [pinAt, setPinAt] = useState<number | null>(null);
+  const [withTime, setWithTime] = useState(false);
   const [cat, setCat] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const nowPos = () => audioRef.current?.currentTime ?? time;
+  function capturePin() {
+    if (pinAt !== null || text.trim()) return;
+    const t = nowPos();
+    if (t > 0.5) {
+      setPinAt(t);
+      setWithTime(true);
+    }
+  }
   async function addNote(e: React.FormEvent) {
     e.preventDefault();
     if (!entry || saving || text.trim().length < 2) return;
@@ -209,11 +250,14 @@ export default function SongPanel({
         entryId: entry.id,
         kind: "note",
         text,
-        pos: withTime ? audioRef.current?.currentTime ?? time : null,
+        pos: withTime ? (pinAt ?? nowPos()) : null,
         cat: cat || null,
-        mode: extraId ? null : mode,
+        // What was actually playing (a version with only a level-matched file is "matched").
+        mode: extraId || !file ? null : file.id === entry.compare?.id ? "matched" : "original",
       });
       setText("");
+      setPinAt(null);
+      setWithTime(false);
       setSaved(true);
       await loadFeedback();
     } catch (err) {
@@ -245,8 +289,11 @@ export default function SongPanel({
     setShareBusy(true);
     setAdminError(null);
     try {
-      const res = await send<{ shared: Record<string, number> }>("/api/mixing/admin/share", { entryId: entry.id, shared: !entry.shared });
-      onShared(res.shared);
+      const res = await send<{ shared: Record<string, number>; changed: string[] }>(
+        "/api/mixing/admin/share",
+        entry.shared ? { entryId: entry.id, shared: false } : { entryId: entry.id, shared: true, rev: entry.rev },
+      );
+      onShared(res.shared, res.changed);
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
     } finally {
@@ -254,47 +301,77 @@ export default function SongPanel({
     }
   }
   const [title, setTitle] = useState(song.title);
+  const [titleSaved, setTitleSaved] = useState(false);
   async function saveTitle(e: React.FormEvent) {
     e.preventDefault();
     try {
       const res = await send<{ title: string }>("/api/mixing/admin/song", { songId: song.id, title });
       onTitle(song.id, res.title);
+      setTitleSaved(true);
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
     }
   }
 
-  // ── Info (lazy) ────────────────────────────────────────────────────────
+  // ── Info (lazy, follows the selected version while open) ───────────────
   const [info, setInfo] = useState<Record<string, { text: string; lufs: Record<string, number> } | "loading" | "error">>({});
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoReq = useRef(new Set<string>());
   const entryInfo = entry ? info[entry.id] : undefined;
-  async function loadInfo(id: string) {
-    if (info[id] && info[id] !== "error") return;
+  const currentEntryId = entry?.id;
+  useEffect(() => {
+    if (!infoOpen || !currentEntryId || infoReq.current.has(currentEntryId)) return;
+    const id = currentEntryId;
+    infoReq.current.add(id);
     setInfo((m) => ({ ...m, [id]: "loading" }));
-    try {
-      const data = await getJson<{ text: string; lufs: Record<string, number> }>(`/api/mixing/info/${id}`);
-      setInfo((m) => ({ ...m, [id]: data }));
-    } catch {
-      setInfo((m) => ({ ...m, [id]: "error" }));
-    }
-  }
+    getJson<{ text: string; lufs: Record<string, number> }>(`/api/mixing/info/${id}`)
+      .then((data) => setInfo((m) => ({ ...m, [id]: data })))
+      .catch(() => {
+        infoReq.current.delete(id);
+        setInfo((m) => ({ ...m, [id]: "error" }));
+      });
+  }, [infoOpen, currentEntryId]);
   const lufs = entryInfo && typeof entryInfo === "object" ? entryInfo.lufs : null;
   const fmtLufs = (v: number | undefined) => (v === undefined ? null : `${v.toLocaleString("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} LUFS`);
 
   if (!entry) return null;
-  const hasCompare = !!entry.compare;
+  const hasBoth = !!(entry.main && entry.compare);
+  const onlyFile = entry.main ?? entry.compare;
+  const ratingHint = `rs-${song.id}`;
+
+  /** A/B label: add the take when the two versions sit in different takes. */
+  const abName = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `Take ${x.takeCode} ${x.entry.code}` : x.entry.code);
+  const abShort = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `${x.takeCode}·${x.entry.code}` : x.entry.code);
 
   return (
-    <div className="mx-panel">
+    <div className="mx-panel" ref={rootRef}>
       {admin && (
-        <form className="mx-title-form" onSubmit={saveTitle}>
-          <div className="st-field grow">
-            <label htmlFor={`t-${song.id}`}>Songtitel (optional, sonst Ordnername)</label>
-            <input id={`t-${song.id}`} value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} placeholder={song.folderLabel} />
-          </div>
-          <button className="btn-line btn-sm" type="submit" disabled={title === song.title}>
-            Speichern
-          </button>
-        </form>
+        <details className="mx-details mb-4">
+          <summary className="mono-cap">Songtitel ändern</summary>
+          <form className="mx-title-form mt-2" onSubmit={saveTitle}>
+            <div className="st-field grow">
+              <label htmlFor={`t-${song.id}`}>Songtitel (optional, sonst Ordnername)</label>
+              <input
+                id={`t-${song.id}`}
+                value={title}
+                maxLength={80}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  setTitleSaved(false);
+                }}
+                placeholder={song.folderLabel}
+              />
+            </div>
+            <button className="btn-line btn-sm" type="submit" disabled={title === song.title}>
+              Speichern
+            </button>
+            {titleSaved && (
+              <span className="mx-hint" role="status">
+                Gespeichert.
+              </span>
+            )}
+          </form>
+        </details>
       )}
 
       <div className="mx-grid">
@@ -310,7 +387,7 @@ export default function SongPanel({
             </div>
           )}
 
-          <p className="mono-cap mt-5 text-chalk-2">Version wählen</p>
+          <h3 className="mono-cap mt-5 text-chalk-2">Version wählen</h3>
           <div className="mx-row mt-2" role="group" aria-label="Versionen">
             {take.entries.map((e) => (
               <button
@@ -321,7 +398,7 @@ export default function SongPanel({
                 data-shared={admin ? (e.shared ? "yes" : "no") : undefined}
                 data-current={e.current ? "yes" : undefined}
                 onClick={() => select(e.id)}
-                title={`${e.code} – ${e.label}${admin ? (e.shared ? " · für Band freigegeben" : " · nur Admin") : ""}`}
+                title={`${e.code} – ${e.label}${admin ? (e.shared ? " · für die Band freigegeben" : " · nicht freigegeben") : ""}`}
               >
                 {e.code}
               </button>
@@ -329,25 +406,29 @@ export default function SongPanel({
           </div>
           {admin && (
             <p className="mx-legend mt-2">
-              <span className="mx-dot" data-shared="yes" /> für Band freigegeben <span className="mx-dot ml-3" data-current="yes" /> aktuelle Hörfassung
+              <span className="mx-dot" data-shared="yes" /> für die Band freigegeben <span className="mx-dot ml-3" data-current="yes" /> aktuelle Version laut Hörindex
             </p>
           )}
 
           <div className="mx-entry mt-5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="tape tape-pink mono-cap">{entry.code}</span>
-              <span className="mono-cap mx-badge">{KIND_LABEL[entry.kind]}</span>
-              <span className="mono-cap mx-badge">{entry.mix}</span>
-              {entry.current && <span className="mono-cap mx-badge mx-badge-strong">Aktuelle Hörfassung</span>}
+              {KIND_LABEL[entry.kind] && <span className="mono-cap mx-badge">{KIND_LABEL[entry.kind]}</span>}
+              {entry.kind !== "loose" && <span className="mono-cap mx-badge">{entry.mix}</span>}
+              {entry.current && <span className="mono-cap mx-badge mx-badge-strong">Aktuelle Version</span>}
               {loc.takeLabel && <span className="mono-cap mx-badge">{loc.takeLabel}</span>}
             </div>
             <p className="mt-2 text-chalk">{entry.label}</p>
             {admin && (
               <div className="mx-share mt-3">
                 <p className="mono text-chalk-2">
-                  {entry.shared ? `Für die Band freigegeben seit ${fmtDate(entry.sharedAt)}` : "Nur für dich sichtbar"}
+                  {entry.shared
+                    ? `Für die Band freigegeben seit ${fmtDate(entry.sharedAt)}`
+                    : entry.changed
+                      ? "Seit der Freigabe geändert – für die Band verborgen. Neu anhören, dann erneut freigeben."
+                      : "Nicht freigegeben – nur du siehst diese Version."}
                 </p>
-                <button type="button" className={entry.shared ? "btn-line btn-sm" : "btn-tape btn-sm"} onClick={toggleShare} disabled={shareBusy || (!entry.shared && !entry.main && !entry.compare)}>
+                <button type="button" className={entry.shared ? "btn-line btn-sm" : "btn-tape btn-sm"} onClick={toggleShare} disabled={shareBusy || (!entry.shared && !playable(entry))}>
                   {entry.shared ? "Freigabe zurücknehmen" : "Für Band freigeben"}
                 </button>
               </div>
@@ -355,34 +436,42 @@ export default function SongPanel({
             {adminError && <p className="st-field-error mt-2">{adminError}</p>}
           </div>
 
-          <div className="mx-seg mt-5" role="group" aria-label="Lautstärke-Abgleich">
-            <button type="button" aria-pressed={mode === "matched" && !extraId} onClick={() => chooseMode("matched")}>
-              Pegelgleich
-            </button>
-            <button type="button" aria-pressed={mode === "original" && !extraId} onClick={() => chooseMode("original")}>
-              Original
-            </button>
-          </div>
-          <p className="mx-hint mt-2">
-            {extraId
-              ? "Du hörst eine weitere Datei dieser Version."
-              : mode === "matched"
-                ? hasCompare
-                  ? "Lautheit angeglichen: Unterschiede hörst du ohne „lauter klingt besser“-Effekt."
-                  : fallback
-                    ? "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."
-                    : ""
-                : fallback
-                  ? "Kein Original vorhanden – du hörst die Vergleichsdatei."
-                  : "Originale Lautheit, so wie die Datei gemischt wurde."}
-          </p>
+          {hasBoth ? (
+            <>
+              <div className="mx-seg mt-5" role="group" aria-label="Lautstärke-Abgleich">
+                <button type="button" aria-pressed={mode === "matched" && !extraId} onClick={() => chooseMode("matched")}>
+                  Pegelgleich
+                </button>
+                <button type="button" aria-pressed={mode === "original" && !extraId} onClick={() => chooseMode("original")}>
+                  Original
+                </button>
+              </div>
+              <p className="mx-hint mt-2">
+                {extraId
+                  ? "Du hörst eine weitere Datei dieser Version."
+                  : mode === "matched"
+                    ? "Lautheit angeglichen: Unterschiede hörst du ohne „lauter klingt besser“-Effekt."
+                    : "Originale Lautheit, so wie die Datei gemischt wurde."}
+              </p>
+            </>
+          ) : (
+            <p className="mx-hint mt-4">
+              {extraId
+                ? "Du hörst eine weitere Datei dieser Version."
+                : !onlyFile
+                  ? "Zu dieser Version gibt es keine Hördatei."
+                  : onlyFile.role === "compare"
+                    ? "Pegelgleiche Vergleichsdatei – Lautheit bereits angeglichen."
+                    : "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."}
+            </p>
+          )}
 
           {entry.extras.length > 0 && (
             <div className="mt-4">
-              <p className="mono-cap text-chalk-2">Weitere Dateien</p>
+              <h3 className="mono-cap text-chalk-2">Weitere Dateien</h3>
               <div className="mx-row mt-2">
                 <button type="button" className="mx-chip" aria-pressed={!extraId} onClick={() => chooseExtra(null)}>
-                  Hauptdatei
+                  {fileFor(entry, mode, null).file?.label ?? "Hauptdatei"}
                 </button>
                 {entry.extras.map((f) => (
                   <button key={f.id} type="button" className="mx-chip" aria-pressed={extraId === f.id} onClick={() => chooseExtra(f.id)}>
@@ -393,57 +482,62 @@ export default function SongPanel({
             </div>
           )}
 
-          {/* Transport: sticks to the bottom while this song is in view. */}
-          <div className="mx-transport mt-5">
-            <div className="mx-transport-row">
-              <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!file} aria-label={playing ? "Pause" : "Abspielen"}>
-                {playing ? <PauseIcon /> : <PlayIcon />}
-              </button>
-              <button type="button" className="ctl" onClick={() => seekTo(time - 5)} disabled={!file} aria-label="5 Sekunden zurück">
-                <span className="mono">−5</span>
-              </button>
-              <button type="button" className="ctl" onClick={() => seekTo(time + 5)} disabled={!file} aria-label="5 Sekunden vor">
-                <span className="mono">+5</span>
-              </button>
-              <button
-                type="button"
-                className="mx-ab"
-                onClick={() => prev && select(prev.entry.id)}
-                disabled={!prev}
-                aria-label={prev ? `Zwischen ${prev.entry.code} und ${entry.code} umschalten` : "A/B: erst zwei Versionen wählen"}
-              >
-                <span className="mono-cap">A/B</span>
-                <span className="mono">{prev ? `${prev.entry.code} ⇄ ${entry.code}` : "2 Versionen wählen"}</span>
-              </button>
-            </div>
-            <div className="mx-seekwrap">
-              <span className="mono mx-time" aria-hidden="true">
-                {fmtClock(time)}
-              </span>
-              <div className="mx-seek">
-                <input
-                  type="range"
-                  min={0}
-                  max={duration || 0}
-                  step={0.1}
-                  value={Math.min(time, duration || 0)}
-                  onChange={(e) => seekTo(Number(e.target.value))}
-                  disabled={!duration}
-                  aria-label="Position"
-                  aria-valuetext={`${fmtClock(time)} von ${fmtClock(duration)}`}
-                  style={{ "--fill": duration ? `${(time / duration) * 100}%` : "0%" } as React.CSSProperties}
-                />
-                {markers.map((n) => (
-                  <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / duration) * 100}%` }} aria-hidden="true" />
-                ))}
+          {/* Transport: one fixed dock at the bottom while this song is open,
+              so it never covers controls and stays reachable while writing. */}
+          <div className="mx-transport" role="region" aria-label={`Player ${song.code}`}>
+            <div className="shell mx-transport-inner">
+              <div className="mx-transport-row">
+                <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!file} aria-label={playing ? "Pause" : "Abspielen"}>
+                  {playing ? <PauseIcon /> : <PlayIcon />}
+                </button>
+                <button type="button" className="ctl" onClick={() => seekTo(time - 5)} disabled={!file} aria-label="5 Sekunden zurück">
+                  <span className="mono">−5</span>
+                </button>
+                <button type="button" className="ctl" onClick={() => seekTo(time + 5)} disabled={!file} aria-label="5 Sekunden vor">
+                  <span className="mono">+5</span>
+                </button>
+                {canAB && (
+                  <button
+                    type="button"
+                    className="mx-ab"
+                    onClick={() => prev && select(prev.entry.id)}
+                    disabled={!prev}
+                    aria-label={prev ? `Zwischen ${abName(prev, loc)} und ${abName(loc, prev)} umschalten` : "A/B: zuerst eine andere Version wählen"}
+                  >
+                    <span className="mono-cap">A/B</span>
+                    <span className="mono">{prev ? `${abShort(prev, loc)} ⇄ ${abShort(loc, prev)}` : "andere Version wählen"}</span>
+                  </button>
+                )}
               </div>
-              <span className="mono mx-time" aria-hidden="true">
-                {fmtClock(duration || null)}
-              </span>
+              <div className="mx-seekwrap">
+                <span className="mono mx-time" aria-hidden="true">
+                  {fmtClock(time)}
+                </span>
+                <div className="mx-seek">
+                  <input
+                    type="range"
+                    min={0}
+                    max={duration || 0}
+                    step={0.1}
+                    value={Math.min(time, duration || 0)}
+                    onChange={(e) => seekTo(Number(e.target.value))}
+                    disabled={!duration}
+                    aria-label="Position"
+                    aria-valuetext={`${fmtClock(time)} von ${fmtClock(duration)}`}
+                    style={{ "--fill": duration ? `${(time / duration) * 100}%` : "0%" } as React.CSSProperties}
+                  />
+                  {markers.map((n) => (
+                    <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / duration) * 100}%` }} aria-hidden="true" />
+                  ))}
+                </div>
+                <span className="mono mx-time" aria-hidden="true">
+                  {fmtClock(duration || null)}
+                </span>
+              </div>
+              <p className="mx-hint mx-now" aria-live="polite">
+                {audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei")}
+              </p>
             </div>
-            <p className="mx-hint" aria-live="polite">
-              {audioError ?? (waiting ? "Lädt …" : file ? `${file.label}${lufs && fmtLufs(lufs[file.id]) ? " · " + fmtLufs(lufs[file.id]) : ""}` : "Keine Hördatei")}
-            </p>
           </div>
           <audio
             ref={audioRef}
@@ -465,12 +559,12 @@ export default function SongPanel({
             onError={() => {
               setWaiting(false);
               setPlaying(false);
-              if (loaded.current) setAudioError("Audio nicht verfügbar. Seite neu laden – evtl. wurde die Freigabe zurückgenommen.");
+              if (loaded.current) setAudioError("Audio nicht verfügbar. Seite neu laden – eventuell wurde die Freigabe zurückgenommen.");
             }}
           />
 
-          <details className="mx-details mt-6" onToggle={(e) => (e.currentTarget.open ? void loadInfo(entry.id) : undefined)}>
-            <summary className="mono-cap">Info &amp; Methode</summary>
+          <details className="mx-details mt-6" open={infoOpen} onToggle={(e) => setInfoOpen(e.currentTarget.open)}>
+            <summary className="mono-cap">Info &amp; Methode · {entry.code}</summary>
             <div className="mt-3">
               {!entry.hasInfo && <p className="mx-hint">Zu dieser Version gibt es keine Info-Datei.</p>}
               {entryInfo === "loading" && <p className="mx-hint">Lädt …</p>}
@@ -493,15 +587,18 @@ export default function SongPanel({
 
         <section aria-label="Bewertung und Notizen" className="min-w-0">
           <div className="mx-box">
-            <p className="mono-cap text-chalk-2">Bewertung {entry.code}</p>
-            <div className="mx-stars mt-2" role="group" aria-label="Bewertung 1 bis 5">
+            <h3 className="mono-cap text-chalk-2">Bewertung {entry.code}</h3>
+            <div className="mx-stars mt-2" role="group" aria-label="Bewertung 1 bis 5" aria-describedby={ratingHint}>
               {[1, 2, 3, 4, 5].map((v) => (
                 <button key={v} type="button" aria-pressed={rating?.mine === v} aria-label={`${v} von 5`} onClick={() => rate(v)} data-on={rating?.mine && v <= rating.mine ? "yes" : undefined}>
                   {v}
                 </button>
               ))}
             </div>
-            <p className="mx-hint mt-2">
+            <p className="mx-hint mt-2" id={ratingHint}>
+              1 = überzeugt noch nicht · 5 = passt super
+            </p>
+            <p className="mx-hint mt-1">
               {rating ? `Ø ${rating.avg.toLocaleString("de-DE")} aus ${rating.count} ${rating.count === 1 ? "Bewertung" : "Bewertungen"}` : "Noch keine Bewertung."}
               {rating?.mine ? ` · deine: ${rating.mine}` : ""}
             </p>
@@ -517,20 +614,36 @@ export default function SongPanel({
                 id={`n-${song.id}`}
                 value={text}
                 maxLength={1500}
+                onFocus={capturePin}
                 onChange={(e) => {
+                  if (!text.trim()) capturePin();
                   setText(e.target.value);
                   setSaved(false);
                 }}
                 placeholder="Was fällt dir auf? z. B. „Gesang im Refrain zu leise“"
                 rows={3}
               />
+              {text.trim().length === 1 && <p className="st-field-hint">Mindestens 2 Zeichen.</p>}
+              {admin && <p className="st-field-hint">Deine Notizen und Bewertungen sieht nur du, nicht die Band.</p>}
             </div>
             <label className="mx-check mt-3">
-              <input type="checkbox" checked={withTime} onChange={(e) => setWithTime(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={withTime}
+                onChange={(e) => {
+                  setWithTime(e.target.checked);
+                  if (e.target.checked && pinAt === null) setPinAt(nowPos());
+                }}
+              />
               <span>
-                An Stelle <span className="mono">{fmtClock(time)}</span> anheften
+                An Stelle <span className="mono">{fmtClock(pinAt ?? time)}</span> anheften
               </span>
             </label>
+            {withTime && pinAt !== null && Math.abs(time - pinAt) >= 1 && (
+              <button type="button" className="mx-linkbtn" onClick={() => setPinAt(nowPos())}>
+                Auf jetzt setzen ({fmtClock(time)})
+              </button>
+            )}
             <fieldset className="st-choices mt-3">
               <legend>Kategorie (optional)</legend>
               <div className="flex flex-wrap gap-2">
@@ -553,13 +666,13 @@ export default function SongPanel({
 
           <div className="mt-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="mono-cap text-chalk-2">Notizen</p>
+              <h3 className="mono-cap text-chalk-2">Notizen</h3>
               <div className="mx-seg mx-seg-sm" role="group" aria-label="Welche Notizen">
                 <button type="button" aria-pressed={noteScope === "entry"} onClick={() => setNoteScope("entry")}>
                   {entry.code}
                 </button>
                 <button type="button" aria-pressed={noteScope === "all"} onClick={() => setNoteScope("all")}>
-                  Alle
+                  Alle Versionen
                 </button>
               </div>
             </div>
@@ -572,11 +685,14 @@ export default function SongPanel({
                     <div className="mx-note-meta mono">
                       <span>{codeOf(n.entryId)}</span>
                       {n.pos !== null ? (
-                        <button type="button" className="mx-timebtn" onClick={() => (n.entryId === entry.id ? seekTo(n.pos ?? 0) : select(n.entryId, { at: n.pos ?? 0 }))}>
-                          ▶ {fmtClock(n.pos)}
-                        </button>
+                        <span>
+                          <button type="button" className="mx-timebtn" onClick={() => playNote(n)} aria-label={`${codeOf(n.entryId)} ab ${fmtClock(n.pos)} abspielen`}>
+                            <span aria-hidden="true">▶ </span>
+                            {fmtClock(n.pos)}
+                          </button>
+                        </span>
                       ) : (
-                        <span>allgemein</span>
+                        <span>Allgemein</span>
                       )}
                       {n.cat && <span>{n.cat}</span>}
                       <span>

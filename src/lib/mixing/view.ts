@@ -1,3 +1,4 @@
+import { entrySig } from "./catalog.ts";
 import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, Session } from "./types.ts";
 
 // Role-filtered catalog for the client. Built field by field (never spread)
@@ -19,9 +20,10 @@ export function mixLabel(entry: CatEntry): string {
   return "Mix";
 }
 
-function entryView(entry: CatEntry, shared: Map<string, number>, admin: boolean): ClientEntry {
-  const main = entry.files.find((f) => f.id === entry.main);
+function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<string>, admin: boolean): ClientEntry {
   const compare = entry.files.find((f) => f.id === entry.compare);
+  // When only a level-matched file exists it is not offered as "original".
+  const main = entry.main !== entry.compare ? entry.files.find((f) => f.id === entry.main) : undefined;
   const extras = entry.files.filter((f) => f.id !== entry.main && f.id !== entry.compare);
   const out: ClientEntry = {
     id: entry.id,
@@ -38,6 +40,8 @@ function entryView(entry: CatEntry, shared: Map<string, number>, admin: boolean)
   if (admin) {
     out.shared = shared.has(entry.id);
     out.sharedAt = shared.get(entry.id) ?? null;
+    out.rev = entrySig(entry);
+    out.changed = changed.has(entry.id);
   }
   return out;
 }
@@ -48,6 +52,7 @@ export function catalogView(
   shared: Map<string, number>,
   titles: Record<string, string>,
   placeholder: boolean,
+  changed: Set<string> = new Set(),
 ): ClientCatalog {
   const admin = session.role === "admin";
   const songs: ClientSong[] = [];
@@ -57,7 +62,7 @@ export function catalogView(
         id: take.id,
         code: take.code,
         label: take.label,
-        entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, admin)),
+        entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, changed, admin)),
       }))
       .filter((t) => t.entries.length > 0);
     if (!takes.length) continue;

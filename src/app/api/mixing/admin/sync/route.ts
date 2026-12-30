@@ -1,5 +1,5 @@
 import { housekeeping, readAccess, readSourceConfig } from "@/lib/mixing/access";
-import { syncCatalog } from "@/lib/mixing/catalog";
+import { liveShares, shareDocs, syncCatalog } from "@/lib/mixing/catalog";
 import { fail, json } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
 
@@ -19,9 +19,12 @@ export async function POST(req: Request) {
     const result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey);
     if (!result.ok) return fail(409, "Der Abgleich läuft bereits.");
     await housekeeping(ctx.store).catch(() => undefined);
+    // Shared versions whose contents changed are hidden again until re-shared.
+    const { changed } = liveShares(result.catalog, await shareDocs(ctx.store));
     return json({
       ok: true,
       added: result.added,
+      changed: changed.size,
       importedAt: result.catalog.importedAt,
       complete: result.catalog.complete,
       warnings: result.catalog.warnings,

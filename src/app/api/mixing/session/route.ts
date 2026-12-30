@@ -1,14 +1,4 @@
-import {
-  checkPassword,
-  cleanName,
-  createSession,
-  endSession,
-  housekeeping,
-  loginBlocked,
-  readAccess,
-  readSession,
-  recordFailure,
-} from "@/lib/mixing/access";
+import { checkPassword, cleanName, createSession, endSession, readAccess, readSession, sessionRoom, startAttempt } from "@/lib/mixing/access";
 import { clientIp, fail, json, mutationProblem, readBody } from "@/lib/mixing/http";
 import { clearCookies, cookieValue, guard, mixContext, sessionCookie } from "@/lib/mixing/runtime";
 
@@ -28,22 +18,26 @@ export async function POST(req: Request) {
   if (mutationProblem(req)) return fail(403, "Anfrage abgelehnt.");
   const ip = clientIp(req);
   try {
-    const wait = await loginBlocked(ctx.store, ip);
-    if (wait) return fail(429, `Zu viele Fehlversuche. Bitte in ${Math.ceil(wait / 60)} Minuten erneut versuchen.`, { "Retry-After": String(wait) });
     const body = await readBody(req, 2048);
     if (!body || (body.role !== "admin" && body.role !== "band")) return fail(400, "Ungültige Anfrage.");
     const role = body.role;
     const name = role === "admin" ? "Mika" : cleanName(body.name);
     if (!name) return fail(400, "Bitte einen kurzen Namen angeben (2–40 Zeichen, nur Buchstaben, Zahlen, Leerzeichen).");
     if (!(await readAccess(ctx.store))) return fail(503, "Der Bereich ist noch nicht eingerichtet.");
-    const ok = await checkPassword(ctx.store, role, body.password);
-    if (!ok) {
-      await recordFailure(ctx.store, ip);
+    // Counted before the password check, so parallel guesses count too.
+    const attempt = await startAttempt(ctx.store, ip);
+    if (attempt.wait) return fail(429, `Zu viele Versuche. Bitte in ${Math.ceil(attempt.wait / 60)} Minuten erneut versuchen.`, { "Retry-After": String(attempt.wait) });
+    const access = await checkPassword(ctx.store, role, body.password);
+    if (!access) {
+      await attempt.fail();
       await new Promise((r) => setTimeout(r, 250 + Math.random() * 250));
       return fail(401, role === "admin" ? "Das Passwort stimmt nicht." : "Das Band-Passwort stimmt nicht.");
     }
-    const { cookie, session } = await createSession(ctx.store, role, name);
-    if (role === "admin") await housekeeping(ctx.store).catch(() => undefined);
+    await attempt.release();
+    if (!(await sessionRoom(ctx.store, role))) {
+      return fail(429, "Zu viele aktive Band-Anmeldungen. Mika kann unter „Zugang“ alle Band-Sitzungen beenden.");
+    }
+    const { cookie, session } = await createSession(ctx.store, role, name, access);
     const res = json({ ok: true, role, name: role === "admin" ? "Mika" : name });
     res.headers.append("Set-Cookie", sessionCookie(req, cookie, Math.floor((session.expires - Date.now()) / 1000)));
     return res;

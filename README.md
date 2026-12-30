@@ -531,9 +531,12 @@ backup.
 leaves feedback. It has its own server-side roles: Mika's admin password, plus a
 separate band password with a self-chosen name. Every version stays hidden until Mika
 shares it individually, and a revocation takes effect on the next request, including
-direct audio URLs.
+direct audio URLs. A share covers the exact files Mika reviewed: if a sync finds changed
+files in a shared version, the band loses it until Mika shares it again.
 
-Audio streams through an auth-checked Range route from the authorised Drive folder. Data
+Audio streams through an auth-checked Range route from the authorised Drive folder. The
+folder's own link sharing is unchanged: whoever has the Drive link can still open it
+directly (see the known limit in the docs). Data
 lives in a private Supabase bucket `mix-review` that only the service role can reach.
 Vercel previews keep the area disabled. Locally it uses placeholder tones.
 

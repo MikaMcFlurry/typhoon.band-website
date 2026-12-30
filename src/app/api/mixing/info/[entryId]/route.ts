@@ -16,7 +16,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ entryId:
   try {
     const catalog = await loadCatalog(ctx.store);
     const loc = catalog ? findEntry(catalog, entryId) : null;
-    if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry.id)))) return fail(404, "Nicht gefunden.");
+    if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry)))) return fail(404, "Nicht gefunden.");
     return json(await entryInfo(ctx.store, ctx.source, loc.entry));
   } catch {
     return fail(503, "Info gerade nicht erreichbar.");

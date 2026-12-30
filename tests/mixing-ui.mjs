@@ -125,11 +125,44 @@ await check("band phone: sees only the two shared versions", async () => {
   assert((await bp.getByRole("button", { name: "Für Band freigeben" }).count()) === 0, "no admin controls");
   await noOverflow(bp, "band 390");
 });
+// Independent of the page: can this browser build play a plain 2 s WAV at all?
+// Playwright's WebKit for Windows has no media backend (NotSupportedError even
+// for a local WAV blob); there the playback steps are reported as "skip" and
+// stay covered by Chromium. Chromium must always play.
+const engineAudio = await bp.evaluate(async () => {
+  const rate = 8000, n = rate * 2, buf = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (o, s) => [...s].forEach((c, i) => buf.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); buf.setUint32(4, 36 + n * 2, true); str(8, "WAVEfmt "); buf.setUint32(16, 16, true);
+  buf.setUint16(20, 1, true); buf.setUint16(22, 1, true); buf.setUint32(24, rate, true); buf.setUint32(28, rate * 2, true);
+  buf.setUint16(32, 2, true); buf.setUint16(34, 16, true); str(36, "data"); buf.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) buf.setInt16(44 + i * 2, Math.sin(i / 8) * 8000, true);
+  const probe = new Audio(URL.createObjectURL(new Blob([buf], { type: "audio/wav" })));
+  probe.muted = true;
+  const played = await probe.play().then(() => "ok", (err) => String(err?.name ?? err));
+  await new Promise((r) => setTimeout(r, 1500));
+  const t = probe.currentTime;
+  probe.pause();
+  return { ok: played === "ok" && t > 0.5, played, t, err: probe.error?.code ?? null };
+});
+const canSkipAudio = ENGINE === "webkit" && !engineAudio.ok;
+if (canSkipAudio) results.push(`skip band phone: play, seek, A/B — this ${ENGINE} build plays no audio at all (${JSON.stringify(engineAudio)}); covered by Chromium`);
 let before = 0;
-await check("band phone: play, seek +10 s, A/B keeps position and play state", async () => {
+if (!canSkipAudio) await check("band phone: play, seek +10 s, A/B keeps position and play state", async () => {
   const panel = song(bp, "01");
+  assert(engineAudio.ok, "browser cannot play audio " + JSON.stringify(engineAudio));
   await panel.getByRole("button", { name: "Abspielen" }).click();
-  await bp.waitForFunction(() => (document.querySelector(".mx-song[data-open] audio")?.currentTime ?? 0) > 1.2, null, { timeout: 15000 });
+  try {
+    await bp.waitForFunction(() => (document.querySelector(".mx-song[data-open] audio")?.currentTime ?? 0) > 1.2, null, { timeout: 15000 });
+  } catch (e) {
+    const why = await bp.evaluate(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return {
+        state: a && { t: a.currentTime, paused: a.paused, ready: a.readyState, net: a.networkState, err: a.error?.code ?? null, src: !!a.getAttribute("src") },
+        shown: document.querySelector(".mx-song[data-open] .mx-now")?.textContent ?? null,
+      };
+    });
+    throw Error("no playback " + JSON.stringify(why) + " — " + String(e?.message ?? e).split("\n")[0]);
+  }
   await panel.getByRole("button", { name: "5 Sekunden vor" }).click();
   await panel.getByRole("button", { name: "5 Sekunden vor" }).click();
   await sleep(400);
@@ -161,6 +194,8 @@ await check("band phone: rating + timestamped note with category", async () => {
   await panel.getByText("deine: 4").waitFor();
   await panel.locator("textarea").fill("Bläser ab hier etwas zu weit hinten");
   await panel.locator("label.mx-chip-cat", { hasText: "Bläser" }).click();
+  // Without playback nothing pins the note by itself; pin it by hand (0:00).
+  if (canSkipAudio) await panel.locator("label.mx-check", { hasText: "anheften" }).click();
   await panel.getByRole("button", { name: "Notiz speichern" }).click();
   await panel.getByText("Gespeichert.").waitFor();
   await panel.getByText("Bläser ab hier etwas zu weit hinten").waitFor();

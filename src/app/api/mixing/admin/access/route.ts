@@ -1,4 +1,4 @@
-import { changePassword, checkPassword, endAllSessions, listSessions, loginBlocked, recordFailure } from "@/lib/mixing/access";
+import { changePassword, checkPassword, endAllSessions, listSessions, startAttempt } from "@/lib/mixing/access";
 import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
 import { clearCookies, guard } from "@/lib/mixing/runtime";
 
@@ -34,13 +34,13 @@ export async function POST(req: Request) {
     if (body.action === "band-password" || body.action === "admin-password") {
       // Changing a password always needs the current admin password, so a
       // stolen admin cookie alone cannot lock Mika out.
-      const ip = clientIp(req);
-      const wait = await loginBlocked(ctx.store, ip);
-      if (wait) return fail(429, "Zu viele Fehlversuche. Bitte später erneut versuchen.", { "Retry-After": String(wait) });
+      const attempt = await startAttempt(ctx.store, clientIp(req));
+      if (attempt.wait) return fail(429, "Zu viele Versuche. Bitte später erneut versuchen.", { "Retry-After": String(attempt.wait) });
       if (!(await checkPassword(ctx.store, "admin", body.current))) {
-        await recordFailure(ctx.store, ip);
+        await attempt.fail();
         return fail(403, "Das aktuelle Admin-Passwort stimmt nicht.");
       }
+      await attempt.release();
       const role = body.action === "band-password" ? "band" : "admin";
       const problem = await changePassword(ctx.store, role, body.password);
       if (problem) return fail(400, problem);

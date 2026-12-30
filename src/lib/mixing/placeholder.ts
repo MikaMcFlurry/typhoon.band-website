@@ -32,8 +32,8 @@ folder("ph-mm", "Mixing & Mastering", ["ph-s1", "ph-s2", "ph-s3", "ph-index", "p
 nodes.set("ph-doc", { name: "Workflow-Dokument (Platzhalter)", mime: "application/vnd.google-apps.document" });
 txt(
   "ph-index",
-  "Typhoon-Hörindex-2026-12-30.md",
-  "# Platzhalter-Hörindex\nStand 30.12.2026, 09:17 MEZ. Testdaten.\n\n| Kennung | Originalblock | Zeit | Dauer | Fassung | Hörkopie | Mix/Info |\n|---|---:|---|---:|---|---|---|\n" +
+  "Typhoon-Hörindex-2030-01-01.md",
+  "# Platzhalter-Hörindex\nStand 01.01.2030, 08:00 MEZ. Testdaten.\n\n| Kennung | Originalblock | Zeit | Dauer | Fassung | Hörkopie | Mix/Info |\n|---|---:|---|---:|---|---|---|\n" +
     "| 01 | 01 | 00:00 | 00:24 | V02 | [MP3](https://example.invalid/a) | [Ordner](https://example.invalid/b) |\n" +
     "| 02 – Take A | 02 | 00:30 | 00:24 | V01 | x | x |\n| 02 – Take B | 03 | 01:00 | 00:24 | V01 | x | x |\n| 03 | 04 | 01:30 | 00:24 | V00 unverändert | x | x |\n",
   "text/markdown",

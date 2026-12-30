@@ -3,6 +3,7 @@ import "server-only";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 import { readServerEnv } from "@/lib/env";
+import { token } from "./crypto.ts";
 import { checkKey, type ListEntry, type Store } from "./store.ts";
 
 // Private Supabase Storage bucket used as a server-only document store for
@@ -52,7 +53,9 @@ export class SupabaseStore implements Store {
   readonly kind = "supabase" as const;
 
   async get(key: string) {
-    const { data, error } = await storage().from(MIX_BUCKET).download(checkKey(key));
+    // A fresh nonce per read: a revoked share or ended session is never
+    // served from an edge cache.
+    const { data, error } = await storage().from(MIX_BUCKET).download(checkKey(key), { cacheNonce: token(9) });
     if (error) {
       if (isNotFound(error)) return null;
       throw Error("Storage read failed");
@@ -84,7 +87,9 @@ export class SupabaseStore implements Store {
 
   async list(prefix: string) {
     const out: ListEntry[] = [];
-    for (let offset = 0; offset < 20000; offset += 1000) {
+    // Page until the listing is exhausted; never return a silently cut list.
+    for (let offset = 0; ; offset += 1000) {
+      if (offset >= 500_000) throw Error("Storage list too long");
       const { data, error } = await storage()
         .from(MIX_BUCKET)
         .list(checkKey(prefix), { limit: 1000, offset, sortBy: { column: "name", order: "asc" } });

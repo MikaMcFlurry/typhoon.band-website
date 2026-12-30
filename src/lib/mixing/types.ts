@@ -52,6 +52,8 @@ export type CatFile = {
   name: string;
   label: string;
   size: number;
+  /** Source modification time; part of the share fingerprint. */
+  modified?: number;
   role: FileRole;
 };
 
@@ -111,6 +113,8 @@ export type Session = {
   expires: number;
   /** sha256 of the cookie token, used as the storage key. */
   hash: string;
+  /** Tag of the password hash the session was created with. */
+  pv?: string;
 };
 
 // ── Feedback events (immutable, one file each) ───────────────────────────
@@ -162,8 +166,13 @@ export type ClientEntry = {
   compare: ClientFile | null;
   extras: ClientFile[];
   hasInfo: boolean;
+  // Admin only:
   shared?: boolean;
   sharedAt?: number | null;
+  /** Fingerprint of the current contents; a share must name it. */
+  rev?: string;
+  /** Shared once, but the contents changed since: hidden until re-shared. */
+  changed?: boolean;
 };
 
 export type ClientTake = { id: string; code: string; label: string; entries: ClientEntry[] };

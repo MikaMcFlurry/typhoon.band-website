@@ -9,10 +9,17 @@ const LABEL: Record<NoteStatus, string> = { offen: "Offen", akzeptiert: "Akzepti
 
 // Admin overview of every note. Only notes marked "akzeptiert" go into the
 // export; nothing is sent or changed automatically because of a note.
-export default function AdminNotes({ catalog }: { catalog: ClientCatalog | null }) {
+export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog | null; onOpen: (note: ClientNote) => void }) {
   const [notes, setNotes] = useState<ClientNote[] | null>(null);
-  const [filter, setFilter] = useState<NoteStatus | "alle">("offen");
+  const [filter, setFilterState] = useState<NoteStatus | "alle">("offen");
+  // Notes changed in this view stay visible until the filter changes, so a
+  // status click can be checked and undone right there.
+  const [touched, setTouched] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const setFilter = (f: NoteStatus | "alle") => {
+    setFilterState(f);
+    setTouched(new Set());
+  };
 
   useEffect(() => {
     getJson<{ notes: ClientNote[] }>("/api/mixing/admin/notes")
@@ -33,18 +40,20 @@ export default function AdminNotes({ catalog }: { catalog: ClientCatalog | null 
     try {
       const res = await send<{ status: NoteStatus; statusAt: number }>("/api/mixing/admin/notes", { songId: n.songId, noteId: n.id, status });
       setNotes((list) => (list ? list.map((x) => (x.id === n.id ? { ...x, status: res.status, statusAt: res.statusAt } : x)) : list));
+      setTouched((t) => new Set(t).add(n.id));
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Nicht gespeichert.");
     }
   }
 
   const counts = Object.fromEntries(STATUSES.map((s) => [s, notes?.filter((n) => n.status === s).length ?? 0])) as Record<NoteStatus, number>;
-  const shown = (notes ?? []).filter((n) => filter === "alle" || n.status === filter);
+  const shown = (notes ?? []).filter((n) => filter === "alle" || n.status === filter || touched.has(n.id));
 
   return (
     <section aria-label="Notizen und Export">
       <div className="mx-box">
-        <p className="mono-cap text-chalk-2">Export für die nächste Mix-Version</p>
+        <h2 className="mono-cap text-chalk-2">Export für die nächste Mix-Version</h2>
         <p className="copy mt-2">Enthält nur Notizen mit Status „Akzeptiert“ – mit Song, Version, Zeitstelle und unverändertem Wortlaut.</p>
         {/* Plain links on purpose: these are file downloads from an API route handler, not
             pages, so client-side <Link> navigation/prefetch must not apply. */}
@@ -61,9 +70,10 @@ export default function AdminNotes({ catalog }: { catalog: ClientCatalog | null 
         <p className="mx-hint mt-2">{counts.akzeptiert} akzeptiert · wird nirgendwohin gesendet.</p>
       </div>
 
-      <div className="mx-row mt-6" role="group" aria-label="Filter">
+      <h2 className="mono-cap mt-8 text-chalk-2">Alle Notizen</h2>
+      <div className="mx-row mt-3" role="group" aria-label="Filter">
         {(["offen", "akzeptiert", "abgelehnt", "erledigt", "alle"] as const).map((s) => (
-          <button key={s} type="button" className="mx-chip" aria-pressed={filter === s} onClick={() => setFilter(s)}>
+          <button key={s} type="button" className="mx-chip mx-chip-n" aria-pressed={filter === s} onClick={() => setFilter(s)}>
             {s === "alle" ? `Alle (${notes?.length ?? 0})` : `${LABEL[s]} (${counts[s]})`}
           </button>
         ))}
@@ -81,18 +91,30 @@ export default function AdminNotes({ catalog }: { catalog: ClientCatalog | null 
               <div className="mx-note-meta mono">
                 <span>{w?.song ?? "Unbekannter Song"}</span>
                 <span>{w?.version ?? "?"}</span>
-                <span>{n.pos !== null ? fmtClock(n.pos) : "allgemein"}</span>
+                <span>{n.pos !== null ? fmtClock(n.pos) : "Allgemein"}</span>
                 {n.cat && <span>{n.cat}</span>}
                 <span>{n.by}</span>
                 <span>{fmtDate(n.at)}</span>
               </div>
               <p className="mx-note-text">{n.text}</p>
-              <div className="mx-status mt-2" role="group" aria-label="Status">
+              <div className="mx-note-actions mt-2">
+              <div className="mx-status" role="group" aria-label="Status">
                 {STATUSES.map((s) => (
                   <button key={s} type="button" aria-pressed={n.status === s} data-s={s} onClick={() => setStatus(n, s)}>
                     {LABEL[s]}
                   </button>
                 ))}
+              </div>
+              {w && (
+                <button
+                  type="button"
+                  className="mx-linkbtn"
+                  onClick={() => onOpen(n)}
+                  aria-label={`${w.version}${n.pos !== null ? ` ab ${fmtClock(n.pos)}` : ""} im Player öffnen`}
+                >
+                  Im Player öffnen
+                </button>
+              )}
               </div>
             </li>
           );

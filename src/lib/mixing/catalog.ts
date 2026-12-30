@@ -1,4 +1,4 @@
-import { isOpaqueId } from "./crypto.ts";
+import { isOpaqueId, sha256 } from "./crypto.ts";
 import { importCatalog, parseQc, sanitizeInfo } from "./importer.ts";
 import { delTree, getJSON, putJSON, type Store } from "./store.ts";
 import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source } from "./types.ts";
@@ -66,13 +66,39 @@ export function findFile(catalog: Catalog, fileId: string): (Located & { file: C
 }
 
 // ── Shares ────────────────────────────────────────────────────────────────
-export async function isShared(store: Store, entryId: string): Promise<boolean> {
-  if (!isOpaqueId(entryId)) return false;
-  return (await store.get(`share/${entryId}.json`)) !== null;
+// A share approves exactly the contents the admin reviewed: it stores the
+// entry's fingerprint (files with size and modification time, which file is
+// main/compare, info texts). When a re-import finds different contents (a
+// new MP3 in the folder, a replaced file, an edited info text), the share no
+// longer matches and the version is hidden from the band until the admin
+// shares it again. Nothing becomes visible without an explicit approval.
+
+export type ShareDoc = { at: number; sig: string };
+
+export function entrySig(entry: CatEntry): string {
+  const parts = [
+    "v1",
+    entry.main ?? "-",
+    entry.compare ?? "-",
+    ...entry.files.map((f) => `f:${f.id}:${f.size}:${f.modified ?? 0}`).sort(),
+    ...entry.info.map((i) => `i:${i.src}@${i.modified}`).sort(),
+    entry.qc ? `q:${entry.qc.src}@${entry.qc.modified}` : "q:-",
+  ];
+  return sha256(parts.join("|")).slice(0, 32);
 }
 
-export async function sharedMap(store: Store): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+const shareKey = (entryId: string) => `share/${entryId}.json`;
+
+/** Is the entry shared right now, with exactly its current contents? */
+export async function isShared(store: Store, entry: CatEntry): Promise<boolean> {
+  if (!isOpaqueId(entry.id)) return false;
+  const doc = await getJSON<ShareDoc>(store, shareKey(entry.id));
+  return !!doc && typeof doc.sig === "string" && doc.sig === entrySig(entry);
+}
+
+/** Every stored share document (read fresh, no cache). */
+export async function shareDocs(store: Store): Promise<Map<string, ShareDoc>> {
+  const out = new Map<string, ShareDoc>();
   const entries = await store.list("share");
   await Promise.all(
     entries
@@ -80,17 +106,34 @@ export async function sharedMap(store: Store): Promise<Map<string, number>> {
       .map(async (e) => {
         const id = e.name.slice(0, -5);
         if (!isOpaqueId(id)) return;
-        const doc = await getJSON<{ at: number }>(store, `share/${e.name}`);
-        if (doc) out.set(id, doc.at);
+        const doc = await getJSON<ShareDoc>(store, `share/${e.name}`);
+        if (doc && typeof doc.at === "number") out.set(id, doc);
       }),
   );
   return out;
 }
 
-export async function setShared(store: Store, entryId: string, shared: boolean) {
+/**
+ * Shares that are valid for this catalog (`live`: entry id → shared at) and
+ * shares whose entry changed since the approval (`changed`).
+ */
+export function liveShares(catalog: Catalog | null, docs: Map<string, ShareDoc>) {
+  const live = new Map<string, number>();
+  const changed = new Set<string>();
+  if (!catalog || !docs.size) return { live, changed };
+  for (const { entry } of allEntries(catalog)) {
+    const doc = docs.get(entry.id);
+    if (!doc) continue;
+    if (doc.sig === entrySig(entry)) live.set(entry.id, doc.at);
+    else changed.add(entry.id);
+  }
+  return { live, changed };
+}
+
+export async function setShared(store: Store, entryId: string, share: { sig: string } | null) {
   if (!isOpaqueId(entryId)) throw Error("Invalid entry");
-  if (shared) await putJSON(store, `share/${entryId}.json`, { at: Date.now() });
-  else await store.del([`share/${entryId}.json`]);
+  if (share) await putJSON(store, shareKey(entryId), { at: Date.now(), sig: share.sig } satisfies ShareDoc);
+  else await store.del([shareKey(entryId)]);
 }
 
 export async function revokeAll(store: Store) {
@@ -113,16 +156,20 @@ export async function setTitle(store: Store, songId: string, title: string | nul
 type InfoDoc = { sig: string; text: string; lufs: Record<string, number> };
 
 export async function entryInfo(store: Store, source: Source, entry: CatEntry): Promise<{ text: string; lufs: Record<string, number> }> {
-  const sig = [...entry.info.map((i) => i.src + "@" + i.modified), entry.qc ? entry.qc.src + "@" + entry.qc.modified : ""].join("|");
+  // "v2": cached texts from before neutral headings are rebuilt.
+  const sig = ["v2", ...entry.info.map((i) => i.src + "@" + i.modified), entry.qc ? entry.qc.src + "@" + entry.qc.modified : ""].join("|");
   const key = `info/${entry.id}.json`;
   const cached = await getJSON<InfoDoc>(store, key);
   if (cached && cached.sig === sig) return { text: cached.text, lufs: cached.lufs };
+  // Headings never carry source file names.
+  const refs = entry.info.slice(0, 3);
   const parts: string[] = [];
-  for (const ref of entry.info.slice(0, 3)) {
+  for (const [i, ref] of refs.entries()) {
+    const head = refs.length > 1 ? `── Info ${i + 1} von ${refs.length} ──\n` : "";
     try {
-      parts.push(`── ${ref.name} ──\n` + sanitizeInfo(await source.fetchText(ref.src, 64 * 1024)));
+      parts.push(head + sanitizeInfo(await source.fetchText(ref.src, 64 * 1024)));
     } catch {
-      parts.push(`── ${ref.name} ──\n(konnte nicht geladen werden)`);
+      parts.push(head + "(konnte nicht geladen werden)");
     }
   }
   const lufsByName: Record<string, number> = {};

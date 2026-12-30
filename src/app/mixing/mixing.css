@@ -69,11 +69,15 @@
 }
 .mx-tabs button[aria-pressed="true"] {
   color: var(--chalk);
-  border-bottom-color: var(--tape-pink);
+  border-bottom-color: var(--chalk);
 }
 .mx-main {
   padding-top: 24px;
   padding-bottom: 96px;
+}
+/* Room for the fixed player dock while a song is open. */
+.mx-app[data-dock] .mx-main {
+  padding-bottom: calc(200px + env(safe-area-inset-bottom));
 }
 
 .mx-banner {
@@ -128,7 +132,7 @@
   padding: 2px 8px;
   border: 1px solid var(--rule-2);
   color: var(--chalk-2);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
 }
 .mx-badge-strong {
   border-color: var(--chalk);
@@ -270,9 +274,10 @@
   position: absolute;
   top: -2px;
   right: -2px;
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   background: var(--tape-green);
+  outline: 2px solid var(--deck);
 }
 .mx-chip-v[data-current="yes"]::before {
   content: "";
@@ -301,8 +306,15 @@
   min-height: 44px;
   font-size: 0.875rem;
 }
-/* Category chips are not booking: selected = chalk, not orange. */
-.mx-chip-cat > input:checked + span {
+/* Category and role chips are not booking: selected = chalk, not orange. */
+.mx-chip-cat > input:checked + span,
+.mx-role > input:checked + span {
+  background: var(--chalk);
+  border-color: var(--chalk);
+  color: var(--on-tape);
+}
+/* Neutral chips (filters): pink stays reserved for audio. */
+.mx-chip-n[aria-pressed="true"] {
   background: var(--chalk);
   border-color: var(--chalk);
   color: var(--on-tape);
@@ -343,6 +355,9 @@
   background: var(--tape-pink);
   color: var(--on-tape);
 }
+.mx-seg-sm button[aria-pressed="true"] {
+  background: var(--chalk);
+}
 .mx-seg-sm button {
   font-family: var(--font-mono), ui-monospace, monospace;
   font-stretch: 87.5%;
@@ -351,15 +366,24 @@
   padding: 0 12px;
 }
 
-/* Transport: sticks to the bottom of the screen while its song is open. */
+/* Transport: one dock fixed to the bottom of the screen while a song is
+   open. It never covers the controls above it (the page reserves room)
+   and stays at hand while writing a note. */
 .mx-transport {
-  position: sticky;
+  position: fixed;
+  left: 0;
+  right: 0;
   bottom: 0;
-  z-index: 5;
+  z-index: 20;
   background: var(--deck-3);
   border-top: 3px solid var(--tape-pink);
-  padding: 10px 12px calc(8px + env(safe-area-inset-bottom));
-  margin-inline: -4px;
+  padding: 8px 0 calc(6px + env(safe-area-inset-bottom));
+}
+.mx-now {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.75rem;
 }
 .mx-transport-row {
   display: flex;
@@ -562,15 +586,27 @@
 }
 .mx-note[data-status="erledigt"] {
   border-left-color: var(--rule-2);
-  opacity: 0.75;
+  opacity: 0.85;
 }
 .mx-note-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 12px;
-  font-size: 0.6875rem;
+  gap: 2px 0;
+  font-size: 0.75rem;
   color: var(--chalk-2);
+}
+.mx-note-meta > span + span::before {
+  content: "·";
+  padding: 0 8px;
+  color: var(--chalk-3);
+}
+.mx-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
 }
 .mx-note-text {
   margin-top: 6px;
@@ -616,4 +652,49 @@
 .mx-status button[aria-pressed="true"][data-s="abgelehnt"] {
   background: var(--alert);
   border-color: var(--alert);
+}
+
+/* Plain text button (secondary actions in notes and forms). */
+.mx-linkbtn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  background: transparent;
+  border: 0;
+  color: var(--chalk);
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.mx-linkbtn:hover {
+  color: var(--chalk-2);
+}
+
+.mx-song-h {
+  margin: 0;
+  font: inherit;
+}
+.mx-warn {
+  color: var(--chalk);
+  border-left: 3px solid var(--alert);
+  padding-left: 8px;
+}
+.mx-saved {
+  border: 1px solid var(--rule-2);
+  padding: 10px 12px;
+}
+.mx-secret {
+  margin-top: 4px;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* A disabled primary button keeps its colour on hover (globals turn the
+   hover chalk, which reads as active). */
+.mx-app .btn-tape[disabled]:hover,
+.mx-gate .btn-tape[disabled]:hover {
+  background: var(--tape-orange);
 }

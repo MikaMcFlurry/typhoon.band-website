@@ -49,6 +49,7 @@ export function fmtClock(sec: number | null | undefined) {
 }
 
 const dateFmt = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
-export function fmtDate(ms: number | null | undefined) {
-  return ms ? dateFmt.format(ms) : "–";
+const dateYearFmt = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+export function fmtDate(ms: number | null | undefined, opts: { year?: boolean } = {}) {
+  return ms ? (opts.year ? dateYearFmt : dateFmt).format(ms) : "–";
 }
