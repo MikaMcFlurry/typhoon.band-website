@@ -178,7 +178,9 @@ export async function importCatalog(
       return null;
     }
     const listing = await list(folder.id);
-    const audio: { item: SourceItem; prefix: string }[] = listing.items.filter(isMp3).map((item) => ({ item, prefix: "" }));
+    // `parent`: the folder a file lies in (its source id, local only). Names
+    // can repeat (two subfolders of the same name); the folder cannot.
+    const audio: { item: SourceItem; prefix: string; parent: string }[] = listing.items.filter(isMp3).map((item) => ({ item, prefix: "", parent: folder.id }));
     const info: SrcRef[] = listing.items.filter(isInfo).map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
     const qcItem = listing.items.find(isQc);
     let modified = folder.modified;
@@ -190,9 +192,9 @@ export async function importCatalog(
     const known = subs.filter((i) => SUBFOLDER_RE.test(i.name));
     // Every "Spuren" folder that could belong to this entry. More than one
     // (Drive allows equal names) is ambiguous: then no tracks at all.
-    const stemsFolders: { folder: SourceItem; prefix: string }[] = subs
+    const stemsFolders: { folder: SourceItem; parent: string }[] = subs
       .filter((i) => STEMS_RE.test(i.name))
-      .map((folder) => ({ folder, prefix: "" }));
+      .map((stems) => ({ folder: stems, parent: folder.id }));
     const unknown = subs.length - known.length - stemsFolders.length;
     if (unknown) warnings.push(`Song ${songCode} · ${code}: ${unknown} unbekannte${unknown === 1 ? "r" : ""} Unterordner übersprungen.`);
     if (known.length > MAX_SUBFOLDERS) {
@@ -201,11 +203,11 @@ export async function importCatalog(
     }
     for (const sub of known.slice(0, MAX_SUBFOLDERS)) {
       const subList = await list(sub.id);
-      for (const item of subList.items.filter(isMp3)) audio.push({ item, prefix: sub.name });
+      for (const item of subList.items.filter(isMp3)) audio.push({ item, prefix: sub.name, parent: sub.id });
       // Per-song folder of a candidate that covers several songs.
       if (sub.name.toUpperCase() === songCode.toUpperCase()) {
         for (const inner of subList.items.filter((i) => i.folder && STEMS_RE.test(i.name))) {
-          stemsFolders.push({ folder: inner, prefix: sub.name });
+          stemsFolders.push({ folder: inner, parent: sub.id });
         }
       }
     }
@@ -217,10 +219,11 @@ export async function importCatalog(
     } else if (stemsFolders.length === 1) {
       const at = stemsFolders[0];
       const res = await readStems(at.folder, { songCode, takeCode, code }, (name) => {
-        // Exactly one file of that name next to the tracks' folder, case
-        // ignored: two candidates would make the A/B master a guess.
+        // Exactly one file of that name next to the tracks' folder (the same
+        // folder, not one of the same name), case ignored: two candidates
+        // would make the A/B master a guess.
         const want = name.normalize("NFC").toLowerCase();
-        const hits = audio.filter((x) => x.prefix === at.prefix && x.item.name.normalize("NFC").toLowerCase() === want);
+        const hits = audio.filter((x) => x.parent === at.parent && x.item.name.normalize("NFC").toLowerCase() === want);
         return hits.length === 1 ? opaqueId(idKey, "f", hits[0].item.id) : null;
       });
       if (typeof res === "string") warnings.push(`Song ${songCode} · ${code}: Spuren nicht übernommen (${res}).`);
@@ -434,10 +437,11 @@ export type StemManifest = {
 // A track label is a short musical name ("Bass", "Gesang Lead", "Bläser 2").
 // No slashes, no file names and no id-like tokens: labels reach band members.
 const STEM_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,&+()'–-]{0,59}$/u;
-// Anything that looks like a file extension (a dot directly followed by a
-// short word at the end of a token: ".mp3", ".mid", ".aup3"), not only known
-// ones. "Stimme 2. Vers" passes; "Tp.Sax" is refused (write "Tp. Sax").
-const FILE_EXT_RE = /\.\p{L}[\p{L}\p{N}]{1,5}(?![\p{L}\p{N}])/u;
+// Anything that could be a file extension, not only known ones: a dot
+// directly followed by letters or digits with at least one letter, of any
+// length (".mp3", ".mid", ".aup3", ".7z", ".project"). "Stimme 2. Vers" and
+// "Bläser 1.2" pass; "Tp.Sax" is refused (write "Tp. Sax").
+const FILE_EXT_RE = /\.(?=[\p{L}\p{N}]*\p{L})[\p{L}\p{N}]/u;
 
 function stemLabelOk(name: string): boolean {
   if (!STEM_NAME_RE.test(name) || FILE_EXT_RE.test(name)) return false;

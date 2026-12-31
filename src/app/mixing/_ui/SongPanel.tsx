@@ -173,6 +173,22 @@ export default function SongPanel({
     }
   }, [fileId, stemsOn, shownId, shownTake, entryId, load]);
 
+  // The same version under a new release (new import of its files, or for a
+  // band member hidden and shared again; the file id can stay the same):
+  // drop everything the audio element holds, so it never plays on with what
+  // it loaded under the old release.
+  const shownGen = entry?.gen ?? null;
+  const genOf = useRef<{ id: string | undefined; gen: string | null }>({ id: shownId, gen: shownGen });
+  useEffect(() => {
+    const was = genOf.current;
+    genOf.current = { id: shownId, gen: shownGen };
+    if (was.id !== shownId || was.gen === shownGen || !loaded.current) return;
+    audioRef.current?.pause();
+    setPlaying(false);
+    load(null);
+    if (!stemsOn) load(fileId);
+  }, [shownId, shownGen, fileId, stemsOn, load]);
+
   function select(nextId: string, opts: { at?: number; autoplay?: boolean } = {}) {
     const next = all.find((x) => x.entry.id === nextId);
     if (!next) return;
@@ -287,14 +303,17 @@ export default function SongPanel({
   }, [song.id]);
   // What may be seen changes with every share (catalog refresh): read the
   // notes again, so withdrawn ones disappear without reloading the page.
-  const visibleKey = useMemo(() => all.map((x) => `${x.entry.id}:${x.entry.stems?.gen ?? "-"}`).join("|"), [all]);
+  const visibleKey = useMemo(() => all.map((x) => `${x.entry.id}:${x.entry.gen}:${x.entry.stems?.gen ?? "-"}`).join("|"), [all]);
   useEffect(() => {
     void loadFeedback();
   }, [loadFeedback, visibleKey]);
-  // Notes made on the tracks show only while the tracks are there (the
-  // server filters the same way; this covers the time until it answers).
+  // A band member sees notes only on versions listed right now, and notes
+  // made on the tracks only while the tracks are there. The server filters
+  // the same way; this also holds until it answers and when reading the
+  // notes again fails (then the notes of the old release stay filtered).
+  const visibleIds = useMemo(() => new Set(all.map((x) => x.entry.id)), [all]);
   const withStems = useMemo(() => new Set(all.filter((x) => x.entry.stems).map((x) => x.entry.id)), [all]);
-  const seenNotes = admin ? notes : notes.filter((n) => n.mode !== "stems" || withStems.has(n.entryId));
+  const seenNotes = admin ? notes : notes.filter((n) => visibleIds.has(n.entryId) && (n.mode !== "stems" || withStems.has(n.entryId)));
 
   const rating = entry ? ratings[entry.id] : undefined;
   // A tap shows at once; quick taps are sent one after another, so the last

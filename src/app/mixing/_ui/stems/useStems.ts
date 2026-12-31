@@ -186,6 +186,7 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
         tracks: s.tracks.map((t) => ({ id: t.id, label: t.label, size: t.size })),
         master: s.master ? { id: s.master.id, label: s.master.label, size: s.master.size } : null,
         url: (id) => `/api/mixing/audio/${id}`,
+        gen: s.gen,
         // Small requests in the test mode exercise loading in parts.
         chunk: opts.debug ? 64 * 1024 : 1 << 20,
         debug: opts.debug,

@@ -273,9 +273,10 @@ if (phase === "phase1") {
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: false } })).status, 200);
   });
 
-  // A share stored before source bindings existed has no binding: a band
-  // fetch must not bind the file (it could have been replaced since).
-  await check("a share without source binding: the band's fetch does not bind", async () => {
+  // A share stored before source bindings existed (no `bound` mark) is no
+  // approval: nothing the admin does without sharing again (listening binds
+  // the file as it is now) may reach the band under it.
+  await check("a share from before source bindings is not valid until shared again", async () => {
     const STORE = process.env.MIXING_E2E_STORE ?? "";
     assert.ok(STORE, "MIXING_E2E_STORE not set");
     const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
@@ -286,18 +287,27 @@ if (phase === "phase1") {
     mkdirSync(join(STORE, "share"), { recursive: true });
     const doc = join(STORE, "share", `${legacy.entry.id}.json`);
     writeFileSync(doc, JSON.stringify({ at: Date.now(), sig: legacy.entry.rev }));
+    const listed = async () => entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === legacy.entry.id);
     try {
-      assert.ok(entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === legacy.entry.id), "listed as shared");
+      assert.equal(await listed(), false, "band: not listed");
       const get = (c) => c.req(`/api/mixing/audio/${legacy.entry.main.id}`, { headers: { range: "bytes=0-1023" } });
-      assert.equal((await get(band)).status, 409, "band: refused without binding");
-      assert.equal((await get(band)).status, 409, "band: still refused (nothing was bound)");
+      assert.equal((await get(band)).status, 404, "band: hidden");
+      const ae = entries(await adminCatalog()).find((x) => x.entry.id === legacy.entry.id).entry;
+      assert.equal(ae.shared, false, "admin: not shared");
+      assert.equal(ae.changed, true, "admin: shown as changed since the approval");
       const a = await get(admin);
-      assert.equal(a.status, 206, "admin listens and binds");
+      assert.equal(a.status, 206, "admin listens (this binds the file)");
       await a.arrayBuffer();
+      assert.equal((await get(band)).status, 404, "band: still hidden after the admin listened");
+      assert.equal(await listed(), false);
+      // Sharing again makes it a valid approval.
+      assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: legacy.entry.id, shared: true, rev: legacy.entry.rev } })).status, 200);
+      assert.equal(await listed(), true, "band: listed after sharing again");
       const b = await get(band);
-      assert.equal(b.status, 206, "band: bound file plays");
+      assert.equal(b.status, 206, "band: plays after sharing again");
       await b.arrayBuffer();
     } finally {
+      await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: legacy.entry.id, shared: false } });
       rmSync(doc, { force: true });
     }
   });
@@ -348,8 +358,18 @@ if (phase === "phase1") {
       assert.equal(a.status, 206);
       assert.match(a.headers.get("content-type") ?? "", /audio\/mpeg/);
       assert.match(a.headers.get("cache-control") ?? "", /no-store/);
+      // Every track answer names the release it is given under: the catalog's gen.
+      assert.equal(a.headers.get("x-mix-gen"), be.stems.gen, "band: release of the track answer");
       assert.equal((await a.arrayBuffer()).byteLength, 65536);
     }
+    const genOf = async (c, id = stemId) => {
+      const r = await stem(c, id);
+      await r.arrayBuffer();
+      return r.headers.get("x-mix-gen");
+    };
+    assert.equal(await genOf(admin), st.gen, "admin: release of the track answer");
+    assert.notEqual(be.stems.gen, st.gen, "the band's release includes its shares");
+    assert.equal(await genOf(band, st.master.id), null, "no release on a version file");
     const note = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Mix-Vorschlag aus dem Spuren-Mixer: Bass +2 dB", cat: "Balance & Raum", mode: "stems" } });
     assert.equal(note.status, 201, "a mixer suggestion is a normal note");
     const stemsNoteId = (await note.json()).id;
@@ -368,6 +388,16 @@ if (phase === "phase1") {
       replace([]);
     }
     assert.equal((await stem(band)).status, 206, "back as imported");
+
+    // Hidden and shared again in between: same files, but a new release, so
+    // an open player with the old one stops at its next check.
+    const before = await genOf(band);
+    assert.equal((await share({ entryId: t3bId, stems: false })).status, 200);
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 200);
+    const after = await genOf(band);
+    assert.ok(after && after !== before, "re-share: new release in the track answer");
+    assert.equal(after, (await bandEntry()).stems.gen, "and the same as in the catalog");
+    assert.equal(await genOf(admin), st.gen, "the admin's release does not change by sharing");
 
     // Hiding the stems: audio gone at once, the version stays.
     assert.equal((await share({ entryId: t3bId, stems: false })).status, 200);

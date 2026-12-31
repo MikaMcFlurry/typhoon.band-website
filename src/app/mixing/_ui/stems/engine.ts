@@ -21,10 +21,12 @@
 //   separate groups; only one is ever audible: a switch fades one out, then
 //   the other in (switch.ts), never both at once.
 // - Every chunk of a track must come from the same imported file (header
-//   X-Mix-File). Playback starts only with a recent yes from the server and
-//   asks again every few seconds while playing, so a withdrawn share stops
-//   the player also when everything is loaded; without any answer for long
-//   (no connection) it pauses.
+//   X-Mix-File) and be given under the same release the player was opened
+//   with (header X-Mix-Gen: files, stems and shares). Playback starts only
+//   with a recent yes from the server and asks again every few seconds
+//   while playing, so a withdrawn or changed release stops the player also
+//   when everything is loaded; without any answer for long (no connection)
+//   it pauses. See docs/mixing-review.md for the exact times.
 // - Nothing about the originals changes: fader, mute, solo and pan are a
 //   personal view of the listener.
 
@@ -61,10 +63,13 @@ const REVERIFY_MS = 12_000;
 const OFFLINE_MS = 90_000;
 /** Failed checks in a row before a waiting start gives up. */
 const VERIFY_TRIES = 3;
+/** A check without an answer after this long counts as failed. */
+const VERIFY_TIMEOUT_MS = 8_000;
 
 const OFFLINE = "Keine Verbindung zum Server: Die Freigabe lässt sich gerade nicht prüfen, deshalb ist die Wiedergabe angehalten. Gleich noch einmal abspielen.";
 const GONE = "Spuren nicht (mehr) verfügbar – eventuell wurde die Freigabe zurückgenommen. Seite neu laden.";
 const CHANGED = "Eine Spur hat sich geändert. Seite neu laden.";
+const RELEASE = "Freigabe oder Dateien dieser Version haben sich geändert. Seite neu laden.";
 const MISFIT = "Die Spuren sind kürzer oder länger als angegeben. Bitte Mika Bescheid geben.";
 
 /** Let the page breathe during long computations (not throttled like timers). */
@@ -114,6 +119,11 @@ export type EngineOptions = {
   tracks: StemSpec[];
   master: StemSpec | null;
   url: (id: string) => string;
+  /**
+   * The release the player was opened under (the catalog's stems.gen). Every
+   * track answer must carry the same (header X-Mix-Gen), else it stops.
+   */
+  gen: string;
   /** Bytes per range request. */
   chunk?: number;
   /** Test hooks (placeholder mode only). */
@@ -121,6 +131,8 @@ export type EngineOptions = {
 };
 
 class Fatal extends Error {}
+/** A track failed while the master was being checked. */
+class StemFault extends Error {}
 
 type Graph = {
   ctx: BaseAudioContext;
@@ -498,6 +510,7 @@ export class StemEngine {
     const start = t.have;
     const end = Math.min(t.spec.size, start + (this.opts.chunk ?? 1 << 20)) - 1;
     let status = 0;
+    const askedAt = performance.now();
     try {
       const res = await fetch(this.opts.url(t.spec.id), {
         headers: { Range: `bytes=${start}-${end}` },
@@ -519,7 +532,7 @@ export class StemEngine {
       t.fails = 0;
       // Only a track answer says the tracks may be played; the master is an
       // entry file and is no proof that the tracks are still shared.
-      if (!t.isMaster) this.verifiedAt = performance.now();
+      if (!t.isMaster) this.verifiedAt = Math.max(this.verifiedAt, askedAt);
     } catch (e) {
       t.inflight = false;
       if (this.destroyed || this.abort.signal.aborted) return;
@@ -570,6 +583,10 @@ export class StemEngine {
     if (res.status === 404 || res.status === 401) throw new Fatal(GONE);
     if (res.status === 409) throw new Fatal(CHANGED);
     if (res.status !== 206) return;
+    // A track answer names the release it was given under; any other than
+    // the one this player was opened with (new import, replaced master or
+    // track, hidden and shared again) ends the player.
+    if (!t.isMaster && res.headers.get("x-mix-gen") !== this.opts.gen) throw new Fatal(RELEASE);
     const tag = res.headers.get("x-mix-file") ?? "";
     if (t.tag === null) t.tag = tag;
     else if (t.tag !== tag) throw new Fatal(CHANGED);
@@ -584,26 +601,41 @@ export class StemEngine {
     if (this.verifying || this.destroyed || performance.now() < this.verifyAfter) return;
     this.verifying = true;
     const t = this.stems[0];
+    // A yes counts from when it was asked, not from when it arrived; a check
+    // that hangs is given up after VERIFY_TIMEOUT_MS and counts as no answer.
+    const askedAt = performance.now();
+    const ctl = new AbortController();
+    const cancel = () => ctl.abort();
+    this.abort.signal.addEventListener("abort", cancel);
+    const timer = setTimeout(cancel, VERIFY_TIMEOUT_MS);
     let ok = false;
+    let refused: string | null = null;
     try {
       const res = await fetch(this.opts.url(t.spec.id), {
         headers: { Range: "bytes=0-0" },
         credentials: "same-origin",
         cache: "no-store",
-        signal: this.abort.signal,
+        signal: ctl.signal,
       });
-      await res.arrayBuffer().catch(() => undefined);
-      this.checkAnswer(t, res);
-      ok = res.status === 206;
-    } catch (e) {
-      this.verifying = false;
-      if (this.destroyed || this.abort.signal.aborted) return;
-      if (e instanceof Fatal) return this.fail(e.message);
+      // Status and headers decide; the one byte is not needed.
+      try {
+        this.checkAnswer(t, res);
+        ok = res.status === 206;
+      } catch (e) {
+        if (e instanceof Fatal) refused = e.message;
+      }
+      void res.body?.cancel().catch(() => undefined);
+    } catch {
+      // No answer (network, timeout).
+    } finally {
+      clearTimeout(timer);
+      this.abort.signal.removeEventListener("abort", cancel);
     }
     this.verifying = false;
-    if (this.destroyed || this.snap.phase === "error") return;
+    if (this.destroyed || this.abort.signal.aborted || this.snap.phase === "error") return;
+    if (refused) return this.fail(refused);
     if (ok) {
-      this.verifiedAt = performance.now();
+      this.verifiedAt = Math.max(this.verifiedAt, askedAt);
       this.verifyFails = 0;
       this.verifyAfter = 0;
     } else {
@@ -786,9 +818,10 @@ export class StemEngine {
     let lag: number | null;
     try {
       lag = await this.masterLag();
-    } catch {
-      // Only the comparison is lost; the tracks play on.
+    } catch (e) {
       if (this.destroyed) return;
+      if (e instanceof StemFault) return this.fail(e.message);
+      // Only the comparison is lost; the tracks play on.
       return this.masterUnusable("lässt sich hier nicht dekodieren");
     }
     if (lag === null) return this.masterUnusable("passt nicht eindeutig zu diesen Spuren");
@@ -814,7 +847,14 @@ export class StemEngine {
     for (const f of [0.3, 0.5, 0.7]) {
       const at = Math.max(L, Math.min(Math.round(total * f), total - W - L - 1));
       if (at < L || at + W + L > total) continue;
-      const sum = await this.mono(this.stems, at - L, W + 2 * L);
+      // A track that cannot be decoded is the tracks' fault, not the
+      // master's: it ends the player instead of only the comparison.
+      let sum: Float32Array;
+      try {
+        sum = await this.mono(this.stems, at - L, W + 2 * L);
+      } catch (e) {
+        throw new StemFault(e instanceof Fatal ? e.message : "Eine Spur lässt sich in diesem Browser nicht dekodieren.");
+      }
       const mas = await this.mono([this.master!], at - L, W + 2 * L);
       let ea = 0;
       for (let i = 0; i < W; i++) ea += sum[L + i] * sum[L + i];
@@ -1314,5 +1354,13 @@ export class StemEngine {
       pos0: this.pos0,
       t0: this.t0,
     };
+  }
+
+  /** Test hook: ask the server now, as the periodic check does. */
+  async debugVerify() {
+    if (!this.opts.debug) throw Error("debug off");
+    this.verifyAfter = 0;
+    await this.verify();
+    return { verifiedAgo: performance.now() - this.verifiedAt, fails: this.verifyFails, error: this.snap.error };
   }
 }

@@ -31,9 +31,14 @@ export function mixLabel(entry: CatEntry): string {
  * new approval, also when the contents are the same). The admin's player is
  * not reset by sharing.
  */
-function stemsGen(entry: CatEntry, admin: boolean, sharedAt: number | undefined, stemsAt: number | undefined) {
+export function stemsGen(entry: CatEntry, admin: boolean, sharedAt: number | undefined, stemsAt: number | undefined) {
   const shares = admin ? "admin" : `${sharedAt ?? 0}|${stemsAt ?? 0}`;
   return sha256(`gen|${stemsSig(entry) ?? ""}|${entrySig(entry)}|${shares}`).slice(0, 16);
+}
+
+/** The same for the version's stereo files (see ClientEntry.gen). */
+export function entryGen(entry: CatEntry, admin: boolean, sharedAt: number | undefined) {
+  return sha256(`egen|${entrySig(entry)}|${admin ? "admin" : (sharedAt ?? 0)}`).slice(0, 16);
 }
 
 function stemsView(entry: CatEntry, stems: StemShares, admin: boolean, sharedAt: number | undefined): ClientStems | null {
@@ -72,6 +77,7 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     compare: file(compare),
     extras: extras.map((f) => file(f)!),
     hasInfo: entry.info.length > 0 || !!entry.qc,
+    gen: entryGen(entry, admin, shared.get(entry.id)),
     stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
   if (admin) {

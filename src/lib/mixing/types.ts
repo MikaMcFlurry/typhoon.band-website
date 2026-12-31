@@ -213,6 +213,11 @@ export type ClientEntry = {
   compare: ClientFile | null;
   extras: ClientFile[];
   hasInfo: boolean;
+  /**
+   * Opaque; changes with the version's files and, for a band member, with
+   * every new share. The stereo player drops what it holds when it changes.
+   */
+  gen: string;
   /** Admin: always when present. Band: only while the stems are shared. */
   stems?: ClientStems | null;
   // Admin only:

@@ -163,7 +163,11 @@ export function fileTag(file: { id: string; size: number; modified?: number }): 
 // longer matches and the version is hidden from the band until the admin
 // shares it again. Nothing becomes visible without an explicit approval.
 
-export type ShareDoc = { at: number; sig: string };
+// `bound` marks a share made after its files were bound (see the share
+// route). A share without it is from before source bindings existed: it is
+// not valid, so an admin's listening can never bind a replaced file under an
+// old approval. It shows as changed until the admin shares it again.
+export type ShareDoc = { at: number; sig: string; bound?: true };
 
 // Stems have a share of their own ("share/<entryId>.stems.json"), on top of
 // the entry's share: it names the stems' fingerprint and is bound to the
@@ -202,7 +206,7 @@ const shareKey = (entryId: string) => `share/${entryId}.json`;
 const stemsShareKey = (entryId: string) => `share/${entryId}.stems.json`;
 
 const validEntryDoc = (doc: ShareDoc | null | undefined, entry: CatEntry): doc is ShareDoc =>
-  !!doc && typeof doc.at === "number" && typeof doc.sig === "string" && doc.sig === entrySig(entry);
+  !!doc && typeof doc.at === "number" && typeof doc.sig === "string" && doc.bound === true && doc.sig === entrySig(entry);
 
 const validStemsDoc = (doc: StemsShareDoc | null | undefined, entryDoc: ShareDoc, entry: CatEntry) =>
   !!doc &&
@@ -220,9 +224,18 @@ export async function isShared(store: Store, entry: CatEntry): Promise<boolean> 
 
 /** Are the entry and its current stems shared right now? (read fresh) */
 export async function isStemsShared(store: Store, entry: CatEntry): Promise<boolean> {
-  if (!isOpaqueId(entry.id) || !entry.stems) return false;
+  return (await stemsShareTimes(store, entry)) !== null;
+}
+
+/**
+ * When the entry and its current stems were shared (read fresh), or null
+ * when they are not shared right now.
+ */
+export async function stemsShareTimes(store: Store, entry: CatEntry): Promise<{ entryAt: number; stemsAt: number } | null> {
+  if (!isOpaqueId(entry.id) || !entry.stems) return null;
   const [doc, stems] = await Promise.all([getJSON<ShareDoc>(store, shareKey(entry.id)), getJSON<StemsShareDoc>(store, stemsShareKey(entry.id))]);
-  return validEntryDoc(doc, entry) && validStemsDoc(stems, doc, entry);
+  if (!validEntryDoc(doc, entry) || !validStemsDoc(stems, doc, entry)) return null;
+  return { entryAt: doc.at, stemsAt: stems!.at };
 }
 
 export type ShareDocs = Map<string, ShareDoc & { stems?: StemsShareDoc }>;
@@ -281,11 +294,14 @@ export function liveShares(catalog: Catalog | null, docs: ShareDocs) {
   return { live, changed, stems, stemsChanged };
 }
 
-/** Share or hide a version. Either way its stems are hidden again. */
+/**
+ * Share or hide a version. Either way its stems are hidden again. A share
+ * must come after binding the version's files (bindSourceFiles).
+ */
 export async function setShared(store: Store, entryId: string, share: { sig: string } | null) {
   if (!isOpaqueId(entryId)) throw Error("Invalid entry");
   await store.del([stemsShareKey(entryId)]);
-  if (share) await putJSON(store, shareKey(entryId), { at: Date.now(), sig: share.sig } satisfies ShareDoc);
+  if (share) await putJSON(store, shareKey(entryId), { at: Date.now(), sig: share.sig, bound: true } satisfies ShareDoc);
   else await store.del([shareKey(entryId)]);
 }
 

@@ -769,6 +769,25 @@ await check("stems withdrawn while the band has them open: gone without a reload
     await bPanel.getByRole("button", { name: "Als Mix-Vorschlag speichern" }).click();
     await suggestion.first().waitFor();
   }
+  // The player's own check, before any catalog read: the same files under
+  // the same release pass; after a hide and re-share in between (first
+  // track unchanged) the server names a new release and the player stops.
+  if (stemsState === "ready") {
+    const same = await bp.evaluate(() => window.__tymixStems.debugVerify());
+    assert(same.error === null && same.fails === 0 && same.verifiedAgo < 8000, "same release passes: " + JSON.stringify(same));
+    await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
+    await sPanel.getByRole("button", { name: "Spuren freigeben" }).click();
+    await sPanel.getByText(/Spuren für die Band freigegeben seit/).waitFor();
+    const after = await bp.evaluate(() => window.__tymixStems.debugVerify());
+    assert(/Freigabe oder Dateien dieser Version haben sich geändert/.test(after.error ?? ""), "re-shared release stops the player: " + JSON.stringify(after));
+    // The page then drops that player with the next catalog read; open it again.
+    await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await bp.waitForFunction(() => window.__tymixStems === undefined, null, { timeout: 15000 });
+    await bPanel.getByRole("button", { name: /^Spuren laden/ }).click();
+    await bp.waitForFunction(() => !!window.__tymixStems && /Alle \d+ Spuren geladen/.test(document.querySelector(".mx-song[data-open] .mx-stems")?.textContent ?? ""), null, { timeout: 90000 });
+    const fresh = await bp.evaluate(() => window.__tymixStems.debugVerify());
+    assert(fresh.error === null && fresh.fails === 0, "new release opened again: " + JSON.stringify(fresh));
+  }
   // Mika withdraws only the stems; the band's tab is checked again when it
   // comes back into view (and every 45 s while visible).
   await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();

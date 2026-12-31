@@ -53,8 +53,11 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   route then checks every file with a one-byte request). Every later fetch must bring
   the same `Last-Modified`, otherwise the audio route answers `409` and a share is
   refused. A missing `Last-Modified` counts as changed. A band member's fetch never
-  creates a binding: a file without one (a share older than the bindings) is refused
-  with `409` until Mika has listened to it or shared it again. After "Ordner neu
+  creates a binding: a file without one is refused with `409` until Mika has listened
+  to it or shared it again. A share stored before source bindings existed (no `bound`
+  mark) is not valid at all: the band does not see the version, and Mika sees it as
+  "changed" until sharing it again (which binds the files first). So Mika's listening
+  can never bind a replaced file under an old approval. After "Ordner neu
   einlesen" the file is a new file (new fingerprint), hidden for the band until Mika
   shares again. Known limit: a replacement with exactly the same size and the same
   `Last-Modified` cannot be told apart without the Drive API, which is not used.
@@ -251,8 +254,34 @@ sessions and notes, are never read.
   in a hidden tab: playback (play, resume, a jump) starts only with a yes from the last
   15 seconds, and while it plays it asks again every 12 seconds. Only an answer for a
   track counts (for a band member the server checks the version and its tracks share).
-  A refusal ends the player; without any answer for 90 seconds (no connection) it
-  pauses and says why, and a start that gets no answer after three tries does the same.
+  Every track answer also names the release it was given under (`X-Mix-Gen`: the same
+  opaque value as the catalog's `stems.gen`, from the version's files, the tracks and,
+  for a band member, the times of both shares). Any other value than the one the player
+  was opened with ends it: a new import, a replaced master or track, or a hide and
+  re-share in between, also when the first track itself stayed the same. A yes counts
+  from when it was asked, not when it arrived; a check without an answer after 8
+  seconds counts as none. A refusal ends the player; without any answer for 90 seconds
+  (no connection) it pauses and says why, and a start that gets no answer after three
+  tries does the same.
+- The stereo player has the same kind of value per version (`gen` in the catalog). When
+  it changes for the version that is open (new import, or for a band member a hide and
+  re-share between two catalog reads), the audio element is emptied and the file loaded
+  again from the server, even if its id stayed the same.
+- **How fast a withdrawal reaches an open page** (honest browser, connection up):
+
+  | What | When it stops |
+  | --- | --- |
+  | Any new request (catalog, audio range, info, notes) | at once (`404`) |
+  | Multitrack player, playing | at the next check, at most about 12 s + answer time |
+  | Multitrack player, paused or loaded in the background | at the next play or jump (needs a yes ≤ 15 s old) |
+  | Stereo player, file not fully buffered | at the next range request |
+  | Stereo player, file fully buffered, page visible | at the next catalog read, at most 45 s |
+  | Notes and markers of a withdrawn version | with the next catalog read, also if reading the notes fails |
+  | No connection to the server | multitrack pauses after 90 s; stereo plays what it has |
+
+  A hidden tab may be woken less often by the browser (about once a minute). Audio that
+  has already reached a browser cannot be taken back from it: someone who saved the bytes
+  keeps them. The checks above make an honest page stop; they are no copy protection.
 - The band view of a version carries only what the player needs: sample rate, length,
   sum, track ids, labels, groups and sizes, and the master's id. It never shows file
   names, folder ids, revisions or share state.

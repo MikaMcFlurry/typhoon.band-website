@@ -35,6 +35,7 @@ import {
   setShared,
   shareDocs,
   shareStems,
+  stemsShareTimes,
   stemsSig,
 } from "../src/lib/mixing/catalog.ts";
 
@@ -149,6 +150,17 @@ test("Spuren.json: a valid manifest", () => {
   assert.equal(plain.take, "");
   assert.equal(plain.master, null);
   assert.equal(plain.sum, "master");
+  // A dot followed by a space or only digits is no file extension.
+  const dots = parseStemManifest(
+    manifest({
+      spuren: [
+        { datei: "geheim-a.mp3", name: "Stimme 2. Vers", gruppe: "Gesang" },
+        { datei: "geheim-b.mp3", name: "Bläser 1.2", gruppe: "Bläser" },
+        { datei: "geheim-c.mp3", name: "Tp. Sax", gruppe: "Bläser" },
+      ],
+    }),
+  );
+  assert.equal(typeof dots, "object", String(dots));
 });
 
 test("Spuren.json: clear reasons, never a file name", () => {
@@ -177,6 +189,9 @@ test("Spuren.json: clear reasons, never a file name", () => {
     // Any file extension, not only known ones.
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Session.mid", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Mix (alt).aup3", gruppe: "Bass" }] }), /Spur-Name ungültig/],
+    [manifest({ spuren: [{ datei: "geheim.mp3", name: "Session.7z", gruppe: "Bass" }] }), /Spur-Name ungültig/],
+    [manifest({ spuren: [{ datei: "geheim.mp3", name: "Session.project", gruppe: "Bass" }] }), /Spur-Name ungültig/],
+    [manifest({ spuren: [{ datei: "geheim.mp3", name: "Bass.x", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Spur 1xQ7mKp2ZrT9vLw3", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Spur abcdefghijklmnopqrstuvw", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "A", gruppe: "Tuba" }] }), /Spur-Gruppe unbekannt/],
@@ -313,6 +328,27 @@ test("import: anything ambiguous drops the stems instead of guessing", async () 
   assert.ok(e.stems, "stems still usable");
   assert.equal(e.stems.master, null);
   assert.ok(twoMasters.warnings.some((w) => /T3-B: Master aus Spuren\.json nicht eindeutig gefunden/.test(w)));
+
+  // The master only in a second subfolder of the same name ("01" twice): not
+  // next to the tracks, so not taken (names repeat, folders do not).
+  class SameName extends PlaceholderSource {
+    async listFolder(folderId) {
+      if (folderId === "ph-dup-01") {
+        const res = await super.listFolder("ph-s1-t3b-01");
+        return { ...res, items: res.items.filter((i) => i.id === "ph-s1-t3b-h") };
+      }
+      const res = await super.listFolder(folderId);
+      if (folderId === "ph-s1-t3b-01") return { ...res, items: res.items.filter((i) => i.id !== "ph-s1-t3b-h") };
+      if (folderId !== "ph-s1-t3b") return res;
+      const base = res.items.find((i) => i.id === "ph-s1-t3b-01");
+      return { ...res, items: [...res.items, { ...base, id: "ph-dup-01", name: "01" }] };
+    }
+  }
+  const sameName = await importWith(new SameName());
+  const s = pick(sameName, "T3-B");
+  assert.ok(s.stems, "stems still usable");
+  assert.equal(s.stems.master, null, "the master of the other folder is not taken");
+  assert.ok(sameName.warnings.some((w) => /T3-B: Master aus Spuren\.json nicht eindeutig gefunden/.test(w)));
 });
 
 test("findFile tells stems from listening files", async () => {
@@ -373,6 +409,16 @@ test("stems are shared only on top of the version's share, and bound to it", asy
 
   await shareStems(store, e);
   assert.equal(await isStemsShared(store, e), true);
+  assert.deepEqual(await stemsShareTimes(store, e), { entryAt: doc.at, stemsAt: (await getJSON(store, `share/${e.id}.stems.json`)).at });
+
+  // A share from before source bindings (no `bound` mark) is no approval.
+  await putJSON(store, `share/${e.id}.json`, { at: doc.at, sig: entrySig(e) });
+  assert.equal(await isShared(store, e), false, "unbound share");
+  assert.equal(await isStemsShared(store, e), false, "and nothing on top of it");
+  assert.equal(await stemsShareTimes(store, e), null);
+  assert.ok((await live()).changed.has(e.id), "shown to the admin as changed");
+  await setShared(store, e.id, { sig: entrySig(e) });
+  assert.equal(await isShared(store, e), true, "valid once shared again");
   await revokeAll(store);
   assert.equal(await isShared(store, e), false);
   assert.equal(await isStemsShared(store, e), false);
@@ -444,6 +490,16 @@ test("band view: stems only while shared on their own, without source data", asy
   assert.notEqual(genOf("band", 3, 4), s.gen, "re-shared version");
   assert.notEqual(genOf("band", 1, 5), s.gen, "re-shared stems");
   assert.equal(genOf("admin", 1, 2), genOf("admin", 3, 4));
+  // The same for the stereo files of the version (ClientEntry.gen).
+  const entryGenOf = (role, entryAt) =>
+    catalogView(cat, session(role), new Map([[e.id, entryAt]]), {}, true)
+      .songs.flatMap((x) => x.takes.flatMap((t) => t.entries))
+      .find((x) => x.id === e.id).gen;
+  assert.match(entryGenOf("band", 1), /^[0-9a-f]{16}$/);
+  assert.equal(entryGenOf("band", 1), bandEntry(view).gen);
+  assert.notEqual(entryGenOf("band", 3), entryGenOf("band", 1), "re-shared version: new stereo release");
+  assert.equal(entryGenOf("admin", 1), entryGenOf("admin", 3), "admin: not by sharing");
+  assert.notEqual(entryGenOf("band", 1), s.gen, "stereo and tracks are different releases");
   assert.deepEqual(s.tracks.map((t) => Object.keys(t).sort().join(",")), Array(4).fill("group,id,label,size"));
   assert.equal(s.master.id, e.stems.master);
   const json = JSON.stringify(view);

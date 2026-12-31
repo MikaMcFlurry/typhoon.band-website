@@ -1,6 +1,7 @@
-import { checkSourceFile, fileTag, findFile, isShared, isStemsShared, loadCatalog } from "@/lib/mixing/catalog";
+import { checkSourceFile, fileTag, findFile, isShared, loadCatalog, stemsShareTimes } from "@/lib/mixing/catalog";
 import { capRange, fail, parseRange, PRIVATE_HEADERS } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
+import { stemsGen } from "@/lib/mixing/view";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,6 +23,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
   const { fileId } = await params;
 
   let loc: ReturnType<typeof findFile> = null;
+  // For a stem: the release it is played under right now (the same value as
+  // the catalog's stems.gen). The multitrack player compares it on every
+  // answer, also its periodic check, and stops on any other value: a new
+  // import, a replaced master or stem, or a hide and re-share in between.
+  let gen: string | null = null;
   try {
     const catalog = await loadCatalog(ctx.store);
     loc = catalog ? findFile(catalog, fileId) : null;
@@ -31,7 +37,15 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       loc = fresh ? findFile(fresh, fileId) : null;
     }
     // Band: the version must be shared, and for a stem also its stems.
-    if (loc && session.role !== "admin" && !(await (loc.stem ? isStemsShared(ctx.store, loc.entry) : isShared(ctx.store, loc.entry)))) loc = null;
+    if (loc && session.role === "admin") {
+      if (loc.stem) gen = stemsGen(loc.entry, true, undefined, undefined);
+    } else if (loc?.stem) {
+      const times = await stemsShareTimes(ctx.store, loc.entry);
+      if (times) gen = stemsGen(loc.entry, false, times.entryAt, times.stemsAt);
+      else loc = null;
+    } else if (loc && !(await isShared(ctx.store, loc.entry))) {
+      loc = null;
+    }
   } catch {
     return fail(503, "Gerade nicht erreichbar.");
   }
@@ -79,6 +93,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       // Same on every chunk of one imported file: the multitrack player
       // refuses to put chunks of two different imports together.
       "X-Mix-File": fileTag(loc.file),
+      ...(gen ? { "X-Mix-Gen": gen } : {}),
     },
   });
 }
