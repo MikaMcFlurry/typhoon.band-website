@@ -28,6 +28,8 @@ export type AudioChunk = {
   end: number;
   total: number;
   type: string;
+  /** Modification time of the file as the source reports it (ms), if known. */
+  modified?: number;
 };
 
 /** Read-only access to the authorised source of finished mixes. */
@@ -187,6 +189,11 @@ export type NoteEvent = EventBase & {
   pos: number | null;
   cat: string | null;
   mode: NoteMode;
+  /**
+   * Server only: fingerprint of the stems a "stems" note was written on.
+   * Band members see such a note only while exactly these stems are shared.
+   */
+  stemsRev?: string;
 };
 export type RatingEvent = EventBase & { t: "rating"; value: number };
 export type StatusEvent = EventBase & { t: "status"; noteId: string; status: NoteStatus };
@@ -226,6 +233,8 @@ export type ClientStems = {
   tracks: ClientStem[];
   /** The entry's stereo master to compare with (a file of the entry). */
   master: ClientFile | null;
+  /** Changes with every change of the stems: an open player must not go on. */
+  gen: string;
   // Admin only:
   shared?: boolean;
   sharedAt?: number | null;

@@ -430,6 +430,15 @@
   opacity: 0.5;
   cursor: default;
 }
+/* 320 px phones: keep the whole A/B label readable. */
+@media (max-width: 359px) {
+  .mx-ab {
+    padding: 2px 6px;
+  }
+  .mx-transport-row {
+    gap: 2px;
+  }
+}
 .mx-seekwrap {
   display: grid;
   grid-template-columns: auto 1fr auto;
@@ -758,6 +767,10 @@
 .mx-strip[data-off="yes"] .mx-range {
   opacity: 0.4;
 }
+/* The unchanged master plays: the faders keep their values but do nothing now. */
+.mx-mixer[data-bypass="yes"] .mx-strip:not(.mx-strip-sum) {
+  opacity: 0.45;
+}
 .mx-ms {
   width: 44px;
   height: 44px;
@@ -864,6 +877,11 @@
   white-space: nowrap;
   cursor: pointer;
 }
+.mx-db:not([disabled]) {
+  /* Tapping the value resets it. */
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
 .mx-db[disabled] {
   color: var(--chalk-2);
   cursor: default;
@@ -876,7 +894,7 @@
 }
 @container (min-width: 480px) {
   .mx-strip {
-    grid-template-columns: minmax(0, 8.5rem) 44px 44px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 11rem) 44px 44px minmax(0, 1fr);
   }
   .mx-strip > .mx-fader {
     grid-column: auto;
@@ -884,7 +902,11 @@
   .mx-strip > .mx-pan {
     grid-column: 4;
   }
+  /* Same column as the track faders, so all 0 dB notches line up. */
+  .mx-strip-sum > .mx-strip-name {
+    grid-column: 1 / 4;
+  }
   .mx-strip-sum > .mx-fader {
-    grid-column: 2 / -1;
+    grid-column: 4;
   }
 }

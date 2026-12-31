@@ -93,6 +93,7 @@ export default function SongPanel({
   const audioRef = useRef<HTMLAudioElement>(null);
   const loaded = useRef<string | null>(null);
   const pendingSeek = useRef<number | null>(null);
+  const stereoBtn = useRef<HTMLButtonElement>(null);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -103,6 +104,11 @@ export default function SongPanel({
   const [playback, setPlayback] = useState<Playback>("stereo");
   const st = useStems(entry?.id, entry?.stems, { debug: placeholder });
   const stemsOn = playback === "stems" && !!entry?.stems;
+  // Stems withdrawn while they were chosen: back to stereo.
+  const hasStems = !!entry?.stems;
+  useEffect(() => {
+    if (!hasStems && playback === "stems") setPlayback("stereo");
+  }, [hasStems, playback]);
 
   /** Load a file; keeps the position and the play state (A/B switching). */
   const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean } = {}) => {
@@ -155,7 +161,7 @@ export default function SongPanel({
     if (nextId === entryId && stemsOn) return;
     // Another version plays in stereo again, from where the tracks were.
     const fromStems = stemsOn ? { at: st.now(), autoplay: !!st.snap?.playing } : {};
-    if (stemsOn) st.pause();
+    if (stemsOn) st.close();
     setPlayback("stereo");
     if (nextId !== entryId) {
       setPrevId(entryId);
@@ -181,7 +187,9 @@ export default function SongPanel({
     } else {
       const at = st.now();
       const was = !!st.snap?.playing;
-      st.pause();
+      // Also cancels a start that is still waiting for the engine code, so
+      // the tracks can never begin on top of the stereo file.
+      st.close();
       setPlayback("stereo");
       load(file?.id ?? null, { at, autoplay: was });
     }
@@ -309,19 +317,25 @@ export default function SongPanel({
 
   // The listener's fader settings as a note for Mika (never applied anywhere).
   const [suggest, setSuggest] = useState<"idle" | "saving" | "saved">("idle");
+  // Shown next to the button: the general feedback error sits far below.
+  const [suggestError, setSuggestError] = useState<string | null>(null);
   const stMix = st.mix;
   const curEntryId = entry?.id;
-  useEffect(() => setSuggest("idle"), [stMix, curEntryId]);
+  useEffect(() => {
+    setSuggest("idle");
+    setSuggestError(null);
+  }, [stMix, curEntryId]);
   async function saveSuggestion(textValue: string) {
-    if (!entry || suggest === "saving") return;
+    if (!entry || suggest !== "idle") return;
     setSuggest("saving");
+    setSuggestError(null);
     try {
       await send("/api/mixing/feedback", { entryId: entry.id, kind: "note", text: textValue, pos: null, cat: "Balance & Raum", mode: "stems" });
       setSuggest("saved");
       await loadFeedback();
     } catch (err) {
       setSuggest("idle");
-      setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
+      setSuggestError(err instanceof Error ? err.message : "Nicht gespeichert.");
     }
   }
 
@@ -457,6 +471,8 @@ export default function SongPanel({
   if (!entry) return null;
   const hasBoth = !!(entry.main && entry.compare);
   const stemView = st.snap?.view ?? "stems";
+  const masterPending = !!st.snap?.wantMaster && stemView !== "master";
+  const masterPct = st.snap?.master.total ? Math.floor((st.snap.master.loaded / st.snap.master.total) * 100) : 0;
   const canPlay = stemsOn ? st.snap?.phase !== "error" : !!file;
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
@@ -578,7 +594,7 @@ export default function SongPanel({
 
           {entry.stems && (
             <div className="mx-seg mt-5" role="group" aria-label="Wiedergabe">
-              <button type="button" aria-pressed={!stemsOn} onClick={() => choosePlayback("stereo")}>
+              <button type="button" ref={stereoBtn} aria-pressed={!stemsOn} onClick={() => choosePlayback("stereo")}>
                 Stereo
               </button>
               <button type="button" aria-pressed={stemsOn} onClick={() => choosePlayback("stems")} onPointerEnter={() => void preloadEngine()}>
@@ -587,8 +603,25 @@ export default function SongPanel({
             </div>
           )}
 
+          {st.stale && (
+            <p className="mx-hint mx-warn mt-3" role="status" data-testid="stems-stale">
+              Die Spuren wurden geändert oder sind nicht mehr freigegeben.{entry.stems ? " Zum Weiterhören neu laden." : ""}
+            </p>
+          )}
+
           {stemsOn && entry.stems ? (
-            <StemPanel stems={entry.stems} st={st} onExit={() => choosePlayback("stereo")} onSuggest={(t) => void saveSuggestion(t)} suggest={suggest} />
+            <StemPanel
+              stems={entry.stems}
+              st={st}
+              onExit={() => {
+                choosePlayback("stereo");
+                // The panel with the focused button goes away.
+                stereoBtn.current?.focus();
+              }}
+              onSuggest={(t) => void saveSuggestion(t)}
+              suggest={suggest}
+              suggestError={suggestError}
+            />
           ) : hasBoth ? (
             <>
               <div className="mx-seg mt-5" role="group" aria-label="Lautstärke-Abgleich">
@@ -653,12 +686,17 @@ export default function SongPanel({
                   <button
                     type="button"
                     className="mx-ab"
-                    onClick={() => st.setView(stemView === "master" ? "stems" : "master")}
+                    // While the master still loads, a second tap stays with the tracks.
+                    onClick={() => st.setView(masterPending || stemView === "master" ? "stems" : "master")}
                     disabled={!st.snap || st.snap.phase === "error" || st.snap.master.state === "unusable"}
-                    aria-label={`Zwischen Spuren-Summe und Stereo-Master umschalten, jetzt: ${stemView === "master" ? "Stereo-Master" : "Spuren"}`}
+                    aria-label={
+                      masterPending
+                        ? "Stereo-Master lädt – tippen, um bei den Spuren zu bleiben"
+                        : `Zwischen Spuren-Summe und Stereo-Master umschalten, jetzt: ${stemView === "master" ? "Stereo-Master" : "Spuren"}`
+                    }
                   >
                     <span className="mono-cap">A/B</span>
-                    <span className="mono">{stemView === "master" ? "Master ⇄ Spuren" : "Spuren ⇄ Master"}</span>
+                    <span className="mono">{masterPending ? `Master ${masterPct} %` : stemView === "master" ? "Master ⇄ Spuren" : "Spuren ⇄ Master"}</span>
                   </button>
                 ) : !stemsOn && canAB && (
                   <button
@@ -703,7 +741,9 @@ export default function SongPanel({
                   ? (st.snap?.error ??
                     (curWaiting
                       ? "Lädt …"
-                      : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`))
+                      : masterPending
+                        ? "Stereo-Master lädt …"
+                        : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`))
                   : (audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei"))}
               </p>
             </div>

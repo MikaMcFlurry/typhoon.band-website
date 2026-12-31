@@ -116,7 +116,7 @@ await check("admin shares 01 V01 and V02", async () => {
 const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: ENGINE === "chromium", hasTouch: true });
 const bp = await phone.newPage();
 await check("band phone: sees only the two shared versions", async () => {
-  await login(bp, "band", BAND_PW, "Jonas Test");
+  await login(bp, "band", BAND_PW, "Band Test");
   await bp.locator(".mx-song").first().waitFor({ timeout: 15000 });
   assert((await bp.locator(".mx-song").count()) === 1, "one song");
   await song(bp, "01").locator(".mx-song-head").click();
@@ -235,7 +235,7 @@ await check("admin sees the band note, accepts it, export contains it", async ()
   await note.getByRole("button", { name: "Akzeptiert" }).click();
   await ap.waitForTimeout(500);
   const md = await ap.evaluate(async () => (await fetch("/api/mixing/admin/export?format=md")).text());
-  assert(md.includes("Bläser ab hier etwas zu weit hinten") && md.includes("Jonas Test"), "export");
+  assert(md.includes("Bläser ab hier etwas zu weit hinten") && md.includes("Band Test"), "export");
   await noOverflow(ap, "admin notes");
   await shot(ap, "admin-notes-1280");
 });
@@ -294,8 +294,8 @@ await check("stems 390: loads only on tap, in small parts; mixer fits with 44 px
     const msg = ((await alert.textContent()) ?? "").replace("Zurück zu Stereo", "").trim();
     // A browser that cannot decode the tracks (Playwright's WebKit build for
     // Windows has no media backend) must get a clear message and a way back
-    // to stereo. Chromium must always work.
-    if (ENGINE !== "webkit") throw Error("stems failed: " + msg);
+    // to stereo. Chromium, and any WebKit that plays audio, must work.
+    if (!canSkipAudio) throw Error("stems failed: " + msg);
     assert(msg.length > 15, "clear message: " + msg);
     await shot(sp, "stems-error-390");
     await sPanel.getByRole("button", { name: "Zurück zu Stereo" }).click();
@@ -345,6 +345,14 @@ if (stemsState === "ready") await check("stems: mute/solo/fader are a personal v
   assert(tr.some((t) => t.solo) && tr.some((t) => t.mute) && tr.some((t) => t.gainDb === 2), "stored view " + JSON.stringify(mix));
   const off = await sPanel.locator(".mx-strip[data-off=yes]").count();
   assert(off === 3, "solo bass + muted drums: 3 strips off, got " + off);
+  // Solo on a muted track clears its mute (never both lit and silent).
+  const drumsMute = sPanel.getByRole("button", { name: "Testspur Drums stumm" });
+  const drumsSolo = sPanel.getByRole("button", { name: "Testspur Drums solo" });
+  await drumsSolo.click();
+  assert((await drumsMute.getAttribute("aria-pressed")) === "false" && (await drumsSolo.getAttribute("aria-pressed")) === "true", "solo clears mute");
+  assert((await sPanel.locator(".mx-strip[data-off=yes]").count()) === 2, "solo bass + drums: 2 strips off");
+  await drumsSolo.click();
+  assert((await sPanel.locator(".mx-strip[data-off=yes]").count()) === 3, "solo bass only: 3 strips off");
   await sPanel.getByRole("button", { name: "Als Mix-Vorschlag speichern" }).click();
   await sPanel.getByText("Als Notiz gespeichert.").waitFor();
   await sPanel.getByText(/Mix-Vorschlag aus dem Spuren-Mixer/).first().waitFor();
@@ -460,6 +468,42 @@ if (stemsState === "ready") await check("stems: offline render = independent con
   await sp.waitForFunction(() => window.__tymixStems.snapshot().view === "stems");
 });
 
+if (stemsState === "ready") await check("stems: quick A/B back and forth never sounds both sides at once", async () => {
+  // The engine's own switch on two constant signals (stems left, master
+  // right), rendered offline with switches in the middle of running fades.
+  const r = await sp.evaluate(async () => {
+    const e = window.__tymixStems;
+    const q = 128 / e.sr; // one render quantum: one switch each at most
+    const gaps = [0.006, 0.012, 0.03, 0.006, 0.05, 0.009, 0.02, 0.007, 0.06, 0.006, 0.015, 0.04, 0.011];
+    const switches = [];
+    let t = 0.05;
+    let view = "stems";
+    for (const gap of gaps) {
+      t += gap;
+      view = view === "stems" ? "master" : "stems";
+      switches.push({ at: Math.ceil(t / q) * q, view });
+    }
+    const out = await e.debugSwitchRender(switches, t + 0.2);
+    if (!out) return { skip: true };
+    const [s, m] = out;
+    let worst = 0;
+    let at = -1;
+    for (let i = 0; i < s.length; i++) {
+      const both = Math.min(Math.abs(s[i]), Math.abs(m[i]));
+      if (both > worst) [worst, at] = [both, i / e.sr];
+    }
+    return { worst, at, last: view, end: [s[s.length - 1], m[m.length - 1]], peak: [Math.max(...s), Math.max(...m)] };
+  });
+  if (r.skip) {
+    results.push(`skip ${ENGINE} stems switch render: no OfflineAudioContext.suspend here`);
+    return;
+  }
+  assert(r.worst <= 1e-4, `both sides audible: ${r.worst} at ${r.at} s`);
+  assert(r.peak[0] > 0.99 && r.peak[1] > 0.99, "both sides reach full level " + JSON.stringify(r.peak));
+  const [s, m] = r.end;
+  assert(r.last === "master" ? m > 0.999 && s === 0 : s > 0.999 && m === 0, `ends on ${r.last} only: ${JSON.stringify(r.end)}`);
+});
+
 if (stemsState === "ready" && !canSkipAudio) await check("stems: play, seek, A/B and pause/resume on one sample clock", async () => {
   const E = () =>
     sp.evaluate(() => {
@@ -560,6 +604,82 @@ if (stemsState === "ready") await check("stems: a note pins the stems position; 
   await shot(sp, "stems-390-page");
 });
 
+if (stemsState === "ready") await check("stems: master loading shows progress and can be cancelled; master or track failures stay recoverable", async () => {
+  const chips = sPanel.getByRole("group", { name: "Versionen" }).getByRole("button");
+  const stemsText = () => sPanel.locator(".mx-stems").textContent();
+  const snapOf = () => sp.evaluate(() => window.__tymixStems?.snapshot() ?? null);
+  // Another version and back: a fresh engine for T3-B, nothing loaded yet.
+  const reopen = async ({ loadAll = true } = {}) => {
+    await chips.filter({ hasNotText: "T3-B" }).first().click();
+    await chips.filter({ hasText: /^T3-B/ }).first().click();
+    await sPanel.getByRole("group", { name: "Wiedergabe" }).getByRole("button", { name: "Spuren · 4" }).click();
+    await sPanel.getByRole("button", { name: /^Spuren laden/ }).click();
+    if (!loadAll) return;
+    await sp.waitForFunction(() => /Alle 4 Spuren geladen/.test(document.querySelector(".mx-song[data-open] .mx-stems")?.textContent ?? ""), null, { timeout: 90000 });
+  };
+  const isMaster = (u) => u.pathname === `/api/mixing/audio/${ids.master}`;
+  const isStem = (u) => u.pathname === `/api/mixing/audio/${ids.tracks[1]}`;
+
+  // (a) The dock A/B shows the master's progress; a second tap stays with the tracks.
+  await reopen();
+  const slow = async (route) => {
+    await sleep(1500);
+    await route.continue();
+  };
+  await sp.route(isMaster, slow);
+  const dockAb = sPanel.locator(".mx-transport .mx-ab");
+  await dockAb.click();
+  await dockAb.filter({ hasText: /Master \d+ %/ }).waitFor({ timeout: 5000 });
+  await sPanel.locator(".mx-now", { hasText: "Stereo-Master lädt" }).waitFor();
+  await dockAb.click();
+  await dockAb.filter({ hasText: "Spuren ⇄ Master" }).waitFor({ timeout: 5000 });
+  const a = await snapOf();
+  assert(a.view === "stems" && !a.wantMaster, "cancelled: " + JSON.stringify({ view: a.view, wantMaster: a.wantMaster }));
+  // It may finish loading in the background; let it, then lift the delay.
+  await sp.waitForFunction(() => ["ready", "unusable"].includes(window.__tymixStems.snapshot().master.state), null, { timeout: 90000 });
+  await sp.unroute(isMaster, slow);
+  assert((await snapOf()).view === "stems", "still on the tracks after the master arrived");
+
+  // (b) A replaced master only switches A/B off; the tracks stay playable.
+  await reopen();
+  const replaced = (route) => route.fulfill({ status: 409, contentType: "application/json", body: '{"error":"x"}' });
+  await sp.route(isMaster, replaced);
+  await sPanel.getByRole("group", { name: "Spuren oder Stereo-Master" }).getByRole("button", { name: /Master/ }).click();
+  await sp.waitForFunction(() => window.__tymixStems.snapshot().master.state === "unusable", null, { timeout: 30000 });
+  await sp.unroute(isMaster, replaced);
+  await sleep(500);
+  const b = await snapOf();
+  assert(b.phase !== "error" && b.view === "stems", "master failure kept the tracks: " + JSON.stringify({ phase: b.phase, view: b.view, error: b.error }));
+  assert((await sPanel.locator(".mx-stems [role=alert]").count()) === 0, "no error alert for a failed master");
+  assert(/inzwischen ersetzt/.test((await stemsText()) ?? ""), "reason shown");
+  assert(await dockAb.isDisabled(), "dock A/B off without a usable master");
+
+  // (c) A track fails: a clear message, and leaving for stereo starts afresh.
+  const gone = (route) => route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"x"}' });
+  await sp.route(isStem, gone);
+  await reopen({ loadAll: false });
+  await sPanel.locator(".mx-stems [role=alert]").waitFor({ timeout: 30000 });
+  await sp.unroute(isStem, gone);
+  await sPanel.getByRole("button", { name: "Zurück zu Stereo" }).click();
+  const focused = await sp.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+  assert(focused === "Stereo", "focus on the Stereo button, got " + focused);
+  await sPanel.getByRole("group", { name: "Wiedergabe" }).getByRole("button", { name: "Spuren · 4" }).click();
+  await sPanel.getByRole("button", { name: /^Spuren laden/ }).waitFor({ timeout: 5000 });
+  assert((await sPanel.locator(".mx-stems [role=alert]").count()) === 0, "no old error after coming back");
+
+  // (d) "Erneut versuchen" starts a fresh load at the same place.
+  await sp.route(isStem, gone);
+  await sPanel.getByRole("button", { name: /^Spuren laden/ }).click();
+  await sPanel.locator(".mx-stems [role=alert]").waitFor({ timeout: 30000 });
+  await sp.unroute(isStem, gone);
+  await sPanel.getByRole("button", { name: "Erneut versuchen" }).click();
+  await sp.waitForFunction(() => /Alle 4 Spuren geladen/.test(document.querySelector(".mx-song[data-open] .mx-stems")?.textContent ?? ""), null, { timeout: 90000 });
+  assert((await sPanel.locator(".mx-stems [role=alert]").count()) === 0, "retry loaded without an error");
+  const d = await snapOf();
+  assert(d.phase === "ready" && !d.playing, "ready and paused after retry: " + JSON.stringify({ phase: d.phase, playing: d.playing }));
+  await noOverflow(sp, "stems 390 after failures");
+});
+
 await check("stems share: the band gets the Spuren option only while the stems are shared", async () => {
   const pause = sPanel.getByRole("button", { name: "Pause", exact: true });
   if (await pause.count()) await pause.click();
@@ -581,6 +701,42 @@ await check("stems share: the band gets the Spuren option only while the stems a
   await openT3b();
   await sleep(300);
   assert((await bPanel.getByRole("group", { name: "Wiedergabe" }).count()) === 0, "Spuren option gone after the revoke");
+  await sPanel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+});
+
+await check("stems withdrawn while the band has them open: gone without a reload", async () => {
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).click();
+  await sPanel.getByText(/Spuren für die Band freigegeben seit/).waitFor();
+  const bPanel = song(bp, "01");
+  await bp.reload();
+  await bPanel.locator(".mx-song-head").click();
+  await bPanel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "T3-B", exact: true }).click();
+  await bPanel.getByRole("group", { name: "Wiedergabe" }).getByRole("button", { name: "Spuren · 4" }).click();
+  await bPanel.getByRole("button", { name: /^Spuren laden/ }).click();
+  await bp.waitForFunction(
+    () => {
+      const root = document.querySelector(".mx-song[data-open] .mx-stems");
+      return !!root && (/Alle \d+ Spuren geladen/.test(root.textContent ?? "") || !!root.querySelector("[role=alert]"));
+    },
+    null,
+    { timeout: 90000 },
+  );
+  assert(await bp.evaluate(() => !!window.__tymixStems), "band engine open");
+  // Mika withdraws only the stems; the band's tab is checked again when it
+  // comes back into view (and every 45 s while visible).
+  await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).waitFor();
+  await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await bPanel.getByTestId("stems-stale").waitFor({ timeout: 15000 });
+  assert(await bp.evaluate(() => window.__tymixStems === undefined), "engine stopped and dropped");
+  assert((await bPanel.locator(".mx-stems").count()) === 0, "mixer gone");
+  assert((await bPanel.getByRole("group", { name: "Wiedergabe" }).count()) === 0, "Spuren option gone");
+  const status = await bp.evaluate(async (id) => (await fetch(`/api/mixing/audio/${id}`, { headers: { range: "bytes=0-1" } })).status, ids.tracks[0]);
+  assert(status === 404, "stem audio refused: " + status);
+  await noOverflow(bp, "band 390 stems withdrawn");
+  await shot(bp, "band-stems-withdrawn-390");
   await sPanel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
   await sPanel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
 });

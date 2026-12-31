@@ -139,8 +139,16 @@ export function cleanNoteInput(body: Record<string, unknown>): { text: string; p
   return { text, pos, cat, mode };
 }
 
-export async function addNote(store: Store, session: Session, songId: string, entryId: string, input: Exclude<ReturnType<typeof cleanNoteInput>, string>) {
+export async function addNote(
+  store: Store,
+  session: Session,
+  songId: string,
+  entryId: string,
+  input: Exclude<ReturnType<typeof cleanNoteInput>, string>,
+  stemsRev?: string,
+) {
   const ev: NoteEvent = { ...base(session, songId, entryId), t: "note", ...input };
+  if (input.mode === "stems" && stemsRev) ev.stemsRev = stemsRev;
   return append(store, ev);
 }
 
@@ -163,14 +171,22 @@ export function statusMap(events: FeedbackEvent[]) {
 /**
  * Notes as a client may see them. Band members only get band notes of
  * entries that are shared right now; Mika's own notes and the admin status
- * stay admin-only.
+ * stay admin-only. A note written on the stems (it may name the tracks)
+ * reaches band members only while exactly those stems are shared
+ * (`stemsVisible` with the stems fingerprint stored on the note).
  */
-export function viewNotes(events: FeedbackEvent[], session: Session, visible: (entryId: string) => boolean): ClientNote[] {
+export function viewNotes(
+  events: FeedbackEvent[],
+  session: Session,
+  visible: (entryId: string) => boolean,
+  stemsVisible: (entryId: string, rev: string | undefined) => boolean = () => false,
+): ClientNote[] {
   const statuses = statusMap(events);
   const out: ClientNote[] = [];
   for (const ev of events) {
     if (ev.t !== "note" || !visible(ev.entryId)) continue;
     if (session.role !== "admin" && ev.byRole === "admin") continue;
+    if (session.role !== "admin" && ev.mode === "stems" && !stemsVisible(ev.entryId, ev.stemsRev)) continue;
     const note: ClientNote = {
       id: ev.id,
       songId: ev.songId,

@@ -50,6 +50,8 @@ function readMix(entryId: string | undefined, ids: Set<string>): StemMix {
         };
       }
     }
+    // Mute and solo exclude each other on one track (see setTrack callers).
+    for (const t of Object.values(tracks)) if (t.solo) t.mute = false;
     return { tracks, volumeDb: clamp(r.volumeDb, FADER_MIN, FADER_MAX, 0) };
   } catch {
     return EMPTY;
@@ -79,8 +81,14 @@ export type Stems = {
   snap: EngineSnapshot | null;
   time: number;
   mix: StemMix;
+  /** An open player was closed because the stems changed or were withdrawn. */
+  stale: boolean;
   /** Create the engine and start loading (call from a tap). */
   load: (opts?: { at?: number; play?: boolean }) => void;
+  /** Leaving the track view: pause, forget a pending start, drop a failed engine. */
+  close: () => void;
+  /** After an error: a new engine from where playback was. */
+  retry: () => void;
   toggle: () => void;
   play: () => void;
   pause: () => void;
@@ -110,18 +118,42 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   // A new version: drop the old engine and its data, read this one's mix.
   const stemsRef = useRef(stems);
   stemsRef.current = stems;
+  /** Counts engine lifetimes: a late engine import must not start an old one. */
+  const life = useRef(0);
+  /** The stems (`gen`) the current engine was made for. */
+  const engineGen = useRef<string | null>(null);
+  /** The stems changed or were withdrawn while an engine was open. */
+  const [stale, setStale] = useState(false);
+  /** What the listener asked for while the engine code was still loading. */
+  const pending = useRef<{ at: number; play: boolean } | null>(null);
+  const drop = useCallback(() => {
+    life.current++;
+    pending.current = null;
+    engineRef.current?.destroy();
+    engineRef.current = null;
+    engineGen.current = null;
+    setEngine(null);
+    setSnap(null);
+    if (opts.debug) delete (window as unknown as { __tymixStems?: StemEngine }).__tymixStems;
+  }, [opts.debug]);
   useEffect(() => {
     setMix(readMix(entryId, new Set(stemsRef.current?.tracks.map((t) => t.id) ?? [])));
     setTime(0);
+    setStale(false);
     startAt.current = 0;
-    return () => {
-      engineRef.current?.destroy();
-      engineRef.current = null;
-      setEngine(null);
-      setSnap(null);
-      if (opts.debug) delete (window as unknown as { __tymixStems?: StemEngine }).__tymixStems;
-    };
-  }, [entryId, opts.debug]);
+    return drop;
+  }, [entryId, drop]);
+
+  // The stems changed (new import) or are no longer shared: the open engine
+  // must not go on with what it has loaded.
+  const gen = stems?.gen ?? null;
+  useEffect(() => {
+    if (!engineRef.current || engineGen.current === gen) return;
+    drop();
+    setStale(true);
+    setTime(0);
+    startAt.current = 0;
+  }, [gen, drop]);
 
   // Snapshot and position.
   useEffect(() => {
@@ -140,10 +172,14 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
     return () => clearInterval(id);
   }, [engine, playing]);
 
+  /** Creates the engine for the pending request, if one is still wanted. */
   const create = useCallback(
-    (m: EngineModule, at: number, play: boolean) => {
+    (m: EngineModule) => {
+      const p = pending.current;
+      pending.current = null;
       const s = stemsRef.current;
-      if (!s || !entryId || engineRef.current) return;
+      if (!p || !s || !entryId || engineRef.current) return;
+      const { at, play } = p;
       const e = new m.StemEngine({
         sampleRate: s.sampleRate,
         duration: s.duration,
@@ -156,6 +192,8 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
       });
       e.setMix(mixRef.current.tracks, mixRef.current.volumeDb);
       engineRef.current = e;
+      engineGen.current = s.gen;
+      setStale(false);
       if (opts.debug) (window as unknown as { __tymixStems?: StemEngine }).__tymixStems = e;
       e.start();
       if (at > 0) e.seek(at);
@@ -172,14 +210,43 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
         if (o.play) engineRef.current.play();
         return;
       }
-      const at = o.at ?? startAt.current;
+      // Taps while the engine code loads add up: "Spuren laden", then Play
+      // starts playing once it is there.
+      const before = pending.current;
+      pending.current = { at: o.at ?? before?.at ?? startAt.current, play: !!o.play || !!before?.play };
       // Synchronously when the code is there: the tap still counts as a
       // gesture for the audio context (iOS).
-      if (mod) return create(mod, at, !!o.play);
-      void preloadEngine().then((m) => create(m, at, !!o.play));
+      if (mod) return create(mod);
+      if (before) return;
+      // Leaving the track view, another version or closing the song
+      // (a new lifetime) cancels the start.
+      const lifetime = life.current;
+      void preloadEngine().then((m) => {
+        if (lifetime === life.current) create(m);
+      });
     },
     [create],
   );
+
+  const close = useCallback(() => {
+    const e = engineRef.current;
+    if (!e) {
+      life.current++;
+      pending.current = null;
+      return;
+    }
+    // A failed engine is not kept: back in the track view it starts afresh.
+    if (e.snapshot().phase === "error") drop();
+    else e.pause();
+  }, [drop]);
+
+  const retry = useCallback(() => {
+    const e = engineRef.current;
+    const at = e ? e.time() : startAt.current;
+    drop();
+    startAt.current = at;
+    load({ at });
+  }, [drop, load]);
 
   const toggle = useCallback(() => {
     const e = engineRef.current;
@@ -193,7 +260,10 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
     e.play();
   }, [load]);
 
-  const pause = useCallback(() => engineRef.current?.pause(), []);
+  const pause = useCallback(() => {
+    if (engineRef.current) engineRef.current.pause();
+    else if (pending.current) pending.current = { ...pending.current, play: false };
+  }, []);
 
   const seek = useCallback((sec: number) => {
     const e = engineRef.current;
@@ -228,5 +298,5 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   const setVolume = useCallback((db: number) => commit({ ...mixRef.current, volumeDb: db }), [commit]);
   const reset = useCallback(() => commit(EMPTY), [commit]);
 
-  return { engine, snap, time, mix, load, toggle, play, pause, seek, now, setView, setLeveled, setTrack, setVolume, reset };
+  return { engine, snap, time, mix, stale, load, close, retry, toggle, play, pause, seek, now, setView, setLeveled, setTrack, setVolume, reset };
 }

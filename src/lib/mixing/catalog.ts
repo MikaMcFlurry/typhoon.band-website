@@ -68,6 +68,83 @@ export function findFile(catalog: Catalog, fileId: string): (Located & { file: C
   return null;
 }
 
+// ── Source binding ────────────────────────────────────────────────────────
+// A file can be replaced in the source under the same name and with the same
+// size (a new render of the same length). Until the folder is read in again
+// the catalog still describes the old file, so its approval would cover new
+// contents. The listing's time does not help: for files uploaded from a
+// synced folder it is the file's own time, minutes or hours before the
+// upload. So the download's own Last-Modified is bound to the imported file
+// (id, size, listed time) the first time it is fetched – when the admin
+// listens, at the latest when the version or its stems are shared – and every
+// later fetch must bring the same one. A replaced file is refused until it is
+// read in again; then it is a new file (new fingerprint, hidden for the band).
+
+export type SourceRef = { src: string; size: number; modified?: number };
+type BindDoc = { lm: number; at: number };
+
+const bindKey = (file: SourceRef) => `bind/${sha256(`bind|${file.src}|${file.size}|${file.modified ?? 0}`).slice(0, 40)}.json`;
+/** Bindings never change once written, so they can be kept per instance. */
+const bound = new Map<string, number>();
+
+export function forgetBindings() {
+  bound.clear();
+}
+
+/**
+ * Is the file the source sends still the imported one? Its size must match
+ * and its Last-Modified the bound one (bound now if none is yet). A missing
+ * Last-Modified counts as changed (fail closed). Throws when the store is
+ * unreachable.
+ */
+export async function checkSourceFile(store: Store, file: SourceRef, chunk: { total: number; modified?: number }): Promise<boolean> {
+  if (chunk.total !== file.size || chunk.modified === undefined || !Number.isFinite(chunk.modified)) return false;
+  const key = bindKey(file);
+  let ref = bound.get(key);
+  if (ref === undefined) {
+    const read = async () => {
+      const doc = await getJSON<BindDoc>(store, key);
+      return doc && typeof doc.lm === "number" && Number.isFinite(doc.lm) ? doc.lm : undefined;
+    };
+    ref = await read();
+    // Created only once: of two first fetches at the same time, one binds
+    // and the other is checked against it.
+    if (ref === undefined) {
+      const created = await putJSON(store, key, { lm: chunk.modified, at: Date.now() } satisfies BindDoc, { ifAbsent: true });
+      ref = created ? chunk.modified : await read();
+      if (ref === undefined) return false;
+    }
+    if (bound.size >= 5000) bound.clear();
+    bound.set(key, ref);
+  }
+  return ref === chunk.modified;
+}
+
+/**
+ * Bind (or check) every given file with a one-byte request. Used before a
+ * share, so what the band gets is bound to the files as they are now.
+ * Returns false when a file changed; throws when the source is unreachable.
+ */
+export async function bindSourceFiles(store: Store, source: Source, files: SourceRef[]): Promise<boolean> {
+  let ok = true;
+  let next = 0;
+  const worker = async () => {
+    while (ok && next < files.length) {
+      const f = files[next++];
+      const chunk = await source.fetchAudio(f.src, { start: 0, end: 0 });
+      if (chunk.body instanceof ReadableStream) await chunk.body.cancel().catch(() => undefined);
+      if (!(await checkSourceFile(store, f, chunk))) ok = false;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));
+  return ok;
+}
+
+/** Short tag of a file's imported state; equal on every chunk of one file. */
+export function fileTag(file: { id: string; size: number; modified?: number }): string {
+  return sha256(`tag|${file.id}|${file.size}|${file.modified ?? 0}`).slice(0, 16);
+}
+
 // ── Shares ────────────────────────────────────────────────────────────────
 // A share approves exactly the contents the admin reviewed: it stores the
 // entry's fingerprint (files with size and modification time, which file is

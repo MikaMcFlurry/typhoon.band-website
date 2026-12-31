@@ -188,10 +188,12 @@ export async function importCatalog(
     // "Spuren" folder is read only through its manifest (readStems).
     const subs = listing.items.filter((i) => i.folder);
     const known = subs.filter((i) => SUBFOLDER_RE.test(i.name));
-    let stemsAt: { folder: SourceItem; prefix: string } | null = null;
-    const ownStems = subs.find((i) => STEMS_RE.test(i.name));
-    if (ownStems) stemsAt = { folder: ownStems, prefix: "" };
-    const unknown = subs.length - known.length - (ownStems ? 1 : 0);
+    // Every "Spuren" folder that could belong to this entry. More than one
+    // (Drive allows equal names) is ambiguous: then no tracks at all.
+    const stemsFolders: { folder: SourceItem; prefix: string }[] = subs
+      .filter((i) => STEMS_RE.test(i.name))
+      .map((folder) => ({ folder, prefix: "" }));
+    const unknown = subs.length - known.length - stemsFolders.length;
     if (unknown) warnings.push(`Song ${songCode} · ${code}: ${unknown} unbekannte${unknown === 1 ? "r" : ""} Unterordner übersprungen.`);
     if (known.length > MAX_SUBFOLDERS) {
       complete = false;
@@ -201,19 +203,25 @@ export async function importCatalog(
       const subList = await list(sub.id);
       for (const item of subList.items.filter(isMp3)) audio.push({ item, prefix: sub.name });
       // Per-song folder of a candidate that covers several songs.
-      if (!stemsAt && sub.name.toUpperCase() === songCode.toUpperCase()) {
-        const inner = subList.items.find((i) => i.folder && STEMS_RE.test(i.name));
-        if (inner) stemsAt = { folder: inner, prefix: sub.name };
+      if (sub.name.toUpperCase() === songCode.toUpperCase()) {
+        for (const inner of subList.items.filter((i) => i.folder && STEMS_RE.test(i.name))) {
+          stemsFolders.push({ folder: inner, prefix: sub.name });
+        }
       }
     }
     for (const x of audio) modified = Math.max(modified, x.item.modified);
     const { files, main, compare } = classifyFiles(audio, code, songCode, idKey);
     let stems: CatStems | null = null;
-    const at = stemsAt;
-    if (at) {
+    if (stemsFolders.length > 1) {
+      warnings.push(`Song ${songCode} · ${code}: Spuren nicht übernommen (mehr als ein Spuren-Ordner).`);
+    } else if (stemsFolders.length === 1) {
+      const at = stemsFolders[0];
       const res = await readStems(at.folder, { songCode, takeCode, code }, (name) => {
-        const hit = audio.find((x) => x.prefix === at.prefix && x.item.name.normalize("NFC") === name);
-        return hit ? opaqueId(idKey, "f", hit.item.id) : null;
+        // Exactly one file of that name next to the tracks' folder, case
+        // ignored: two candidates would make the A/B master a guess.
+        const want = name.normalize("NFC").toLowerCase();
+        const hits = audio.filter((x) => x.prefix === at.prefix && x.item.name.normalize("NFC").toLowerCase() === want);
+        return hits.length === 1 ? opaqueId(idKey, "f", hits[0].item.id) : null;
       });
       if (typeof res === "string") warnings.push(`Song ${songCode} · ${code}: Spuren nicht übernommen (${res}).`);
       else stems = res;
@@ -249,7 +257,9 @@ export async function importCatalog(
       return "Ordner nicht lesbar";
     }
     if (!listing.complete) return "Ordner nur teilweise gelistet";
-    const manifestItem = listing.items.find((i) => !i.folder && MANIFEST_RE.test(i.name));
+    const manifests = listing.items.filter((i) => !i.folder && MANIFEST_RE.test(i.name));
+    if (manifests.length > 1) return "Spuren.json mehrfach vorhanden";
+    const manifestItem = manifests[0];
     if (!manifestItem) return "Spuren.json fehlt";
     if (manifestItem.size <= 0 || manifestItem.size > MAX_TEXT_BYTES) return "Spuren.json zu groß";
     let text: string;
@@ -265,9 +275,16 @@ export async function importCatalog(
     if (m.fassung !== want.code) return "Fassung passt nicht";
     const tracks: CatStem[] = [];
     let total = 0;
+    const used = new Set<string>();
     for (const t of m.tracks) {
-      const item = listing.items.find((i) => !i.folder && i.name.normalize("NFC") === t.file);
+      // Exactly one file per entry, case ignored: never a guess between two.
+      const want = t.file.toLowerCase();
+      const hits = listing.items.filter((i) => !i.folder && i.name.normalize("NFC").toLowerCase() === want);
+      if (hits.length > 1) return "eine Spur-Datei ist mehrdeutig";
+      const item = hits[0];
       if (!item) return "eine Spur-Datei fehlt";
+      if (used.has(item.id)) return "eine Spur ist doppelt";
+      used.add(item.id);
       if (!isMp3(item) || item.size > MAX_STEM_BYTES) return "eine Spur ist keine MP3-Hörkopie bis 16 MB";
       total += item.size;
       tracks.push({ id: opaqueId(idKey, "f", item.id), src: item.id, name: item.name, label: t.name, group: t.group, size: item.size, modified: item.modified });
@@ -276,7 +293,7 @@ export async function importCatalog(
     let master: string | null = null;
     if (m.master) {
       master = masterId(m.master);
-      if (!master) warnings.push(`Song ${want.songCode} · ${want.code}: Master aus Spuren.json nicht gefunden, A/B nur ohne Master.`);
+      if (!master) warnings.push(`Song ${want.songCode} · ${want.code}: Master aus Spuren.json nicht eindeutig gefunden, A/B nur ohne Master.`);
     }
     return {
       src: folder.id,
@@ -414,7 +431,15 @@ export type StemManifest = {
   tracks: { file: string; name: string; group: StemGroup }[];
 };
 
-const STEM_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,&+()'/–-]{0,59}$/u;
+// A track label is a short musical name ("Bass", "Gesang Lead", "Bläser 2").
+// No slashes, no file names and no id-like tokens: labels reach band members.
+const STEM_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,&+()'–-]{0,59}$/u;
+const FILE_EXT_RE = /\.(?:mp3|wav|aiff?|flac|m4a|aac|ogg|opus|json|txt|md|pdf|zip|rar|7z|als|logicx|ptx|cpr|rpp|flp|sesx?|band)\b/i;
+
+function stemLabelOk(name: string): boolean {
+  if (!STEM_NAME_RE.test(name) || FILE_EXT_RE.test(name)) return false;
+  return !name.split(/[\s.,&+()'–]+/).some((tok) => idLike(tok) || /[\p{L}\p{N}]{20,}/u.test(tok));
+}
 
 /**
  * Check a "Spuren.json" manifest (format "typhoon-spuren-1"). Returns the
@@ -450,16 +475,19 @@ export function parseStemManifest(text: string): StemManifest | string {
   if (!Array.isArray(d.spuren) || d.spuren.length < 1 || d.spuren.length > MAX_STEMS) return `Spuren.json: 1 bis ${MAX_STEMS} Spuren nötig`;
   const tracks: StemManifest["tracks"] = [];
   const seen = new Set<string>();
+  const labels = new Set<string>();
   for (const raw of d.spuren) {
     if (!raw || typeof raw !== "object") return "Spuren.json: Spur ungültig";
     const t = raw as Record<string, unknown>;
     const file = str(t.datei, 200);
     const name = str(t.name, 60);
     if (!file || !/\.mp3$/i.test(file) || /[\\/]/.test(file)) return "Spuren.json: Spur-Datei ungültig";
-    if (!name || !STEM_NAME_RE.test(name)) return "Spuren.json: Spur-Name ungültig";
+    if (!name || !stemLabelOk(name)) return "Spuren.json: Spur-Name ungültig";
     if (!(STEM_GROUPS as readonly unknown[]).includes(t.gruppe)) return "Spuren.json: Spur-Gruppe unbekannt";
     if (seen.has(file.toLowerCase())) return "Spuren.json: eine Spur ist doppelt";
     seen.add(file.toLowerCase());
+    if (labels.has(name.toLowerCase())) return "Spuren.json: ein Spur-Name ist doppelt";
+    labels.add(name.toLowerCase());
     tracks.push({ file, name, group: t.gruppe as StemGroup });
   }
   return { song, take, fassung, sum: d.summe, sampleRate, duration: Math.round(duration * 1000) / 1000, master, tracks };

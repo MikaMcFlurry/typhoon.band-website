@@ -44,6 +44,18 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   or replaced file in a shared version, the share no longer matches: the band loses the
   version until Mika listens again and re-shares it. The admin view marks it as changed.
   The audio route also refuses (`409`) a file whose size no longer matches the import.
+- **A file replaced in the folder is refused at once.** A file can be replaced in Drive
+  under the same name and size before the next sync. The listed time does not reveal
+  that: for files uploaded from a synced folder it is the file's own time, minutes or
+  hours before the upload. So the download's own `Last-Modified` is bound to the
+  imported file (`bind/<hash>.json`, created once) the first time it is fetched: when
+  Mika listens, at the latest when the version or its tracks are shared (the share
+  route then checks every file with a one-byte request). Every later fetch must bring
+  the same `Last-Modified`, otherwise the audio route answers `409` and a share is
+  refused. A missing `Last-Modified` counts as changed. After "Ordner neu einlesen" the
+  file is a new file (new fingerprint), hidden for the band until Mika shares again.
+  Every audio answer carries a short tag of the imported file (`X-Mix-File`); the
+  multitrack player refuses to mix chunks with different tags.
 - **Fresh checks per request.** Every band request (catalog, audio range, info, feedback)
   re-reads `share/<entryId>.json` and the session from the private store. A revocation
   works on the **next request**, including direct API and audio URLs. Hidden and unknown
@@ -192,9 +204,17 @@ per-song folder for a multi-song candidate (`T3-X …/07/Spuren`). The folder ho
 | `master` | Optional: file name of the version's stereo master in the same version (or per-song) folder, for A/B. Missing means A/B is off. |
 | `spuren[]` | `datei` (an MP3 in the `Spuren` folder), `name` (shown, at most 60 characters), `gruppe` (one of Gesang, Backing, Bläser, Bass, Gitarre, Keys, Drums, Percussion, Sonstiges) |
 
+A track `name` is a short musical label ("Gesang Lead", "Bläser 2", "Bass (DI)"):
+letters, digits, spaces and `. , & + ( ) ' – -`, no slashes, no file names (no
+`.mp3`, `.wav`, `.json` …) and no id-like or very long tokens (20 or more letters
+and digits in a row). Names must differ (case ignored), and so must files.
+
 If a named file is missing, too big or not an MP3, the version gets **no** tracks, and
-the admin view shows the reason without any file names. Other files in the folder,
-such as WAVs, sessions and notes, are never read.
+the admin view shows the reason without any file names. Nothing is guessed: a second
+`Spuren`/`Stems` folder for the same version, a second `Spuren.json`, or two files
+whose names differ only in case also mean no tracks. If two files could be the
+`master`, the tracks stay but A/B is off. Other files in the folder, such as WAVs,
+sessions and notes, are never read.
 
 ### Access
 
@@ -213,16 +233,33 @@ such as WAVs, sessions and notes, are never read.
   stems: false}` hides them. The audio route checks, on every range request of a track,
   the tracks share; for any other file it checks the version share. Hidden and unknown
   both answer `404`.
+- Notes written in the multitrack player (mode `stems`) remember which tracks they
+  were about. The band sees them only while exactly those tracks are shared; a band
+  member cannot add one while the tracks are hidden (`404`). Mika always sees them.
+- An open page asks for the catalog again every 45 seconds while it is visible, and
+  when it comes back into view. If the tracks were withdrawn or changed, the player
+  stops, drops what it loaded and says so. When "play" is pressed and the server's last
+  answer is more than 15 seconds old, the player asks it once more first, so a withdrawn
+  share also stops tracks that are fully loaded.
 - The band view of a version carries only what the player needs: sample rate, length,
   sum, track ids, labels, groups and sizes, and the master's id. It never shows file
   names, folder ids, revisions or share state.
 
 ### Player
 
-- **Loading.** Nothing is loaded until the listener taps "Spuren laden (x MB)". Then
-  the tracks come in ranges of 1 MB, four at a time, through the same auth-checked
-  audio route. Playback can start once the first seconds of every track are there.
-  The master is loaded only when someone asks for A/B or for level matching.
+- **Loading.** Nothing is loaded until the listener taps "Spuren laden (x MB)" or
+  Play. Then the tracks come in ranges of 1 MB, four at a time, through the same
+  auth-checked audio route. Playback can start once the first seconds of every track
+  are there. The master is loaded only when someone asks for A/B or for level
+  matching. While it loads, the A/B buttons show its progress, and tapping A/B again
+  stays with the tracks.
+- **Failures.** If a track cannot be loaded or checked, the player shows why and
+  offers "Erneut versuchen" (a fresh start at the same position) and "Zurück zu
+  Stereo". Leaving the track view after such an error and coming back also starts
+  fresh. If only the
+  master fails (gone, replaced, unexpected answer, network), A/B is switched off with
+  the reason and the tracks keep playing; a missing or replaced master also makes the
+  player ask the server about the tracks at once, so a withdrawn release stops them.
 - **Sample-exact timing.** Every MP3 is scanned for its frame positions. It is decoded
   in segments of 96 frames, starting 8 frames early and ending 2 late, and from each
   decode exactly the segment's samples are cut. Every track's segment *k* covers the
@@ -232,20 +269,32 @@ such as WAVs, sessions and notes, are never read.
   track are compared with one continuous decode, and once everything is loaded two
   segments in the middle of the first track are compared as well. If they differ, the
   player refuses with a clear message and offers stereo instead.
+- **Same files, same length.** Every track and the master must have exactly the same
+  number of MP3 frames and the same encoder delay (from the LAME/Xing header), checked
+  as soon as the headers are there and again once everything is loaded. One frame more
+  or less, and the player refuses instead of playing out of step.
 - **Timeline.** The player measures how many samples the browser's decoder drops at
   the start of a file, and every track and the master must drop the same number. Some
   decoders trim the MP3 encoder delay (about 23 ms with LAME, 1105 samples at 48 kHz)
   and some do not. Between browsers, a position can therefore differ by up to about
   23 ms, which is inaudible. Within one browser, tracks and master always line up.
 - **A/B against the master.** The master counts as aligned only if its sample rate,
-  frame count and encoder delay match the tracks, and a cross-correlation with the
-  track sum peaks at 0 ± 2 samples. Then it runs along silently in its own group, and
-  A/B is a 30 ms crossfade between the groups. Only one group is ever audible, so the
-  stems and the master never play at once. If the master is not aligned, A/B is off
-  and the reason is shown.
+  frame count and encoder delay match the tracks exactly, and a normalised
+  cross-correlation with the track sum peaks at 0 ± 2 samples at every measured place
+  (silent places are skipped). Then it runs along silently in its own group. A/B fades
+  the audible group out in 25 ms and only then the other one in, so the stems and the
+  master are never audible at the same time, also not when someone taps back and
+  forth quickly (a reversal starts from where the fades are at that moment). If the
+  master is not aligned, A/B is off and the reason is shown.
+- **Never late.** Segments are scheduled at least 20 ms ahead. If loading falls behind,
+  the player pauses at the exact sample and says it is loading, instead of starting a
+  segment late.
 - **Level-matched comparison.** "Gleich laut vergleichen" measures the integrated
   loudness (ITU-R BS.1770-4) of the track sum with all faders at 0 dB and of the master.
   It then turns the louder side down by the difference. Faders still act on top.
+- **Mute and solo.** On one track they exclude each other: solo clears mute and mute
+  clears solo. With any solo on, exactly the solo tracks play. While the master plays,
+  the mixer is dimmed, because faders do not act on it.
 - **Personal view.** Faders, mute, solo and pan are kept per version in this browser
   only (`localStorage` key `tymix-stems:<entryId>`). They never change the originals or
   what others hear. "Als Mix-Vorschlag speichern" stores the deviations as a normal
@@ -321,6 +370,12 @@ Tests:
   They are tones and clicks only, no real audio. The placeholder source offers them as
   candidate "T3-B" of song 01, but only when `MIXING_STEM_FIXTURES` names that folder
   (the local check sets it). Without it, that candidate is left out.
+- Replaced files: with `MIXING_PLACEHOLDER_REPLACED` naming a JSON file, the
+  placeholder source serves the ids listed there as replaced in the folder (same size,
+  newer `Last-Modified`). The local check uses it to test the `409` answers of the
+  audio and share routes. The unit tests also cover the switch between stems and
+  master (never both audible), the source binding, the stricter manifest rules and
+  the visibility of notes on the tracks.
 
   Both test files refuse to run against non-localhost URLs.
 

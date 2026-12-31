@@ -23,6 +23,23 @@ function fmtMb(bytes: number) {
 
 const fmtLufs = (v: number) => `${nf1.format(v).replace("-", "−")} LUFS`;
 
+type Loudness = { state: "idle" | "measuring" | "done" | "error"; progress: number; stems: number | null; master: number | null };
+
+/** What the level match did, in words: which side was turned down and by how much. */
+function loudnessText(l: Loudness, masterState: string | undefined, masterPct: number) {
+  if (l.state === "done" && l.stems !== null && l.master !== null) {
+    const diff = l.master - l.stems;
+    const values = `Summe ${fmtLufs(l.stems)}, Master ${fmtLufs(l.master)}`;
+    if (Math.abs(diff) < 0.05) return `${values} – beide sind bereits gleich laut.`;
+    const side = diff > 0 ? "der Master" : "die Spuren-Summe";
+    return `${values} – zum Vergleich ist ${side} um ${nf1.format(Math.abs(diff))} dB leiser gestellt (gemessen mit allen Fadern auf 0 dB).`;
+  }
+  if (l.state === "measuring") return `Lautheit wird gemessen … ${Math.floor(l.progress * 100)} %`;
+  if (l.state === "error") return "Lautheit ließ sich nicht messen.";
+  if (masterState === "checking") return "Master wird geprüft …";
+  return `Master lädt … ${masterPct} %`;
+}
+
 /** The listener's deviations from the neutral mix, as note text for Mika. */
 export function suggestionText(stems: ClientStems, mix: StemMix): string | null {
   const lines: string[] = [];
@@ -46,12 +63,14 @@ export default function StemPanel({
   onExit,
   onSuggest,
   suggest,
+  suggestError,
 }: {
   stems: ClientStems;
   st: Stems;
   onExit: () => void;
   onSuggest: (text: string) => void;
   suggest: "idle" | "saving" | "saved";
+  suggestError: string | null;
 }) {
   const [panOpen, setPanOpen] = useState(false);
   const snap = st.snap;
@@ -68,6 +87,17 @@ export default function StemPanel({
   const text = suggestionText(stems, st.mix);
   const anySolo = stems.tracks.some((t) => trackMix(st.mix, t.id).solo);
   const neutral = !text && st.mix.volumeDb === 0;
+  const loudness = snap?.loudness;
+  // Only coarse steps go to screen readers, never the running percentages.
+  const announce = !snap
+    ? ""
+    : [
+        snap.phase === "loading" ? "Spuren werden geladen." : snap.phase === "ready" ? (allLoaded ? "Alle Spuren geladen." : "Spuren spielbar, lädt weiter.") : "",
+        unusable ? "Stereo-Master hier nicht vergleichbar." : "",
+        snap.leveled && loudness?.state === "done" ? "Lautheit gemessen." : snap.leveled && loudness?.state === "error" ? "Lautheit ließ sich nicht messen." : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
 
   return (
     <div className="mx-stems mt-5">
@@ -88,12 +118,23 @@ export default function StemPanel({
         </div>
       )}
 
+      <p className="sr-only" role="status">
+        {announce}
+      </p>
+
       {error && (
-        <div className="mt-3" role="alert">
-          <p className="st-field-error">{error}</p>
-          <button type="button" className="btn-line btn-sm mt-2" onClick={onExit}>
-            Zurück zu Stereo
-          </button>
+        <div className="mt-3">
+          <p className="st-field-error" role="alert">
+            {error}
+          </p>
+          <div className="mx-stem-actions mt-2">
+            <button type="button" className="btn-tape btn-sm" onClick={st.retry}>
+              Erneut versuchen
+            </button>
+            <button type="button" className="btn-line btn-sm" onClick={onExit}>
+              Zurück zu Stereo
+            </button>
+          </div>
         </div>
       )}
 
@@ -109,11 +150,13 @@ export default function StemPanel({
               aria-valuenow={loadedPct}
               style={{ "--fill": `${loadedPct}%` } as React.CSSProperties}
             />
-            <p className="mono mx-hint mt-1" aria-live="polite">
+            <p className="mono mx-hint mt-1">
               {snap.phase === "loading"
                 ? `Lädt Spuren … ${loadedPct} %`
                 : allLoaded
-                  ? `Alle ${n} Spuren geladen.`
+                  ? n === 1
+                    ? "Die Spur ist geladen."
+                    : `Alle ${n} Spuren geladen.`
                   : `Spielbar · lädt weiter … ${loadedPct} %`}
             </p>
           </div>
@@ -143,34 +186,43 @@ export default function StemPanel({
                 <input type="checkbox" checked={snap.leveled} disabled={unusable} onChange={(e) => st.setLeveled(e.target.checked)} />
                 <span>Gleich laut vergleichen</span>
               </label>
-              {snap.leveled && (
-                <p className="mx-hint mono">
-                  {snap.loudness.state === "done" && snap.loudness.stems !== null && snap.loudness.master !== null
-                    ? `Summe ${fmtLufs(snap.loudness.stems)} · Master ${fmtLufs(snap.loudness.master)} – die lautere Seite ist um ${nf1.format(Math.abs(snap.loudness.master - snap.loudness.stems))} dB leiser gestellt (gemessen mit Fadern auf 0 dB).`
-                    : snap.loudness.state === "measuring"
-                      ? `Lautheit wird gemessen … ${Math.floor(snap.loudness.progress * 100)} %`
-                      : snap.loudness.state === "error"
-                        ? "Lautheit ließ sich nicht messen."
-                        : `Master lädt … ${masterPct} %`}
-                </p>
-              )}
+              {snap.leveled && <p className="mx-hint">{loudnessText(snap.loudness, master?.state, masterPct)}</p>}
             </div>
           )}
 
-          <div className="mx-mixer mt-5" role="group" aria-label="Spuren-Mixer">
+          {/* While the unchanged master plays, the strips stay usable but look parked. */}
+          <div className="mx-mixer mt-5" role="group" aria-label="Spuren-Mixer" data-bypass={snap.view === "master" ? "yes" : undefined}>
             {stems.tracks.map((t) => {
               const m = trackMix(st.mix, t.id);
-              const off = m.mute || (anySolo && !m.solo);
+              // Same rule as the engine: with any solo, exactly the solo tracks play.
+              const off = anySolo ? !m.solo : m.mute;
               return (
                 <div key={t.id} className="mx-strip" data-off={off ? "yes" : undefined}>
                   <div className="mx-strip-name">
-                    <span className="mx-strip-label">{t.label}</span>
+                    <span className="mx-strip-label" title={t.label}>
+                      {t.label}
+                    </span>
                     {t.group !== t.label && <span className="mono mx-strip-group">{t.group}</span>}
                   </div>
-                  <button type="button" className="mx-ms" data-k="m" aria-pressed={m.mute} aria-label={`${t.label} stumm`} onClick={() => st.setTrack(t.id, { mute: !m.mute })}>
+                  {/* Mute and solo exclude each other, so a lit button always means what it shows. */}
+                  <button
+                    type="button"
+                    className="mx-ms"
+                    data-k="m"
+                    aria-pressed={m.mute}
+                    aria-label={`${t.label} stumm`}
+                    onClick={() => st.setTrack(t.id, m.mute ? { mute: false } : { mute: true, solo: false })}
+                  >
                     M
                   </button>
-                  <button type="button" className="mx-ms" data-k="s" aria-pressed={m.solo} aria-label={`${t.label} solo`} onClick={() => st.setTrack(t.id, { solo: !m.solo })}>
+                  <button
+                    type="button"
+                    className="mx-ms"
+                    data-k="s"
+                    aria-pressed={m.solo}
+                    aria-label={`${t.label} solo`}
+                    onClick={() => st.setTrack(t.id, m.solo ? { solo: false } : { solo: true, mute: false })}
+                  >
                     S
                   </button>
                   <Fader
@@ -184,7 +236,9 @@ export default function StemPanel({
             })}
             <div className="mx-strip mx-strip-sum">
               <div className="mx-strip-name">
-                <span className="mx-strip-label">Gesamtpegel</span>
+                <span className="mx-strip-label" title="Gesamtpegel">
+                Gesamtpegel
+              </span>
                 <span className="mono mx-strip-group">nur Abhörlautstärke</span>
               </div>
               <Fader label="Gesamtpegel" value={st.mix.volumeDb} onChange={(v) => st.setVolume(v)} />
@@ -201,7 +255,7 @@ export default function StemPanel({
                 <span>Panorama</span>
               </label>
             )}
-            <button type="button" className="btn-line btn-sm" onClick={() => text && onSuggest(text)} disabled={!text || suggest === "saving"}>
+            <button type="button" className="btn-line btn-sm" onClick={() => text && onSuggest(text)} disabled={!text || suggest !== "idle"}>
               {suggest === "saving" ? "Speichert …" : "Als Mix-Vorschlag speichern"}
             </button>
             {suggest === "saved" && (
@@ -210,6 +264,11 @@ export default function StemPanel({
               </span>
             )}
           </div>
+          {suggestError && (
+            <p className="st-field-error mt-2" role="alert">
+              {suggestError}
+            </p>
+          )}
           <p className="mx-hint mt-2">
             Fader, Stumm, Solo und Panorama sind nur deine Ansicht in diesem Browser – die Originale bleiben unverändert. „Als Mix-Vorschlag speichern“ legt deine Abweichungen als Notiz
             (Balance &amp; Raum) für Mika ab.
@@ -261,7 +320,7 @@ function Slider({
           style={{ "--fill": `${fill}%` } as React.CSSProperties}
         />
       </div>
-      <button type="button" className="mx-db mono" onClick={() => onChange(0)} disabled={Math.abs(value) < 0.005} aria-label={resetLabel}>
+      <button type="button" className="mx-db mono" onClick={() => onChange(0)} disabled={Math.abs(value) < 0.005} aria-label={resetLabel} title={resetLabel}>
         {text}
       </button>
     </div>

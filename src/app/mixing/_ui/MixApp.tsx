@@ -10,6 +10,7 @@ import SongPanel, { type PlayerFocus } from "./SongPanel";
 type Tab = "mixe" | "notizen" | "zugang";
 const TAB_LABEL: Record<Tab, string> = { mixe: "Mixe", notizen: "Notizen & Export", zugang: "Zugang" };
 const AUTO_SYNC_AFTER = 15 * 60 * 1000;
+const POLL_MS = 45_000;
 
 export default function MixApp({ role, name, placeholder }: { role: Role; name: string; placeholder: boolean }) {
   const admin = role === "admin";
@@ -67,6 +68,32 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     });
     return () => window.removeEventListener("mix:signed-out", onOut);
   }, [admin, load, runSync]);
+
+  // Shares and imports change on the server (the admin, another device): read
+  // the catalog again now and then while the page is visible, so a version or
+  // stems that are gone or changed stop here as well. A failed poll keeps
+  // what is shown (a signed-out session reloads the page via api.ts).
+  useEffect(() => {
+    let busy = false;
+    const poll = async () => {
+      if (busy || document.visibilityState !== "visible") return;
+      busy = true;
+      try {
+        setCatalog(await getJson<ClientCatalog>("/api/mixing/catalog"));
+      } catch {
+        // keep the last state
+      } finally {
+        busy = false;
+      }
+    };
+    const id = setInterval(() => void poll(), POLL_MS);
+    const onVisible = () => void poll();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
 
   async function logout() {
     try {

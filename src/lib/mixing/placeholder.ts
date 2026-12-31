@@ -213,6 +213,24 @@ function fixture(file: string): Uint8Array | null {
 
 const fixturesReady = () => ["master.mp3", "gesang.mp3", "blaeser.mp3", "bass.mp3", "drums.mp3"].every((f) => fixture(f));
 
+const MODIFIED = Date.UTC(2026, 11, 30, 8);
+
+/**
+ * Test hook: ids listed in the JSON file MIXING_PLACEHOLDER_REPLACED are
+ * served as if they had been replaced in the source after the import (same
+ * size, newer modification time). Read on every request.
+ */
+function replacedLater(id: string): boolean {
+  const file = process.env.MIXING_PLACEHOLDER_REPLACED;
+  if (!file) return false;
+  try {
+    const ids: unknown = JSON.parse(readFileSync(file, "utf8"));
+    return Array.isArray(ids) && ids.includes(id);
+  } catch {
+    return false;
+  }
+}
+
 function itemFor(id: string): SourceItem {
   const n = nodes.get(id)!;
   const isFolder = n.mime === "application/vnd.google-apps.folder";
@@ -220,7 +238,7 @@ function itemFor(id: string): SourceItem {
   if (n.text) size = Buffer.byteLength(n.text);
   else if (n.file) size = fixture(n.file)?.byteLength ?? 0;
   else if (n.seconds) size = 44 + Math.round(RATE * n.seconds) * 2;
-  return { id, name: n.name.normalize("NFC"), mime: n.mime, size, modified: Date.UTC(2026, 11, 30, 8), folder: isFolder };
+  return { id, name: n.name.normalize("NFC"), mime: n.mime, size, modified: MODIFIED, folder: isFolder };
 }
 
 export class PlaceholderSource implements Source {
@@ -241,18 +259,20 @@ export class PlaceholderSource implements Source {
 
   async fetchAudio(id: string, range: { start: number; end: number } | null): Promise<AudioChunk> {
     const n = nodes.get(id);
+    // Like Drive: the modification time in whole seconds.
+    const modified = Math.floor(MODIFIED / 1000) * 1000 + (replacedLater(id) ? 60_000 : 0);
     const data = n?.file ? fixture(n.file) : null;
     if (data) {
       const total = data.byteLength;
-      if (!range) return { status: 200, body: data, start: 0, end: total - 1, total, type: "audio/mpeg" };
+      if (!range) return { status: 200, body: data, start: 0, end: total - 1, total, type: "audio/mpeg", modified };
       const end = Math.min(range.end, total - 1);
-      return { status: 206, body: data.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/mpeg" };
+      return { status: 206, body: data.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/mpeg", modified };
     }
     if (!n || n.mime !== "audio/mpeg" || !n.seconds) throw Error("Unknown audio");
     const wav = placeholderWav(id, n.seconds, n.level ?? 0.4);
     const total = wav.byteLength;
-    if (!range) return { status: 200, body: wav, start: 0, end: total - 1, total, type: "audio/wav" };
+    if (!range) return { status: 200, body: wav, start: 0, end: total - 1, total, type: "audio/wav", modified };
     const end = Math.min(range.end, total - 1);
-    return { status: 206, body: wav.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/wav" };
+    return { status: 206, body: wav.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/wav", modified };
   }
 }

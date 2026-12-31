@@ -1,4 +1,5 @@
 import { entrySig, stemsSig } from "./catalog.ts";
+import { sha256 } from "./crypto.ts";
 import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, ClientStems, Session } from "./types.ts";
 
 // Role-filtered catalog for the client. Built field by field (never spread)
@@ -32,6 +33,7 @@ function stemsView(entry: CatEntry, stems: StemShares, admin: boolean): ClientSt
     duration: s.duration,
     tracks: s.tracks.map((t) => ({ id: t.id, label: t.label, group: t.group, size: t.size })),
     master: file(entry.files.find((f) => f.id === s.master)),
+    gen: sha256(`gen|${stemsSig(entry) ?? ""}`).slice(0, 16),
   };
   if (admin) {
     out.shared = stems.live.has(entry.id);

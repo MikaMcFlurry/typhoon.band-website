@@ -1,10 +1,23 @@
-import { entrySig, findEntry, hideStems, liveShares, loadCatalog, revokeAll, setShared, shareDocs, shareStems, stemsSig } from "@/lib/mixing/catalog";
+import { bindSourceFiles, entrySig, findEntry, hideStems, liveShares, loadCatalog, revokeAll, setShared, shareDocs, shareStems, stemsSig, type SourceRef } from "@/lib/mixing/catalog";
 import { isOpaqueId } from "@/lib/mixing/crypto";
 import { fail, json, readBody } from "@/lib/mixing/http";
-import { guard } from "@/lib/mixing/runtime";
+import { guard, type MixContext } from "@/lib/mixing/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+/**
+ * Bind the files to what the source sends right now (see catalog: source
+ * binding). A response when sharing must not go ahead, else null.
+ */
+async function bindOrFail(ctx: MixContext, files: SourceRef[]): Promise<Response | null> {
+  try {
+    if (await bindSourceFiles(ctx.store, ctx.source, files)) return null;
+    return fail(409, "Eine Datei wurde im Ordner ersetzt. Bitte Ordner neu einlesen, neu anhören und dann freigeben.");
+  } catch {
+    return fail(502, "Der Ordner ist gerade nicht erreichbar. Nichts wurde freigegeben.");
+  }
+}
 
 // Admin only: share or hide one version for the band, or hide everything.
 // { entryId, shared: true, rev } | { entryId, shared: false } | { revokeAll: true }
@@ -31,6 +44,8 @@ export async function POST(req: Request) {
         const loc = catalog ? findEntry(catalog, body.entryId) : null;
         if (!loc || !loc.entry.stems) return fail(404, "Nicht gefunden.");
         if (body.stemsRev !== stemsSig(loc.entry)) return fail(409, "Die Spuren haben sich inzwischen geändert. Bitte Seite neu laden und erneut prüfen.");
+        const bound = await bindOrFail(ctx, loc.entry.stems.tracks);
+        if (bound) return bound;
         if (!(await shareStems(ctx.store, loc.entry))) return fail(409, "Zuerst die Version selbst für die Band freigeben.");
       } else {
         // Hiding always works, also for versions that vanished from the source.
@@ -46,6 +61,8 @@ export async function POST(req: Request) {
         if (!loc.entry.main) return fail(400, "Diese Version hat keine Hördatei.");
         const sig = entrySig(loc.entry);
         if (body.rev !== sig) return fail(409, "Diese Version hat sich inzwischen geändert. Bitte Seite neu laden und erneut prüfen.");
+        const bound = await bindOrFail(ctx, loc.entry.files);
+        if (bound) return bound;
         await setShared(ctx.store, body.entryId, { sig });
       } else {
         await setShared(ctx.store, body.entryId, null);

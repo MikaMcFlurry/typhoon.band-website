@@ -111,7 +111,7 @@ if (phase === "phase1") {
   });
 
   await login(admin, "admin", ADMIN_PW);
-  await login(band, "band", BAND_PW, "Jonas Test");
+  await login(band, "band", BAND_PW, "Band Test");
 
   await check("admin import: all versions in admin view, all hidden", async () => {
     const sync = await admin.req("/api/mixing/admin/sync", { method: "POST", body: {} });
@@ -197,7 +197,7 @@ if (phase === "phase1") {
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: v01.entry.id, kind: "rating", value: 9 } })).status, 400);
     const fb = await json(await band.req(`/api/mixing/feedback?song=${songId}`));
     assert.equal(fb.notes.length, 1);
-    assert.equal(fb.notes[0].by, "Jonas Test");
+    assert.equal(fb.notes[0].by, "Band Test");
     assert.equal(fb.notes[0].status, undefined);
     assert.equal(fb.ratings[v01.entry.id].mine, 4);
   });
@@ -225,6 +225,52 @@ if (phase === "phase1") {
     assert.equal((await band.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=1024-2047" } })).status, 404);
     assert.equal((await band.req(`/api/mixing/info/${v01.entry.id}`)).status, 404);
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: v01.entry.id, kind: "rating", value: 2 } })).status, 404);
+  });
+
+  // The placeholder source serves the ids in this file as replaced in the
+  // folder after the import (same name and size, new Last-Modified).
+  const REPLACED = process.env.MIXING_E2E_REPLACED ?? "";
+  const { writeFileSync: writeReplaced } = await import("node:fs");
+  const replace = (ids) => writeReplaced(REPLACED, JSON.stringify(ids));
+
+  await check("a file replaced in the folder after the import is refused until read in again", async () => {
+    assert.ok(REPLACED, "MIXING_E2E_REPLACED not set (the server needs MIXING_PLACEHOLDER_REPLACED)");
+    // V01 was shared and listened to before, so its files are bound.
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true, rev: v01.entry.rev } })).status, 200);
+    const get = (c) => c.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=0-1023" } });
+    const before = await get(band);
+    assert.equal(before.status, 206);
+    const tag = before.headers.get("x-mix-file");
+    assert.match(tag ?? "", /^[0-9a-f]{16}$/, "file tag header");
+    await before.arrayBuffer();
+    replace(["ph-s1-v01-c"]);
+    try {
+      assert.equal((await get(band)).status, 409, "band");
+      assert.equal((await get(admin)).status, 409, "admin");
+      assert.equal((await band.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=4096-" } })).status, 409, "also later ranges");
+      // Sharing again binds nothing new: the replaced file blocks the share.
+      const again = await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true, rev: v01.entry.rev } });
+      assert.equal(again.status, 409, "share refused while a file is replaced");
+      assert.match((await again.json()).error ?? "", /ersetzt/);
+    } finally {
+      replace([]);
+    }
+    const after = await get(band);
+    assert.equal(after.status, 206, "the original file plays again");
+    assert.equal(after.headers.get("x-mix-file"), tag);
+    await after.arrayBuffer();
+    // V02: listened to by the admin, replaced, then shared -> refused.
+    const v02get = await admin.req(`/api/mixing/audio/${v02.entry.main.id}`, { headers: { range: "bytes=0-1023" } });
+    assert.equal(v02get.status, 206);
+    await v02get.arrayBuffer();
+    replace(["ph-s1-v02-m"]);
+    try {
+      assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true, rev: v02.entry.rev } })).status, 409);
+      assert.ok(!entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === v02.entry.id), "V02 stays hidden");
+    } finally {
+      replace([]);
+    }
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: false } })).status, 200);
   });
 
   await check("leave V02 shared for the restart check", async () => {
@@ -277,14 +323,38 @@ if (phase === "phase1") {
     }
     const note = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Mix-Vorschlag aus dem Spuren-Mixer: Bass +2 dB", cat: "Balance & Raum", mode: "stems" } });
     assert.equal(note.status, 201, "a mixer suggestion is a normal note");
+    const stemsNoteId = (await note.json()).id;
+    const bandSees = async () => (await json(await band.req(`/api/mixing/feedback?song=${songId}`))).notes.some((n) => n.id === stemsNoteId);
+    const adminSees = async () => (await json(await admin.req(`/api/mixing/feedback?song=${songId}`))).notes.some((n) => n.id === stemsNoteId);
+    assert.equal(await bandSees(), true, "band sees its note on the shared stems");
+
+    // A stem replaced in the folder: refused for everyone, also for a new stems share.
+    replace(["ph-sp-1"]);
+    try {
+      assert.equal((await stem(band)).status, 409, "band: replaced stem");
+      assert.equal((await stem(admin)).status, 409, "admin: replaced stem");
+      assert.equal((await stem(band, st.tracks[1].id)).status, 206, "the other stems are unchanged");
+      assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 409, "no new stems share over a replaced stem");
+    } finally {
+      replace([]);
+    }
+    assert.equal((await stem(band)).status, 206, "back as imported");
 
     // Hiding the stems: audio gone at once, the version stays.
     assert.equal((await share({ entryId: t3bId, stems: false })).status, 200);
     assert.equal((await stem(band)).status, 404);
     assert.equal((await stem(band, st.master.id)).status, 206);
+    // Notes on the stems go with them; the admin keeps seeing them.
+    assert.equal(await bandSees(), false, "stems note hidden with the stems");
+    assert.equal(await adminSees(), true, "admin still sees it");
+    const late = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Spuren-Notiz ohne Freigabe", mode: "stems" } });
+    assert.equal(late.status, 404, "no stems note while the stems are hidden");
+    const plain = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Notiz zur Version", pos: 3 } });
+    assert.equal(plain.status, 201, "notes on the version still work");
     // Hiding the version hides its stems; sharing it again does not bring them back.
     assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 200);
     assert.equal((await stem(band)).status, 206);
+    assert.equal(await bandSees(), true, "same stems shared again: the note is back");
     assert.equal((await share({ entryId: t3bId, shared: false })).status, 200);
     assert.equal((await stem(band)).status, 404);
     assert.equal((await share({ entryId: t3bId, shared: true, rev: t3b.entry.rev })).status, 200);

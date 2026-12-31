@@ -1,4 +1,4 @@
-import { findFile, isShared, isStemsShared, loadCatalog } from "@/lib/mixing/catalog";
+import { checkSourceFile, fileTag, findFile, isShared, isStemsShared, loadCatalog } from "@/lib/mixing/catalog";
 import { capRange, fail, parseRange, PRIVATE_HEADERS } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
 
@@ -51,8 +51,16 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
   } catch {
     return fail(502, "Audio gerade nicht erreichbar.");
   }
-  // A file replaced in the source since the import is not the approved one.
-  if (chunk.total !== size) {
+  // A file replaced in the source since the import is not the approved one,
+  // also when its size stayed the same (bound Last-Modified, see catalog).
+  let same: boolean;
+  try {
+    same = await checkSourceFile(ctx.store, loc.file, chunk);
+  } catch {
+    if (chunk.body instanceof ReadableStream) await chunk.body.cancel().catch(() => undefined);
+    return fail(503, "Gerade nicht erreichbar.");
+  }
+  if (!same) {
     if (chunk.body instanceof ReadableStream) await chunk.body.cancel().catch(() => undefined);
     return fail(409, "Datei hat sich geändert. Bitte neu einlesen.");
   }
@@ -67,6 +75,9 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       "Accept-Ranges": "bytes",
       "Content-Disposition": "inline",
       "Cross-Origin-Resource-Policy": "same-origin",
+      // Same on every chunk of one imported file: the multitrack player
+      // refuses to put chunks of two different imports together.
+      "X-Mix-File": fileTag(loc.file),
     },
   });
 }

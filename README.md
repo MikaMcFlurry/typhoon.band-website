@@ -217,6 +217,7 @@ MIXING_STORE_DIR                  # LOCAL ONLY: enables /mixing with file storag
 MIXING_SOURCE                     # LOCAL ONLY: placeholder (default) | drive
 MIXING_SETUP_TOKEN_SHA256         # LOCAL ONLY: digest of a local setup token
 MIXING_STEM_FIXTURES              # LOCAL ONLY: synthetic multitrack fixtures folder
+MIXING_PLACEHOLDER_REPLACED       # LOCAL TESTS ONLY: JSON list of placeholder ids served as replaced
 ```
 
 Production `/mixing` needs no new variables (see

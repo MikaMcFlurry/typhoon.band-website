@@ -15,14 +15,20 @@
 //   slice is measured, not assumed; a self-check compares assembled
 //   segments with one continuous decode and refuses to play on a mismatch.
 // - The stereo master (for A/B) is loaded only on request. It is aligned
-//   only when sample rate, length and encoder delay match the tracks and a
-//   cross-correlation with the track sum peaks at zero offset. Stems and
-//   master are separate groups; only one is ever audible (crossfade).
+//   only when sample rate, frame count and encoder delay match the tracks
+//   exactly and a normalised cross-correlation with the track sum peaks at
+//   (almost) zero offset at every measured place. Stems and master are
+//   separate groups; only one is ever audible: a switch fades one out, then
+//   the other in (switch.ts), never both at once.
+// - Every chunk of a track must come from the same imported file (header
+//   X-Mix-File). Before playing after a pause the server is asked again, so
+//   a withdrawn share stops the player also when everything is loaded.
 // - Nothing about the originals changes: fader, mute, solo and pan are a
 //   personal view of the listener.
 
 import { LoudnessMeter } from "@/lib/mixing/loudness";
 import { FRAME_SAMPLES, Mp3Scanner } from "@/lib/mixing/mp3";
+import { applyEnvelope, planSwitch, rampTo, type Groups } from "./switch";
 
 export const SEG_FRAMES = 96;
 const PRE_FRAMES = 8;
@@ -38,6 +44,28 @@ const DECODE_PARALLEL = 4;
 const SEAM_TOLERANCE = 2e-4;
 /** How far the master may lie off the tracks and still count as aligned. */
 const MAX_LAG = 2;
+/** Seconds for a full fade when switching between stems and master. */
+const FADE = 0.025;
+/** A segment that would start sooner than this is not started late. */
+const LATE = 0.02;
+/** After this long without an answer from the server, play asks first. */
+const VERIFY_MS = 15_000;
+
+const GONE = "Spuren nicht (mehr) verfügbar – eventuell wurde die Freigabe zurückgenommen. Seite neu laden.";
+const CHANGED = "Eine Spur hat sich geändert. Seite neu laden.";
+const MISFIT = "Die Spuren sind kürzer oder länger als angegeben. Bitte Mika Bescheid geben.";
+
+/** Let the page breathe during long computations (not throttled like timers). */
+function yieldTask(): Promise<void> {
+  return new Promise((resolve) => {
+    const c = new MessageChannel();
+    c.port1.onmessage = () => {
+      c.port1.close();
+      resolve();
+    };
+    c.port2.postMessage(0);
+  });
+}
 
 export type StemSpec = { id: string; label: string; size: number };
 export type TrackMix = { gainDb: number; mute: boolean; solo: boolean; pan: number };
@@ -93,7 +121,10 @@ type Graph = {
 };
 
 class Track {
-  readonly buf: Uint8Array;
+  /** The file's bytes; allocated with the first chunk (the master only on request). */
+  buf: Uint8Array | null = null;
+  /** X-Mix-File of the first answer: every later one must carry the same. */
+  tag: string | null = null;
   have = 0;
   inflight = false;
   done = false;
@@ -106,9 +137,7 @@ class Track {
   constructor(
     readonly spec: StemSpec,
     readonly isMaster: boolean,
-  ) {
-    this.buf = new Uint8Array(spec.size);
-  }
+  ) {}
   /** Timeline length in samples (once loaded). */
   get total() {
     return this.scan.frames * FRAME_SAMPLES - (this.m0 ?? 0);
@@ -121,6 +150,14 @@ class Track {
 }
 
 const dbToGain = (db: number) => Math.pow(10, db / 20);
+
+/** Schedule the A/B switch on the two group gains; returns the new envelopes. */
+function switchGroups(g: { stemsGroup: GainNode; masterGroup: GainNode }, cur: Groups | null, now: number, fade: number, view: View): Groups {
+  const next = planSwitch(now, fade, cur ?? { stems: [], master: [] }, view);
+  applyEnvelope(g.stemsGroup.gain, next.stems);
+  applyEnvelope(g.masterGroup.gain, next.master);
+  return next;
+}
 
 function decodeBytes(ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<AudioBuffer> {
   return new Promise((resolve, reject) => {
@@ -167,6 +204,12 @@ export class StemEngine {
   private loud: { stems: number; master: number } | null = null;
   private mix: Record<string, TrackMix> = {};
   private volumeDb = 0;
+  /** What is scheduled on the group and level gains of the live graph. */
+  private groupEnv: Groups = { stems: [{ t: 0, v: 1 }], master: [{ t: 0, v: 0 }] };
+  private levelEnv: Groups = { stems: [{ t: 0, v: 1 }], master: [{ t: 0, v: 1 }] };
+  /** When the server last confirmed access (performance.now()). */
+  private verifiedAt = -Infinity;
+  private verifying = false;
 
   /** Test hooks; only filled with `debug`. */
   readonly debugLog: { run: number; k: number; track: string; at: number; offset: number; t0: number; pos0: number }[] = [];
@@ -230,12 +273,16 @@ export class StemEngine {
   /** Call from a tap. */
   play() {
     if (!this.ctx || this.snap.phase === "error" || this.intend) return;
+    // Still inside the tap (iOS needs that for the audio context).
     void this.ctx.resume().catch(() => undefined);
     if (this.pausedAt >= this.totalSamples() - 1) this.pausedAt = 0;
     this.intend = true;
     this.waiting = true;
     this.timer ??= setInterval(this.pump, PUMP_MS);
-    this.pump();
+    // Long without a word from the server (all loaded, a long pause): ask
+    // first whether these stems may still be played.
+    if (performance.now() - this.verifiedAt > VERIFY_MS) void this.verify();
+    else this.pump();
     this.emit();
   }
 
@@ -308,7 +355,7 @@ export class StemEngine {
       this.waiting = true;
       this.pump();
     }
-    this.applyGroups(0.03);
+    this.applyGroups(FADE);
     this.emit();
   }
 
@@ -326,7 +373,7 @@ export class StemEngine {
       if (this.snap.master.state === "ready") void this.measure();
       else this.loadMaster();
     }
-    this.applyGroups(0.03);
+    this.applyGroups(FADE);
     this.emit();
   }
 
@@ -342,6 +389,7 @@ export class StemEngine {
     for (const t of this.all()) {
       t.segs.clear();
       t.pending.clear();
+      t.buf = null;
     }
     this.listeners.clear();
   }
@@ -427,6 +475,7 @@ export class StemEngine {
     t.inflight = true;
     const start = t.have;
     const end = Math.min(t.spec.size, start + (this.opts.chunk ?? 1 << 20)) - 1;
+    let status = 0;
     try {
       const res = await fetch(this.opts.url(t.spec.id), {
         headers: { Range: `bytes=${start}-${end}` },
@@ -434,33 +483,52 @@ export class StemEngine {
         cache: "no-store",
         signal: this.abort.signal,
       });
-      if (res.status === 404 || res.status === 401) throw new Fatal("Spuren nicht (mehr) verfügbar – eventuell wurde die Freigabe zurückgenommen. Seite neu laden.");
-      if (res.status === 409) throw new Fatal("Eine Spur hat sich geändert. Seite neu laden.");
+      status = res.status;
+      this.checkAnswer(t, res);
       if (res.status !== 206) throw Error("status " + res.status);
       const cr = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
       if (!cr || Number(cr[1]) !== start || Number(cr[3]) !== t.spec.size) throw new Fatal("Unerwartete Antwort beim Laden der Spuren. Seite neu laden.");
       const data = new Uint8Array(await res.arrayBuffer());
       if (!data.length || data.length !== Number(cr[2]) - start + 1 || start + data.length > t.spec.size) throw Error("short");
+      if (this.destroyed) return;
+      t.buf ??= new Uint8Array(t.spec.size);
       t.buf.set(data, start);
       t.have = start + data.length;
       t.fails = 0;
+      this.verifiedAt = performance.now();
     } catch (e) {
       t.inflight = false;
       if (this.destroyed || this.abort.signal.aborted) return;
+      // The master is only the comparison: when it fails, the tracks play on.
+      // A lost session (401) still ends everything.
+      if (t.isMaster && status !== 401) {
+        if (e instanceof Fatal) {
+          this.masterUnusable(status === 404 ? "nicht mehr verfügbar" : e.message === CHANGED ? "wurde inzwischen ersetzt" : "unerwartete Antwort vom Server");
+          // Ask about the tracks too, so a withdrawn release stops them now.
+          void this.verify();
+          return;
+        }
+        if (++t.fails > 4) return this.masterUnusable("ließ sich wegen Netzwerkfehlern nicht laden");
+        setTimeout(() => this.pumpDownloads(), 800 * 2 ** t.fails);
+        return;
+      }
       if (e instanceof Fatal) return this.fail(e.message);
       if (++t.fails > 4) return this.fail("Netzwerkfehler beim Laden der Spuren. Später erneut versuchen.");
       setTimeout(() => this.pumpDownloads(), 800 * 2 ** t.fails);
       return;
     }
     t.inflight = false;
-    if (this.destroyed) return;
+    if (this.destroyed || !t.buf) return;
     const final = t.have === t.spec.size;
     t.scan.scan(t.buf, t.have, final);
     const label = t.isMaster ? "Master" : `Spur „${t.spec.label}“`;
-    if (t.scan.error) return this.fail(`${label}: ${t.scan.error}`);
+    if (t.scan.error) {
+      if (t.isMaster) return this.masterUnusable("Datei lässt sich nicht lesen");
+      return this.fail(`${label}: ${t.scan.error}`);
+    }
     if (t.scan.sampleRate && t.scan.sampleRate !== this.sr) {
       if (t.isMaster) return this.masterUnusable(`andere Abtastrate (${t.scan.sampleRate} Hz)`);
-      return this.fail(`${label} hat ${t.scan.sampleRate} Hz statt ${this.sr} Hz laut Spuren.json.`);
+      return this.fail(`${label} hat ${t.scan.sampleRate} Hz statt der angegebenen ${this.sr} Hz. Bitte Mika Bescheid geben.`);
     }
     if (final) t.done = true;
     if (!this.checkEarly()) return;
@@ -470,19 +538,61 @@ export class StemEngine {
     void this.progress();
   }
 
-  /** Length checks from the info frames, before everything is loaded. */
+  /**
+   * Refuse an answer that is not (or no longer) this track: access gone,
+   * file replaced, or a chunk of another import than the ones before.
+   */
+  private checkAnswer(t: Track, res: Response) {
+    if (res.status === 404 || res.status === 401) throw new Fatal(GONE);
+    if (res.status === 409) throw new Fatal(CHANGED);
+    if (res.status !== 206) return;
+    const tag = res.headers.get("x-mix-file") ?? "";
+    if (t.tag === null) t.tag = tag;
+    else if (t.tag !== tag) throw new Fatal(CHANGED);
+  }
+
+  /** Ask the server whether these stems may still be played (one byte). */
+  private async verify() {
+    if (this.verifying || this.destroyed) return;
+    this.verifying = true;
+    const t = this.stems[0];
+    try {
+      const res = await fetch(this.opts.url(t.spec.id), {
+        headers: { Range: "bytes=0-0" },
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: this.abort.signal,
+      });
+      await res.arrayBuffer().catch(() => undefined);
+      this.checkAnswer(t, res);
+      if (res.status === 206) this.verifiedAt = performance.now();
+    } catch (e) {
+      this.verifying = false;
+      if (e instanceof Fatal) return this.fail(e.message);
+      // Network trouble: what is loaded may play; the next play asks again.
+    }
+    this.verifying = false;
+    if (!this.destroyed && this.snap.phase !== "error" && this.intend) this.pump();
+  }
+
+  /** Checks as soon as the first frames or the info frames are there. */
   private checkEarly() {
+    // Every track must be encoded with the same delay, or they cannot line up.
+    if (this.stems.every((t) => t.scan.sampleRate > 0) && new Set(this.stems.map((t) => t.scan.info?.delay ?? null)).size > 1) {
+      this.fail("Die Spuren sind unterschiedlich kodiert (Encoder-Versatz). Bitte Mika Bescheid geben.");
+      return false;
+    }
     const counts = this.stems.map((t) => t.scan.info?.frames ?? null);
     if (counts.every((c) => c !== null)) {
       const min = Math.min(...(counts as number[]));
       const max = Math.max(...(counts as number[]));
-      if (max - min > 1) {
+      if (max !== min) {
         this.fail("Die Spuren sind unterschiedlich lang – nicht zeitgleich exportiert. Bitte Mika Bescheid geben.");
         return false;
       }
       const sec = (min * FRAME_SAMPLES) / this.sr;
       if (Math.abs(sec - this.opts.duration) > 0.3) {
-        this.fail("Die Spuren passen nicht zur Dauer laut Spuren.json.");
+        this.fail(MISFIT);
         return false;
       }
     }
@@ -502,7 +612,7 @@ export class StemEngine {
     this.switchWhenReady = false;
     if (this.view === "master") {
       this.view = "stems";
-      this.applyGroups(0.03);
+      this.applyGroups(FADE);
     }
     if (this.leveled) this.setLeveled(false);
     this.emit();
@@ -516,10 +626,11 @@ export class StemEngine {
     this.progressBusy = true;
     try {
       if (!this.calibrated && this.stems.every((t) => t.canDecode(1) || (t.done && t.canDecode(0)))) {
+        if (new Set(this.stems.map((t) => t.scan.info?.delay ?? null)).size > 1) throw new Fatal("Die Spuren sind unterschiedlich kodiert (Encoder-Versatz). Bitte Mika Bescheid geben.");
         for (const t of this.stems) await this.selfCheck(t);
         // Every track must lose the same samples in the decoder, or their
         // timelines would not line up.
-        if (new Set(this.stems.map((t) => t.m0)).size > 1) throw new Fatal("Die Spuren lassen sich nicht sample-genau ausrichten.");
+        if (new Set(this.stems.map((t) => t.m0)).size > 1) throw new Fatal("Die Spuren lassen sich nicht sample-genau ausrichten. Bitte Mika Bescheid geben.");
         this.calibrated = true;
         // Mono tracks are known now (panner compensation).
         this.applyMix();
@@ -578,13 +689,13 @@ export class StemEngine {
   /** All tracks loaded: lengths, encoder delay and a seam in the middle. */
   private async finalize() {
     const frames = this.stems.map((t) => t.scan.frames);
-    if (Math.max(...frames) - Math.min(...frames) > 1) throw new Fatal("Die Spuren sind unterschiedlich lang – nicht zeitgleich exportiert.");
+    if (new Set(frames).size > 1) throw new Fatal("Die Spuren sind unterschiedlich lang – nicht zeitgleich exportiert.");
     const delays = this.stems.map((t) => t.scan.info?.delay ?? null);
     if (new Set(delays).size > 1) throw new Fatal("Die Spuren sind unterschiedlich kodiert (Encoder-Versatz). Bitte Mika Bescheid geben.");
     const info = this.stems[0].scan.info;
     let samples = this.stems[0].scan.frames * FRAME_SAMPLES;
     if (info?.delay != null && info.padding != null) samples -= info.delay + info.padding;
-    if (Math.abs(samples / this.sr - this.opts.duration) > 0.25) throw new Fatal("Die Spuren passen nicht zur Dauer laut Spuren.json.");
+    if (Math.abs(samples / this.sr - this.opts.duration) > 0.25) throw new Fatal(MISFIT);
     // A seam in the middle of the song, on the first track.
     const t = this.stems[0];
     const segs = Math.ceil(t.total / SEG);
@@ -617,7 +728,7 @@ export class StemEngine {
     this.snap = { ...this.snap, master: { ...this.snap.master, state: "checking" } };
     this.emit();
     const ref = this.stems[0];
-    if (Math.abs(m.scan.frames - ref.scan.frames) > 1) return this.masterUnusable("andere Länge als die Spuren");
+    if (m.scan.frames !== ref.scan.frames) return this.masterUnusable("andere Länge als die Spuren");
     if ((m.scan.info?.delay ?? null) !== (ref.scan.info?.delay ?? null)) return this.masterUnusable("anders kodiert, Zeitversatz möglich");
     try {
       await this.selfCheck(m);
@@ -627,7 +738,7 @@ export class StemEngine {
     if (m.m0 !== ref.m0) return this.masterUnusable("lässt sich nicht sample-genau ausrichten");
     const lag = await this.masterLag();
     if (lag === null) return this.masterUnusable("passt nicht eindeutig zu diesen Spuren");
-    if (Math.abs(lag) > MAX_LAG) return this.masterUnusable(`liegt ${((Math.abs(lag) / this.sr) * 1000).toFixed(1)} ms versetzt zu den Spuren`);
+    if (Math.abs(lag) > MAX_LAG) return this.masterUnusable(`liegt ${((Math.abs(lag) / this.sr) * 1000).toFixed(1).replace(".", ",")} ms versetzt zu den Spuren`);
     this.snap = { ...this.snap, master: { ...this.snap.master, state: "ready", reason: null } };
     this.wantMasterLoad = false;
     this.emit();
@@ -636,8 +747,9 @@ export class StemEngine {
   }
 
   /**
-   * Offset (samples) of the master against the track sum, from a normalised
-   * cross-correlation at three places; null when no clear match is found.
+   * Offset (samples) of the master against the track sum: at three places
+   * the lag with the highest normalised cross-correlation. Null when a place
+   * has no clear match or the places disagree.
    */
   private async masterLag(): Promise<number | null> {
     const total = this.totalSamples();
@@ -651,10 +763,15 @@ export class StemEngine {
       const mas = await this.mono([this.master!], at - L, W + 2 * L);
       let ea = 0;
       for (let i = 0; i < W; i++) ea += sum[L + i] * sum[L + i];
+      if (ea <= 1e-9) continue; // silence says nothing
       let best = -Infinity;
       let bestLag = 0;
-      let eb = 0;
       for (let lag = -L; lag <= L; lag++) {
+        // About 2049 × 8192 multiplications per place: keep the page responsive.
+        if ((lag + L) % 128 === 127) {
+          await yieldTask();
+          if (this.destroyed) return null;
+        }
         let acc = 0;
         let e = 0;
         for (let i = 0; i < W; i++) {
@@ -662,17 +779,20 @@ export class StemEngine {
           acc += sum[L + i] * v;
           e += v * v;
         }
-        if (acc > best) {
-          best = acc;
+        if (e <= 1e-9) continue;
+        const r = acc / Math.sqrt(ea * e);
+        if (r > best) {
+          best = r;
           bestLag = lag;
-          eb = e;
         }
       }
-      if (ea <= 1e-9 || eb <= 1e-9) continue; // silence says nothing
-      if (best / Math.sqrt(ea * eb) < 0.5) return null;
+      if (best === -Infinity) continue;
+      if (best < 0.5) return null;
       lags.push(bestLag);
     }
     if (!lags.length) return null;
+    // Every informative place must point to the same offset.
+    if (Math.max(...lags) - Math.min(...lags) > MAX_LAG) return null;
     lags.sort((a, b) => a - b);
     return lags[Math.floor(lags.length / 2)];
   }
@@ -744,7 +864,7 @@ export class StemEngine {
     } catch {
       this.snap = { ...this.snap, loudness: { state: "error", progress: 0, stems: null, master: null } };
     }
-    this.applyGroups(0.05);
+    this.applyGroups(FADE);
     this.emit();
   }
 
@@ -762,6 +882,7 @@ export class StemEngine {
   }
 
   private decodeRange(t: Track, startF: number, endF: number) {
+    if (!t.buf) return Promise.reject(Error("gone"));
     const bytes = t.buf.slice(t.scan.byteAt(startF), t.scan.byteAt(endF));
     return this.withDecodeSlot(() => decodeBytes(this.decoder!, bytes.buffer));
   }
@@ -850,7 +971,8 @@ export class StemEngine {
     const anySolo = this.stems.some((t) => this.mix[t.spec.id]?.solo);
     for (const t of this.stems) {
       const m = this.mix[t.spec.id];
-      const off = m?.mute || (anySolo && !m?.solo);
+      // With any solo, exactly the solo tracks play (solo wins over mute).
+      const off = anySolo ? !m?.solo : !!m?.mute;
       // A mono track through a stereo panner gets −3 dB per side at the
       // centre; √2 brings it back to how it plays without a panner.
       const mono = t.scan.channels === 1 && graph.pans.has(t) ? Math.SQRT2 : 1;
@@ -861,21 +983,16 @@ export class StemEngine {
     set(graph.out.gain, dbToGain(this.volumeDb));
   }
 
-  private applyGroups(ramp: number, graph = this.graph, view = this.view) {
+  /**
+   * Group and level gains. Only one group is ever audible: switching fades
+   * the audible one out and only then the other in (switch.ts), also when
+   * the listener switches back in the middle of it. `fade` 0: at once.
+   */
+  private applyGroups(fade: number, graph = this.graph, view = this.view) {
     if (!graph) return;
     const now = graph.ctx.currentTime;
-    const ramp1 = (p: AudioParam, v: number) => {
-      p.cancelScheduledValues(now);
-      if (ramp > 0) {
-        p.setValueAtTime(p.value, now);
-        p.linearRampToValueAtTime(v, now + ramp);
-      } else {
-        p.value = v;
-      }
-    };
-    // Exactly one group is audible; the other is at 0 after the ramp.
-    ramp1(graph.stemsGroup.gain, view === "stems" ? 1 : 0);
-    ramp1(graph.masterGroup.gain, view === "master" ? 1 : 0);
+    const live = graph === this.graph;
+    const groups = switchGroups(graph, live ? this.groupEnv : null, now, live ? fade : 0, view);
     // Levelled: only the louder side is turned down.
     let s = 1;
     let m = 1;
@@ -884,8 +1001,16 @@ export class StemEngine {
       if (d > 0) m = dbToGain(-d);
       else s = dbToGain(d);
     }
-    ramp1(graph.stemsLevel.gain, s);
-    ramp1(graph.masterLevel.gain, m);
+    const levels: Groups = {
+      stems: rampTo(live ? this.levelEnv.stems : [], now, live ? fade : 0, s),
+      master: rampTo(live ? this.levelEnv.master : [], now, live ? fade : 0, m),
+    };
+    applyEnvelope(graph.stemsLevel.gain, levels.stems);
+    applyEnvelope(graph.masterLevel.gain, levels.master);
+    if (live) {
+      this.groupEnv = groups;
+      this.levelEnv = levels;
+    }
   }
 
   private masterArmed() {
@@ -905,8 +1030,10 @@ export class StemEngine {
   private segReady(k: number) {
     if (k >= this.segCount()) return true;
     if (!this.stems.every((t) => t.segs.has(k))) return false;
-    // While the master is what is heard, it must not drop out.
-    if (this.view === "master" && this.masterArmed() && !this.master!.segs.has(k)) return false;
+    // While the master is what is heard, it must not drop out (where it has
+    // the segment at all).
+    const m = this.master;
+    if (this.view === "master" && this.masterArmed() && m && m.canDecode(k) && !m.segs.has(k)) return false;
     return true;
   }
 
@@ -915,19 +1042,25 @@ export class StemEngine {
     const tracks = this.masterArmed() ? this.all() : this.stems;
     for (const t of tracks) {
       if (!t.segs.has(k) && !t.pending.has(k) && t.canDecode(k)) {
-        this.ensureSeg(t, k).catch((e) => this.fail(e instanceof Fatal ? e.message : "Die Spuren lassen sich in diesem Browser nicht dekodieren."));
+        this.ensureSeg(t, k).catch((e) => {
+          if (this.destroyed) return;
+          // A master that will not decode is only left out of the comparison.
+          if (t.isMaster) return this.masterUnusable("lässt sich hier nicht dekodieren");
+          this.fail(e instanceof Fatal ? e.message : "Die Spuren lassen sich in diesem Browser nicht dekodieren.");
+        });
       }
     }
   }
 
   private pump = () => {
-    if (!this.intend || !this.ctx || this.destroyed || !this.calibrated) return;
+    if (!this.intend || !this.ctx || this.destroyed || !this.calibrated || this.verifying) return;
     const now = this.ctx.currentTime;
     const cur = this.curSample();
     const curSeg = Math.floor(cur / SEG);
     for (let k = curSeg; k <= curSeg + 2; k++) this.request(k);
-    // Keep only what is around the play position (also after a jump back).
-    for (const t of this.all()) for (const k of t.segs.keys()) if (k < curSeg - 1 || k > curSeg + 3) t.segs.delete(k);
+    // Keep only what is needed around the play position (also after a jump
+    // back); started buffers stay alive through their source nodes.
+    for (const t of this.all()) for (const k of t.segs.keys()) if (k < curSeg || k > curSeg + 2) t.segs.delete(k);
 
     if (this.waiting) {
       const k = Math.floor(this.pausedAt / SEG);
@@ -938,6 +1071,9 @@ export class StemEngine {
     }
     while (this.nextSeg < this.segCount() && this.whenOf(this.nextSeg) < now + AHEAD) {
       if (!this.segReady(this.nextSeg)) break;
+      // Too late to join seamlessly (the page was busy): rather restart at
+      // the exact position than start late, out of step with the clock.
+      if (this.whenOfSample(Math.max(this.nextSeg * SEG, this.pos0)) < now + LATE) return this.underrun();
       this.scheduleSeg(this.nextSeg);
       this.nextSeg++;
     }
@@ -946,13 +1082,16 @@ export class StemEngine {
       return;
     }
     // Underrun: the scheduled audio is about to end and the next is missing.
-    if (!this.segReady(this.nextSeg) && now >= this.whenOf(this.nextSeg) - 0.03) {
-      this.pausedAt = Math.max(this.pos0, this.nextSeg * SEG);
-      this.stopSources();
-      this.waiting = true;
-      this.emit();
-    }
+    if (!this.segReady(this.nextSeg) && now >= this.whenOf(this.nextSeg) - 0.03) this.underrun();
   };
+
+  /** Stop where playback is right now and wait: nothing skipped or repeated. */
+  private underrun() {
+    this.pausedAt = this.curSample();
+    this.stopSources();
+    this.waiting = true;
+    this.emit();
+  }
 
   private whenOf(k: number) {
     return this.whenOfSample(k * SEG);
@@ -1067,6 +1206,36 @@ export class StemEngine {
         this.startSource(graph, t, buf, k, start, at, false);
       }
     }
+    const res = await off.startRendering();
+    return [res.getChannelData(0), res.getChannelData(1)];
+  }
+
+  /**
+   * Render the two group gains through the same switching code as live
+   * playback, offline, with the switches (`at` seconds, target view)
+   * happening while it renders. Channel 0: stems group, 1: master group.
+   * Null where the browser cannot suspend an offline render.
+   */
+  async debugSwitchRender(switches: { at: number; view: View }[], seconds: number): Promise<Float32Array[] | null> {
+    if (!this.opts.debug) throw Error("debug off");
+    const off = new OfflineAudioContext(2, Math.ceil(seconds * this.sr), this.sr);
+    if (typeof off.suspend !== "function" || typeof off.createConstantSource !== "function") return null;
+    const g = { stemsGroup: off.createGain(), masterGroup: off.createGain() };
+    const merge = off.createChannelMerger(2);
+    const one = off.createConstantSource();
+    one.connect(g.stemsGroup);
+    one.connect(g.masterGroup);
+    g.stemsGroup.connect(merge, 0, 0);
+    g.masterGroup.connect(merge, 0, 1);
+    merge.connect(off.destination);
+    let env = switchGroups(g, null, 0, 0, "stems");
+    for (const s of switches) {
+      void off.suspend(s.at).then(() => {
+        env = switchGroups(g, env, off.currentTime, FADE, s.view);
+        void off.resume();
+      });
+    }
+    one.start(0);
     const res = await off.startRendering();
     return [res.getChannelData(0), res.getChannelData(1)];
   }

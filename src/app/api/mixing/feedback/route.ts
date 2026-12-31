@@ -1,4 +1,4 @@
-import { findEntry, isShared, liveShares, loadCatalog, shareDocs } from "@/lib/mixing/catalog";
+import { findEntry, isShared, isStemsShared, liveShares, loadCatalog, shareDocs, stemsSig } from "@/lib/mixing/catalog";
 import { isOpaqueId } from "@/lib/mixing/crypto";
 import { addNote, addRating, cleanNoteInput, loadSongEvents, viewNotes, viewRatings } from "@/lib/mixing/feedback";
 import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
@@ -20,15 +20,21 @@ export async function GET(req: Request) {
     const catalog = await loadCatalog(ctx.store);
     const song = catalog?.songs.find((s) => s.id === songId);
     if (!song) return fail(404, "Nicht gefunden.");
-    const ids = new Set(song.takes.flatMap((t) => t.entries.map((e) => e.id)));
-    let visible = (id: string) => ids.has(id);
+    const byId = new Map(song.takes.flatMap((t) => t.entries.map((e) => [e.id, e] as const)));
+    let visible = (id: string) => byId.has(id);
+    let stemsVisible: (id: string, rev: string | undefined) => boolean = () => true;
     if (session.role !== "admin") {
-      const { live } = liveShares(catalog, await shareDocs(ctx.store));
-      if (![...ids].some((id) => live.has(id))) return fail(404, "Nicht gefunden.");
-      visible = (id: string) => ids.has(id) && live.has(id);
+      const { live, stems } = liveShares(catalog, await shareDocs(ctx.store));
+      if (![...byId.keys()].some((id) => live.has(id))) return fail(404, "Nicht gefunden.");
+      visible = (id: string) => byId.has(id) && live.has(id);
+      // Notes on the stems: only while exactly those stems are shared.
+      stemsVisible = (id: string, rev: string | undefined) => {
+        const entry = byId.get(id);
+        return !!entry && !!rev && stems.has(id) && stemsSig(entry) === rev;
+      };
     }
     const events = await loadSongEvents(ctx.store, songId);
-    return json({ notes: viewNotes(events, session, visible), ratings: viewRatings(events, session, visible) });
+    return json({ notes: viewNotes(events, session, visible, stemsVisible), ratings: viewRatings(events, session, visible) });
   } catch {
     return fail(503, "Feedback gerade nicht erreichbar.");
   }
@@ -49,7 +55,15 @@ export async function POST(req: Request) {
     if (body.kind === "note") {
       const input = cleanNoteInput(body);
       if (typeof input === "string") return fail(400, input);
-      const ev = await addNote(ctx.store, session, loc.song.id, loc.entry.id, input);
+      // A note on the stems needs stems the writer may hear right now; it
+      // keeps their fingerprint (who may read it later depends on it).
+      let stemsRev: string | undefined;
+      if (input.mode === "stems") {
+        const rev = stemsSig(loc.entry);
+        if (!rev || (session.role !== "admin" && !(await isStemsShared(ctx.store, loc.entry)))) return fail(404, "Nicht gefunden.");
+        stemsRev = rev;
+      }
+      const ev = await addNote(ctx.store, session, loc.song.id, loc.entry.id, input, stemsRev);
       return json({ ok: true, id: ev.id }, 201);
     }
     if (body.kind === "rating") {
