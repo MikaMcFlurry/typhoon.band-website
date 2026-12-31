@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
-import { fmtClock, fmtDate, getJson, send } from "./api";
+import { fmtClock, fmtDate, getJson, send, timeoutSignal } from "./api";
 import StemPanel from "./stems/StemPanel";
 import { preloadEngine, useStems } from "./stems/useStems";
 
@@ -17,6 +17,9 @@ export type PlayerFocus = { songId: string; entryId: string; pos: number | null 
 const STEREO_CHECK_MS = 12_000;
 const CHECK_TIMEOUT_MS = 8_000;
 const STEREO_OFFLINE_MS = 90_000;
+const OFFLINE_MSG = "Keine Verbindung – Wiedergabe angehalten.";
+const GONE_MSG = "Diese Fassung ist nicht mehr freigegeben.";
+const CHANGED_MSG = "Diese Fassung wurde geändert oder neu freigegeben – Wiedergabe angehalten.";
 
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
@@ -200,15 +203,18 @@ export default function SongPanel({
 
   // A band member's stereo playback asks the server itself, independent of
   // the catalog reads and also in a hidden tab, where a fully buffered file
-  // would otherwise play on: every 12 s it asks for the first byte of the
-  // file (8 s time limit). A withdrawn or changed file, or another import of
-  // it, stops the player at once; without any answer for 90 s it pauses.
+  // would otherwise play on: at every start and then every 12 s it asks for
+  // the first byte of the file (8 s time limit). The answer names the
+  // version's release (X-Mix-Entry-Gen); any other value than the one the
+  // file was loaded under (new import, hide and re-share), or a refusal,
+  // stops the player and empties it. The last confirmed answer is kept per
+  // loaded source across pauses: without any answer for 90 s it pauses, and
+  // a new start after that needs an answer within the time limit.
+  const stereoOk = useRef<{ key: string | null; at: number }>({ key: null, at: 0 });
   useEffect(() => {
     if (admin || stemsOn || !playing || !fileId) return;
     let over = false;
     let busy = false;
-    let lastOk = Date.now();
-    let tag: string | null = null;
     const halt = (msg: string, drop: boolean) => {
       over = true;
       audioRef.current?.pause();
@@ -217,35 +223,38 @@ export default function SongPanel({
       setAudioError(msg);
     };
     const check = async () => {
-      if (busy || over) return;
+      const held = loaded.current;
+      if (busy || over || !held || !held.startsWith(`${fileId}#`)) return;
+      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now() };
       busy = true;
       try {
         const res = await fetch(`/api/mixing/audio/${fileId}`, {
           headers: { Range: "bytes=0-0" },
           credentials: "same-origin",
           cache: "no-store",
-          signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+          signal: timeoutSignal(CHECK_TIMEOUT_MS),
         });
         await res.body?.cancel().catch(() => undefined);
-        if (over) return;
+        if (over || loaded.current !== held) return;
         if (res.ok) {
-          const t = res.headers.get("X-Mix-File");
-          if (tag && t && t !== tag) return halt("Diese Fassung wurde neu eingelesen. Bitte neu starten.", true);
-          tag = t ?? tag;
-          lastOk = Date.now();
+          if (res.headers.get("X-Mix-Entry-Gen") !== held.slice(fileId.length + 1)) return halt(CHANGED_MSG, true);
+          stereoOk.current = { key: held, at: Date.now() };
+          setAudioError((e) => (e === OFFLINE_MSG ? null : e));
         } else if (res.status === 401) {
           halt("Abgemeldet.", true);
           window.dispatchEvent(new Event("mix:signed-out"));
+          return;
         } else if (res.status === 404 || res.status === 403 || res.status === 409 || res.status === 410) {
-          return halt("Diese Fassung ist nicht mehr freigegeben oder wurde geändert.", true);
+          return halt(GONE_MSG, true);
         }
       } catch {
         // No answer: counts as none (time limit below).
       } finally {
         busy = false;
       }
-      if (!over && Date.now() - lastOk > STEREO_OFFLINE_MS) halt("Keine Verbindung – Wiedergabe angehalten.", false);
+      if (!over && stereoOk.current.key === held && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) halt(OFFLINE_MSG, false);
     };
+    void check();
     const id = setInterval(() => void check(), STEREO_CHECK_MS);
     return () => {
       over = true;

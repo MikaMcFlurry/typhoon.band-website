@@ -294,11 +294,13 @@ await check("a version withdrawn while the band plays it: stops, never plays on 
   assert(status === 404, "V02 audio refused: " + status);
 });
 
-await check("stereo in a hidden tab: a withdrawal stops it without any catalog read", async () => {
-  if (canSkipAudio) return;
+// The band plays V02 in stereo, the tab counts as hidden (no catalog reads),
+// then Mika changes the share: the player must stop on its own check.
+async function hiddenStereoStop(change, text) {
   const panel = song(ap, "01");
   await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
-  await panel.getByRole("button", { name: "Für Band freigeben" }).click();
+  const shareBtn = panel.getByRole("button", { name: "Für Band freigeben" });
+  if (await shareBtn.count()) await shareBtn.click();
   await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
   const bPanel = song(bp, "01");
   await bp.reload();
@@ -318,20 +320,37 @@ await check("stereo in a hidden tab: a withdrawal stops it without any catalog r
   };
   bp.on("request", onReq);
   try {
-    await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
-    await panel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+    await change(panel);
     await bp.waitForFunction(() => {
       const a = document.querySelector(".mx-song[data-open] audio");
       return !!a && a.paused && !a.getAttribute("src");
     }, null, { timeout: 20000 });
     assert(catalogReads === 0, "stopped by its own check, not a catalog read: " + catalogReads);
-    await bPanel.getByText("nicht mehr freigegeben", { exact: false }).first().waitFor({ timeout: 2000 });
+    await bPanel.getByText(text, { exact: false }).first().waitFor({ timeout: 2000 });
   } finally {
     bp.off("request", onReq);
     await bp.evaluate(() => delete document.visibilityState);
   }
   await bp.reload();
-});
+}
+const withdraw = async (panel) => {
+  await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+  await panel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+};
+if (canSkipAudio) {
+  results.push(`skip stereo in a hidden tab (re-share, withdrawal) — this ${ENGINE} build plays no audio; covered by Chromium`);
+} else {
+  // Hidden and shared again in between: the file id stays the same and the
+  // server answers 206, but under another release.
+  await check("stereo in a hidden tab: a hide and re-share stops it at its next own check", () =>
+    hiddenStereoStop(async (panel) => {
+      await withdraw(panel);
+      await panel.getByRole("button", { name: "Für Band freigeben" }).click();
+      await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
+    }, "neu freigegeben"),
+  );
+  await check("stereo in a hidden tab: a withdrawal stops it without any catalog read", () => hiddenStereoStop(withdraw, "nicht mehr freigegeben"));
+}
 
 // ── Multitrack player: synthetic stems of the placeholder candidate T3-B ──
 // (the server runs with MIXING_STEM_FIXTURES; placeholder mode exposes the

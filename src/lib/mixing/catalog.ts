@@ -218,8 +218,14 @@ const validStemsDoc = (doc: StemsShareDoc | null | undefined, entryDoc: ShareDoc
 
 /** Is the entry shared right now, with exactly its current contents? */
 export async function isShared(store: Store, entry: CatEntry): Promise<boolean> {
-  if (!isOpaqueId(entry.id)) return false;
-  return validEntryDoc(await getJSON<ShareDoc>(store, shareKey(entry.id)), entry);
+  return (await shareTime(store, entry)) !== null;
+}
+
+/** When the entry was shared with exactly its current contents (read fresh), or null. */
+export async function shareTime(store: Store, entry: CatEntry): Promise<number | null> {
+  if (!isOpaqueId(entry.id)) return null;
+  const doc = await getJSON<ShareDoc>(store, shareKey(entry.id));
+  return validEntryDoc(doc, entry) ? doc.at : null;
 }
 
 /** Are the entry and its current stems shared right now? (read fresh) */

@@ -271,12 +271,18 @@ sessions and notes, are never read.
   them that no listed version has any more is dropped, so switching back (or choosing
   that version again later) loads it fresh.
 - For a band member the stereo player also asks the server itself while it plays,
-  independent of the catalog reads and also in a hidden tab: every 12 seconds it asks
-  for the first byte of the file (8 seconds time limit). A refusal (`404`, `409`) or
-  another import of the file (`X-Mix-File` changes) stops it and empties the audio
-  element; without any answer for 90 seconds it pauses and says why. A catalog read
-  without an answer gives up after 15 seconds, so one hanging read never blocks the
-  next ones.
+  independent of the catalog reads and also in a hidden tab: at every start and then
+  every 12 seconds it asks for the first byte of the file (8 seconds time limit). Every
+  answer for a file of a version names the version's release (`X-Mix-Entry-Gen`: the
+  same opaque value as the catalog's `gen`, from the version's files and, for a band
+  member, the time of its share). Any other value than the one the file was loaded
+  under (a new import, or a hide and re-share in between, also before the first
+  check), or a refusal (`404`, `409`), stops the player and empties the audio element.
+  The time of the last confirmed answer is kept per loaded file across pauses: without
+  any answer for 90 seconds it pauses and says why, and a start after that plays on
+  only with an answer within the 8 second limit. A catalog read without a complete
+  answer gives up after 15 seconds (an answer cut off counts as none, the page keeps
+  what it shows), so one hanging read never blocks the next ones.
 - Notes are bound to the release they were read for: a band member sees a version's
   notes and markers only while the version still has the release (stereo `gen` and
   tracks `stems.gen`) it had when the notes were asked for. After a new import or new
@@ -291,9 +297,9 @@ sessions and notes, are never read.
   | Multitrack player, paused or loaded in the background | at the next play or jump (needs a yes ≤ 15 s old) |
   | Stereo player, file not fully buffered | at the next range request |
   | Stereo player (band), file fully buffered, playing | at its next own check, at most about 12 s + answer time, also in a hidden tab |
-  | Stereo player, paused, page visible | at the next catalog read, at most 45 s (and at the next play request) |
+  | Stereo player (band), paused | at the next start (it asks at once), or at the next catalog read while the page is visible (at most 45 s) |
   | Notes and markers of a withdrawn or re-released version | with the next catalog read, also if reading the notes fails |
-  | No connection to the server | multitrack and stereo (band) pause after 90 s |
+  | No connection to the server | multitrack and stereo (band) pause after 90 s; a new start then needs an answer within 8 s |
 
   A hidden tab may be woken less often by the browser (about once a minute). Audio that
   has already reached a browser cannot be taken back from it: someone who saved the bytes

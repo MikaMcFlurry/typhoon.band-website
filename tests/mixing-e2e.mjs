@@ -370,6 +370,16 @@ if (phase === "phase1") {
     assert.equal(await genOf(admin), st.gen, "admin: release of the track answer");
     assert.notEqual(be.stems.gen, st.gen, "the band's release includes its shares");
     assert.equal(await genOf(band, st.master.id), null, "no release on a version file");
+    // A file of the version names the version's release instead: the catalog's gen.
+    const entryGenOf = async (c, id) => {
+      const r = await stem(c, id);
+      await r.arrayBuffer();
+      return r.headers.get("x-mix-entry-gen");
+    };
+    assert.equal(await entryGenOf(band, st.master.id), be.gen, "band: release of a version file");
+    assert.equal(await entryGenOf(admin, st.master.id), t3b.entry.gen, "admin: release of a version file");
+    assert.notEqual(be.gen, t3b.entry.gen, "the band's version release includes its share");
+    assert.equal(await entryGenOf(band, stemId), null, "no version release on a track answer");
     const note = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Mix-Vorschlag aus dem Spuren-Mixer: Bass +2 dB", cat: "Balance & Raum", mode: "stems" } });
     assert.equal(note.status, 201, "a mixer suggestion is a normal note");
     const stemsNoteId = (await note.json()).id;

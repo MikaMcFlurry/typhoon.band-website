@@ -1,7 +1,7 @@
-import { checkSourceFile, fileTag, findFile, isShared, loadCatalog, stemsShareTimes } from "@/lib/mixing/catalog";
+import { checkSourceFile, fileTag, findFile, loadCatalog, shareTime, stemsShareTimes } from "@/lib/mixing/catalog";
 import { capRange, fail, parseRange, PRIVATE_HEADERS } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
-import { stemsGen } from "@/lib/mixing/view";
+import { entryGen, stemsGen } from "@/lib/mixing/view";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +28,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
   // answer, also its periodic check, and stops on any other value: a new
   // import, a replaced master or stem, or a hide and re-share in between.
   let gen: string | null = null;
+  // For a file of the version itself (stereo, compare, master): the release
+  // of the version (the catalog's entry gen). The band's stereo player
+  // compares it with the release it loaded the file under, from its very
+  // first check on: a new import or a hide and re-share stops it.
+  let entryRelease: string | null = null;
   try {
     const catalog = await loadCatalog(ctx.store);
     loc = catalog ? findFile(catalog, fileId) : null;
@@ -39,12 +44,15 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
     // Band: the version must be shared, and for a stem also its stems.
     if (loc && session.role === "admin") {
       if (loc.stem) gen = stemsGen(loc.entry, true, undefined, undefined);
+      else entryRelease = entryGen(loc.entry, true, undefined);
     } else if (loc?.stem) {
       const times = await stemsShareTimes(ctx.store, loc.entry);
       if (times) gen = stemsGen(loc.entry, false, times.entryAt, times.stemsAt);
       else loc = null;
-    } else if (loc && !(await isShared(ctx.store, loc.entry))) {
-      loc = null;
+    } else if (loc) {
+      const at = await shareTime(ctx.store, loc.entry);
+      if (at === null) loc = null;
+      else entryRelease = entryGen(loc.entry, false, at);
     }
   } catch {
     return fail(503, "Gerade nicht erreichbar.");
@@ -94,6 +102,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       // refuses to put chunks of two different imports together.
       "X-Mix-File": fileTag(loc.file),
       ...(gen ? { "X-Mix-Gen": gen } : {}),
+      ...(entryRelease ? { "X-Mix-Entry-Gen": entryRelease } : {}),
     },
   });
 }
