@@ -26,8 +26,10 @@ async function handle<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-export async function getJson<T>(path: string): Promise<T> {
-  return handle<T>(await fetch(path, { credentials: "same-origin", cache: "no-store" }));
+/** timeoutMs: give up (reject) when no full answer arrived by then. */
+export async function getJson<T>(path: string, opts: { timeoutMs?: number } = {}): Promise<T> {
+  const signal = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+  return handle<T>(await fetch(path, { credentials: "same-origin", cache: "no-store", signal }));
 }
 
 export async function send<T>(path: string, body: unknown, method: "POST" | "DELETE" = "POST"): Promise<T> {

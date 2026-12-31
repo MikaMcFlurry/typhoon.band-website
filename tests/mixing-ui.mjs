@@ -294,6 +294,45 @@ await check("a version withdrawn while the band plays it: stops, never plays on 
   assert(status === 404, "V02 audio refused: " + status);
 });
 
+await check("stereo in a hidden tab: a withdrawal stops it without any catalog read", async () => {
+  if (canSkipAudio) return;
+  const panel = song(ap, "01");
+  await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
+  await panel.getByRole("button", { name: "Für Band freigeben" }).click();
+  await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
+  const bPanel = song(bp, "01");
+  await bp.reload();
+  await bPanel.locator(".mx-song-head").click();
+  await bPanel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
+  await bPanel.getByRole("button", { name: "Abspielen", exact: true }).click();
+  await bp.waitForFunction(() => {
+    const a = document.querySelector(".mx-song[data-open] audio");
+    if (a) a.loop = true;
+    return !!a && !a.paused && a.currentTime > 0.3;
+  }, null, { timeout: 15000 });
+  // The tab counts as hidden: the page reads no catalog any more.
+  await bp.evaluate(() => Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" }));
+  let catalogReads = 0;
+  const onReq = (r) => {
+    if (new URL(r.url()).pathname === "/api/mixing/catalog") catalogReads++;
+  };
+  bp.on("request", onReq);
+  try {
+    await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+    await panel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+    await bp.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return !!a && a.paused && !a.getAttribute("src");
+    }, null, { timeout: 20000 });
+    assert(catalogReads === 0, "stopped by its own check, not a catalog read: " + catalogReads);
+    await bPanel.getByText("nicht mehr freigegeben", { exact: false }).first().waitFor({ timeout: 2000 });
+  } finally {
+    bp.off("request", onReq);
+    await bp.evaluate(() => delete document.visibilityState);
+  }
+  await bp.reload();
+});
+
 // ── Multitrack player: synthetic stems of the placeholder candidate T3-B ──
 // (the server runs with MIXING_STEM_FIXTURES; placeholder mode exposes the
 // engine as window.__tymixStems for these checks).

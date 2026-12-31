@@ -263,10 +263,25 @@ sessions and notes, are never read.
   seconds counts as none. A refusal ends the player; without any answer for 90 seconds
   (no connection) it pauses and says why, and a start that gets no answer after three
   tries does the same.
-- The stereo player has the same kind of value per version (`gen` in the catalog). When
-  it changes for the version that is open (new import, or for a band member a hide and
-  re-share between two catalog reads), the audio element is emptied and the file loaded
-  again from the server, even if its id stayed the same.
+- The stereo player has the same kind of value per version (`gen` in the catalog). It
+  remembers each loaded file together with that value. When it changes for a version
+  (new import, or for a band member a hide and re-share between two catalog reads), the
+  audio element is emptied and the file loaded again from the server, even if its id
+  stayed the same. This also holds while the tracks play: a stereo file waiting under
+  them that no listed version has any more is dropped, so switching back (or choosing
+  that version again later) loads it fresh.
+- For a band member the stereo player also asks the server itself while it plays,
+  independent of the catalog reads and also in a hidden tab: every 12 seconds it asks
+  for the first byte of the file (8 seconds time limit). A refusal (`404`, `409`) or
+  another import of the file (`X-Mix-File` changes) stops it and empties the audio
+  element; without any answer for 90 seconds it pauses and says why. A catalog read
+  without an answer gives up after 15 seconds, so one hanging read never blocks the
+  next ones.
+- Notes are bound to the release they were read for: a band member sees a version's
+  notes and markers only while the version still has the release (stereo `gen` and
+  tracks `stems.gen`) it had when the notes were asked for. After a new import or new
+  tracks under the same version they disappear at once, also when reading them again
+  fails, and come back with the next successful read.
 - **How fast a withdrawal reaches an open page** (honest browser, connection up):
 
   | What | When it stops |
@@ -275,9 +290,10 @@ sessions and notes, are never read.
   | Multitrack player, playing | at the next check, at most about 12 s + answer time |
   | Multitrack player, paused or loaded in the background | at the next play or jump (needs a yes ≤ 15 s old) |
   | Stereo player, file not fully buffered | at the next range request |
-  | Stereo player, file fully buffered, page visible | at the next catalog read, at most 45 s |
-  | Notes and markers of a withdrawn version | with the next catalog read, also if reading the notes fails |
-  | No connection to the server | multitrack pauses after 90 s; stereo plays what it has |
+  | Stereo player (band), file fully buffered, playing | at its next own check, at most about 12 s + answer time, also in a hidden tab |
+  | Stereo player, paused, page visible | at the next catalog read, at most 45 s (and at the next play request) |
+  | Notes and markers of a withdrawn or re-released version | with the next catalog read, also if reading the notes fails |
+  | No connection to the server | multitrack and stereo (band) pause after 90 s |
 
   A hidden tab may be woken less often by the browser (about once a minute). Audio that
   has already reached a browser cannot be taken back from it: someone who saved the bytes

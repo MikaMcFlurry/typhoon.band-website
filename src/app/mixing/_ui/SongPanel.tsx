@@ -13,6 +13,11 @@ type Playback = "stereo" | "stems";
 /** Where the admin wants the player to start (from the notes overview). */
 export type PlayerFocus = { songId: string; entryId: string; pos: number | null };
 
+// The band's stereo playback asks the server on its own (see the effect).
+const STEREO_CHECK_MS = 12_000;
+const CHECK_TIMEOUT_MS = 8_000;
+const STEREO_OFFLINE_MS = 90_000;
+
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
   candidate: "T3-Kandidat",
@@ -91,7 +96,17 @@ export default function SongPanel({
   // ── Audio element ──────────────────────────────────────────────────────
   const rootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  // What the audio element holds: file id and the release of its version
+  // ("id#gen"). The same file under a new release (new import, or for a band
+  // member hidden and shared again) counts as another source.
   const loaded = useRef<string | null>(null);
+  const fileKeys = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const x of all) for (const f of [x.entry.main, x.entry.compare, ...x.entry.extras]) if (f) m.set(f.id, `${f.id}#${x.entry.gen}`);
+    return m;
+  }, [all]);
+  const fileKeysRef = useRef(fileKeys);
+  fileKeysRef.current = fileKeys;
   const pendingSeek = useRef<number | null>(null);
   const stereoBtn = useRef<HTMLButtonElement>(null);
   const [playing, setPlaying] = useState(false);
@@ -126,7 +141,8 @@ export default function SongPanel({
     }
     const wasPlaying = !a.paused && !a.ended;
     const t = opts.at ?? (opts.keep ? a.currentTime : 0);
-    if (loaded.current === fileId) {
+    const key = fileKeysRef.current.get(fileId) ?? fileId;
+    if (loaded.current === key) {
       if (opts.at !== undefined) {
         a.currentTime = opts.at;
         setTime(opts.at);
@@ -134,7 +150,7 @@ export default function SongPanel({
       if (opts.autoplay && a.paused) a.play().catch(() => undefined);
       return;
     }
-    loaded.current = fileId;
+    loaded.current = key;
     pendingSeek.current = t > 0.05 ? t : null;
     const url = `/api/mixing/audio/${fileId}`;
     a.src = t > 0.05 ? `${url}#t=${t.toFixed(2)}` : url;
@@ -155,15 +171,24 @@ export default function SongPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The chosen version was withdrawn, or its files changed with a new
-  // import (catalog refresh): the stereo player must never go on with a file
-  // that is no longer the chosen one, nor play it under another version's
-  // name. Stop and load what is chosen now, from the start, without playing.
+  // The chosen version was withdrawn, or its files or its release changed
+  // (catalog refresh; the file id can stay the same): the stereo player must
+  // never go on with a source that is no longer the chosen one, nor play it
+  // under another version's name. Stop and load what is chosen now, from the
+  // start, without playing. While the tracks play, the stereo element waits
+  // paused; a source no listed release has any more is dropped there too, so
+  // going back to stereo (or to that version later) loads it fresh.
   const fileId = file?.id ?? null;
+  const wantKey = fileId ? (fileKeys.get(fileId) ?? fileId) : null;
   const shownId = entry?.id;
   const shownTake = loc?.takeId;
   useEffect(() => {
-    if (stemsOn || loaded.current === fileId) return;
+    if (stemsOn) {
+      const held = loaded.current;
+      if (held && ![...fileKeys.values()].includes(held)) load(null);
+      return;
+    }
+    if (loaded.current === wantKey) return;
     audioRef.current?.pause();
     setPlaying(false);
     load(fileId);
@@ -171,23 +196,62 @@ export default function SongPanel({
       setEntryId(shownId);
       if (shownTake) setTakeId(shownTake);
     }
-  }, [fileId, stemsOn, shownId, shownTake, entryId, load]);
+  }, [wantKey, fileId, fileKeys, stemsOn, shownId, shownTake, entryId, load]);
 
-  // The same version under a new release (new import of its files, or for a
-  // band member hidden and shared again; the file id can stay the same):
-  // drop everything the audio element holds, so it never plays on with what
-  // it loaded under the old release.
-  const shownGen = entry?.gen ?? null;
-  const genOf = useRef<{ id: string | undefined; gen: string | null }>({ id: shownId, gen: shownGen });
+  // A band member's stereo playback asks the server itself, independent of
+  // the catalog reads and also in a hidden tab, where a fully buffered file
+  // would otherwise play on: every 12 s it asks for the first byte of the
+  // file (8 s time limit). A withdrawn or changed file, or another import of
+  // it, stops the player at once; without any answer for 90 s it pauses.
   useEffect(() => {
-    const was = genOf.current;
-    genOf.current = { id: shownId, gen: shownGen };
-    if (was.id !== shownId || was.gen === shownGen || !loaded.current) return;
-    audioRef.current?.pause();
-    setPlaying(false);
-    load(null);
-    if (!stemsOn) load(fileId);
-  }, [shownId, shownGen, fileId, stemsOn, load]);
+    if (admin || stemsOn || !playing || !fileId) return;
+    let over = false;
+    let busy = false;
+    let lastOk = Date.now();
+    let tag: string | null = null;
+    const halt = (msg: string, drop: boolean) => {
+      over = true;
+      audioRef.current?.pause();
+      setPlaying(false);
+      if (drop) load(null);
+      setAudioError(msg);
+    };
+    const check = async () => {
+      if (busy || over) return;
+      busy = true;
+      try {
+        const res = await fetch(`/api/mixing/audio/${fileId}`, {
+          headers: { Range: "bytes=0-0" },
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+        });
+        await res.body?.cancel().catch(() => undefined);
+        if (over) return;
+        if (res.ok) {
+          const t = res.headers.get("X-Mix-File");
+          if (tag && t && t !== tag) return halt("Diese Fassung wurde neu eingelesen. Bitte neu starten.", true);
+          tag = t ?? tag;
+          lastOk = Date.now();
+        } else if (res.status === 401) {
+          halt("Abgemeldet.", true);
+          window.dispatchEvent(new Event("mix:signed-out"));
+        } else if (res.status === 404 || res.status === 403 || res.status === 409 || res.status === 410) {
+          return halt("Diese Fassung ist nicht mehr freigegeben oder wurde geändert.", true);
+        }
+      } catch {
+        // No answer: counts as none (time limit below).
+      } finally {
+        busy = false;
+      }
+      if (!over && Date.now() - lastOk > STEREO_OFFLINE_MS) halt("Keine Verbindung – Wiedergabe angehalten.", false);
+    };
+    const id = setInterval(() => void check(), STEREO_CHECK_MS);
+    return () => {
+      over = true;
+      clearInterval(id);
+    };
+  }, [admin, stemsOn, playing, fileId, load]);
 
   function select(nextId: string, opts: { at?: number; autoplay?: boolean } = {}) {
     const next = all.find((x) => x.entry.id === nextId);
@@ -288,12 +352,26 @@ export default function SongPanel({
   // Only the answer to the latest request is applied (an older answer may
   // still show what was withdrawn in between).
   const fbTicket = useRef(0);
+  // The release of every listed version (stereo files and tracks) when the
+  // notes on screen were asked for. A band member sees a version's notes only
+  // while it is still the same release, so a re-share or new tracks under the
+  // same version hide the old notes at once, also when reading them again
+  // fails, until a fresh answer arrives.
+  const releaseOf = useMemo(
+    () => new Map<string, string>(all.map((x): [string, string] => [x.entry.id, `${x.entry.gen}:${x.entry.stems?.gen ?? "-"}`])),
+    [all],
+  );
+  const releaseRef = useRef(releaseOf);
+  releaseRef.current = releaseOf;
+  const [notesFor, setNotesFor] = useState<Map<string, string>>(() => new Map());
   const loadFeedback = useCallback(async (keepError = false) => {
     const ticket = ++fbTicket.current;
+    const asked = releaseRef.current;
     try {
       const data = await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${song.id}`);
       if (ticket !== fbTicket.current) return;
       setNotes(data.notes);
+      setNotesFor(asked);
       setRatings(data.ratings);
       if (!keepError) setFbError(null);
     } catch (e) {
@@ -303,17 +381,18 @@ export default function SongPanel({
   }, [song.id]);
   // What may be seen changes with every share (catalog refresh): read the
   // notes again, so withdrawn ones disappear without reloading the page.
-  const visibleKey = useMemo(() => all.map((x) => `${x.entry.id}:${x.entry.gen}:${x.entry.stems?.gen ?? "-"}`).join("|"), [all]);
+  const visibleKey = useMemo(() => [...releaseOf].map(([id, r]) => `${id}:${r}`).join("|"), [releaseOf]);
   useEffect(() => {
     void loadFeedback();
   }, [loadFeedback, visibleKey]);
-  // A band member sees notes only on versions listed right now, and notes
-  // made on the tracks only while the tracks are there. The server filters
-  // the same way; this also holds until it answers and when reading the
-  // notes again fails (then the notes of the old release stay filtered).
-  const visibleIds = useMemo(() => new Set(all.map((x) => x.entry.id)), [all]);
+  // A band member sees notes only on versions listed right now, under the
+  // release they were read for, and notes made on the tracks only while the
+  // tracks are there. The server filters the same way; this also holds until
+  // it answers and when reading the notes again fails.
   const withStems = useMemo(() => new Set(all.filter((x) => x.entry.stems).map((x) => x.entry.id)), [all]);
-  const seenNotes = admin ? notes : notes.filter((n) => visibleIds.has(n.entryId) && (n.mode !== "stems" || withStems.has(n.entryId)));
+  const seenNotes = admin
+    ? notes
+    : notes.filter((n) => releaseOf.has(n.entryId) && notesFor.get(n.entryId) === releaseOf.get(n.entryId) && (n.mode !== "stems" || withStems.has(n.entryId)));
 
   const rating = entry ? ratings[entry.id] : undefined;
   // A tap shows at once; quick taps are sent one after another, so the last

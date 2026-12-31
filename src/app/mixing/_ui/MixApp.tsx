@@ -72,14 +72,16 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
   // Shares and imports change on the server (the admin, another device): read
   // the catalog again now and then while the page is visible, so a version or
   // stems that are gone or changed stop here as well. A failed poll keeps
-  // what is shown (a signed-out session reloads the page via api.ts).
+  // what is shown (a signed-out session reloads the page via api.ts). A read
+  // without an answer gives up after 15 s, so one hanging request never
+  // stops the polls after it.
   useEffect(() => {
     let busy = false;
     const poll = async () => {
       if (busy || document.visibilityState !== "visible") return;
       busy = true;
       try {
-        setCatalog(await getJson<ClientCatalog>("/api/mixing/catalog"));
+        setCatalog(await getJson<ClientCatalog>("/api/mixing/catalog", { timeoutMs: 15_000 }));
       } catch {
         // keep the last state
       } finally {
