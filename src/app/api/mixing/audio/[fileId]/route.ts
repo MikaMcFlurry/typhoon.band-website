@@ -53,9 +53,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
   }
   // A file replaced in the source since the import is not the approved one,
   // also when its size stayed the same (bound Last-Modified, see catalog).
+  // Only the admin binds a file on first fetch; the band needs a binding.
   let same: boolean;
   try {
-    same = await checkSourceFile(ctx.store, loc.file, chunk);
+    same = await checkSourceFile(ctx.store, loc.file, chunk, { bind: session.role === "admin" });
   } catch {
     if (chunk.body instanceof ReadableStream) await chunk.body.cancel().catch(() => undefined);
     return fail(503, "Gerade nicht erreichbar.");

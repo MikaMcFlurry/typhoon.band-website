@@ -273,6 +273,35 @@ if (phase === "phase1") {
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: false } })).status, 200);
   });
 
+  // A share stored before source bindings existed has no binding: a band
+  // fetch must not bind the file (it could have been replaced since).
+  await check("a share without source binding: the band's fetch does not bind", async () => {
+    const STORE = process.env.MIXING_E2E_STORE ?? "";
+    assert.ok(STORE, "MIXING_E2E_STORE not set");
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    // A version nobody fetched yet (no binding for its files).
+    const legacy = entries(await adminCatalog()).find((x) => x.song.code === "02" && x.entry.main && !x.entry.shared);
+    assert.ok(legacy, "unfetched version in song 02");
+    mkdirSync(join(STORE, "share"), { recursive: true });
+    const doc = join(STORE, "share", `${legacy.entry.id}.json`);
+    writeFileSync(doc, JSON.stringify({ at: Date.now(), sig: legacy.entry.rev }));
+    try {
+      assert.ok(entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === legacy.entry.id), "listed as shared");
+      const get = (c) => c.req(`/api/mixing/audio/${legacy.entry.main.id}`, { headers: { range: "bytes=0-1023" } });
+      assert.equal((await get(band)).status, 409, "band: refused without binding");
+      assert.equal((await get(band)).status, 409, "band: still refused (nothing was bound)");
+      const a = await get(admin);
+      assert.equal(a.status, 206, "admin listens and binds");
+      await a.arrayBuffer();
+      const b = await get(band);
+      assert.equal(b.status, 206, "band: bound file plays");
+      await b.arrayBuffer();
+    } finally {
+      rmSync(doc, { force: true });
+    }
+  });
+
   await check("leave V02 shared for the restart check", async () => {
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true, rev: v02.entry.rev } })).status, 200);
   });

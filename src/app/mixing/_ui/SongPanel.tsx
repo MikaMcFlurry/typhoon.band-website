@@ -155,6 +155,24 @@ export default function SongPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The chosen version was withdrawn, or its files changed with a new
+  // import (catalog refresh): the stereo player must never go on with a file
+  // that is no longer the chosen one, nor play it under another version's
+  // name. Stop and load what is chosen now, from the start, without playing.
+  const fileId = file?.id ?? null;
+  const shownId = entry?.id;
+  const shownTake = loc?.takeId;
+  useEffect(() => {
+    if (stemsOn || loaded.current === fileId) return;
+    audioRef.current?.pause();
+    setPlaying(false);
+    load(fileId);
+    if (shownId && shownId !== entryId) {
+      setEntryId(shownId);
+      if (shownTake) setTakeId(shownTake);
+    }
+  }, [fileId, stemsOn, shownId, shownTake, entryId, load]);
+
   function select(nextId: string, opts: { at?: number; autoplay?: boolean } = {}) {
     const next = all.find((x) => x.entry.id === nextId);
     if (!next) return;
@@ -251,19 +269,32 @@ export default function SongPanel({
   const [ratings, setRatings] = useState<ClientRatings>({});
   const [fbError, setFbError] = useState<string | null>(null);
   // keepError: reading back after a failed write keeps that error visible.
+  // Only the answer to the latest request is applied (an older answer may
+  // still show what was withdrawn in between).
+  const fbTicket = useRef(0);
   const loadFeedback = useCallback(async (keepError = false) => {
+    const ticket = ++fbTicket.current;
     try {
       const data = await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${song.id}`);
+      if (ticket !== fbTicket.current) return;
       setNotes(data.notes);
       setRatings(data.ratings);
       if (!keepError) setFbError(null);
     } catch (e) {
+      if (ticket !== fbTicket.current) return;
       setFbError(e instanceof Error ? e.message : "Feedback nicht ladbar.");
     }
   }, [song.id]);
+  // What may be seen changes with every share (catalog refresh): read the
+  // notes again, so withdrawn ones disappear without reloading the page.
+  const visibleKey = useMemo(() => all.map((x) => `${x.entry.id}:${x.entry.stems?.gen ?? "-"}`).join("|"), [all]);
   useEffect(() => {
     void loadFeedback();
-  }, [loadFeedback]);
+  }, [loadFeedback, visibleKey]);
+  // Notes made on the tracks show only while the tracks are there (the
+  // server filters the same way; this covers the time until it answers).
+  const withStems = useMemo(() => new Set(all.filter((x) => x.entry.stems).map((x) => x.entry.id)), [all]);
+  const seenNotes = admin ? notes : notes.filter((n) => n.mode !== "stems" || withStems.has(n.entryId));
 
   const rating = entry ? ratings[entry.id] : undefined;
   // A tap shows at once; quick taps are sent one after another, so the last
@@ -390,13 +421,13 @@ export default function SongPanel({
   }
 
   const [noteScope, setNoteScope] = useState<"entry" | "all">("entry");
-  const shownNotes = notes.filter((n) => noteScope === "all" || n.entryId === entry?.id);
+  const shownNotes = seenNotes.filter((n) => noteScope === "all" || n.entryId === entry?.id);
   // What the transport shows: the stereo file or the tracks.
   const curTime = stemsOn ? st.time : time;
   const curDuration = stemsOn ? (st.snap?.duration ?? entry?.stems?.duration ?? 0) : duration;
   const curPlaying = stemsOn ? !!st.snap?.playing : playing;
   const curWaiting = stemsOn ? !!st.snap?.waiting : waiting;
-  const markers = curDuration > 0 ? notes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
+  const markers = curDuration > 0 ? seenNotes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
   const codeOf = (id: string) => all.find((x) => x.entry.id === id)?.entry.code ?? "?";
 
   // ── Admin: share + title ───────────────────────────────────────────────

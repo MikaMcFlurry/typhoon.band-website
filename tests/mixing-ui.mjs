@@ -150,7 +150,7 @@ let before = 0;
 if (!canSkipAudio) await check("band phone: play, seek +10 s, A/B keeps position and play state", async () => {
   const panel = song(bp, "01");
   assert(engineAudio.ok, "browser cannot play audio " + JSON.stringify(engineAudio));
-  await panel.getByRole("button", { name: "Abspielen" }).click();
+  await panel.getByRole("button", { name: "Abspielen", exact: true }).click();
   try {
     await bp.waitForFunction(() => (document.querySelector(".mx-song[data-open] audio")?.currentTime ?? 0) > 1.2, null, { timeout: 15000 });
   } catch (e) {
@@ -254,6 +254,44 @@ await check("revoking V02 stops the band immediately", async () => {
   await song(bp, "01").locator(".mx-song-head").click();
   const chips = await song(bp, "01").getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();
   assert(JSON.stringify(chips) === JSON.stringify(["V01"]), "chips after revoke " + chips.join(","));
+});
+
+await check("a version withdrawn while the band plays it: stops, never plays on under another name", async () => {
+  const panel = song(ap, "01");
+  await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
+  await panel.getByRole("button", { name: "Für Band freigeben" }).click();
+  await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
+  const bPanel = song(bp, "01");
+  await bp.reload();
+  await bPanel.locator(".mx-song-head").click();
+  await bPanel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
+  const v02src = (await audioState(bp)).src.split("#")[0];
+  assert(v02src, "V02 loaded");
+  if (!canSkipAudio) {
+    // exact: the band's own note on V02 has a time button "… abspielen".
+    await bPanel.getByRole("button", { name: "Abspielen", exact: true }).click();
+    await bp.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return !!a && !a.paused && a.currentTime > 0.3;
+    }, null, { timeout: 15000 });
+  }
+  await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+  await panel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+  // The band's tab learns it at the next catalog check (here: back in view).
+  await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await bp.waitForFunction((old) => {
+    const a = document.querySelector(".mx-song[data-open] audio");
+    return !!a && (a.getAttribute("src") || "").split("#")[0] !== old;
+  }, v02src, { timeout: 15000 });
+  const st = await audioState(bp);
+  assert(st.paused, "stopped, does not play on");
+  assert(st.t < 0.5, "the remaining version starts from the beginning, got " + st.t);
+  const group = bPanel.getByRole("group", { name: "Versionen" });
+  const chips = await group.getByRole("button").allTextContents();
+  assert(JSON.stringify(chips) === JSON.stringify(["V01"]), "chips " + chips.join(","));
+  assert((await group.getByRole("button", { name: "V01", exact: true }).getAttribute("aria-pressed")) === "true", "V01 shown as the chosen version");
+  const status = await bp.evaluate(async (src) => (await fetch(src, { headers: { range: "bytes=0-99" } })).status, v02src);
+  assert(status === 404, "V02 audio refused: " + status);
 });
 
 // ── Multitrack player: synthetic stems of the placeholder candidate T3-B ──
@@ -724,6 +762,13 @@ await check("stems withdrawn while the band has them open: gone without a reload
     { timeout: 90000 },
   );
   assert(await bp.evaluate(() => !!window.__tymixStems), "band engine open");
+  // A fader suggestion of the band member, made on these stems.
+  const suggestion = bPanel.getByText(/Mix-Vorschlag aus dem Spuren-Mixer/);
+  if (stemsState === "ready") {
+    await bPanel.getByRole("button", { name: "Testspur Drums stumm" }).click();
+    await bPanel.getByRole("button", { name: "Als Mix-Vorschlag speichern" }).click();
+    await suggestion.first().waitFor();
+  }
   // Mika withdraws only the stems; the band's tab is checked again when it
   // comes back into view (and every 45 s while visible).
   await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
@@ -731,6 +776,9 @@ await check("stems withdrawn while the band has them open: gone without a reload
   await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await bPanel.getByTestId("stems-stale").waitFor({ timeout: 15000 });
   assert(await bp.evaluate(() => window.__tymixStems === undefined), "engine stopped and dropped");
+  // The suggestion was made on the withdrawn stems: gone without a reload.
+  await bp.waitForFunction(() => !/Mix-Vorschlag aus dem Spuren-Mixer/.test(document.querySelector(".mx-song[data-open]")?.textContent ?? ""), null, { timeout: 10000 });
+  assert((await suggestion.count()) === 0, "suggestion on withdrawn stems hidden");
   assert((await bPanel.locator(".mx-stems").count()) === 0, "mixer gone");
   assert((await bPanel.getByRole("group", { name: "Wiedergabe" }).count()) === 0, "Spuren option gone");
   const status = await bp.evaluate(async (id) => (await fetch(`/api/mixing/audio/${id}`, { headers: { range: "bytes=0-1" } })).status, ids.tracks[0]);

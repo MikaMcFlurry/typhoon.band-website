@@ -62,7 +62,7 @@ if has e2e; then
   step e2e-phase1
   rm -rf "$WORK/store"; mkdir -p "$WORK/store"
   start_server "$WORK/store" p1 || exit 20
-  MIXING_E2E_BASE=$BASE MIXING_E2E_TOKEN=$TOKEN MIXING_E2E_STATE=$WORK/state.json MIXING_E2E_REPLACED=$REPLACED node tests/mixing-e2e.mjs phase1 || rc=21
+  MIXING_E2E_BASE=$BASE MIXING_E2E_TOKEN=$TOKEN MIXING_E2E_STATE=$WORK/state.json MIXING_E2E_REPLACED=$REPLACED MIXING_E2E_STORE=$WORK/store node tests/mixing-e2e.mjs phase1 || rc=21
   stop_server
   step e2e-phase2-after-restart
   start_server "$WORK/store" p2 || exit 22

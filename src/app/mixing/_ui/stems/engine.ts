@@ -21,8 +21,10 @@
 //   separate groups; only one is ever audible: a switch fades one out, then
 //   the other in (switch.ts), never both at once.
 // - Every chunk of a track must come from the same imported file (header
-//   X-Mix-File). Before playing after a pause the server is asked again, so
-//   a withdrawn share stops the player also when everything is loaded.
+//   X-Mix-File). Playback starts only with a recent yes from the server and
+//   asks again every few seconds while playing, so a withdrawn share stops
+//   the player also when everything is loaded; without any answer for long
+//   (no connection) it pauses.
 // - Nothing about the originals changes: fader, mute, solo and pan are a
 //   personal view of the listener.
 
@@ -48,9 +50,19 @@ const MAX_LAG = 2;
 const FADE = 0.025;
 /** A segment that would start sooner than this is not started late. */
 const LATE = 0.02;
-/** After this long without an answer from the server, play asks first. */
+/** Playback starts (play, resume) only with a yes from the server this recent. */
 const VERIFY_MS = 15_000;
+/**
+ * While playing, the server is asked again this often (also in a hidden
+ * tab); shorter than VERIFY_MS, so a jump during playback rarely waits.
+ */
+const REVERIFY_MS = 12_000;
+/** Playing this long without a yes from the server (no connection) pauses. */
+const OFFLINE_MS = 90_000;
+/** Failed checks in a row before a waiting start gives up. */
+const VERIFY_TRIES = 3;
 
+const OFFLINE = "Keine Verbindung zum Server: Die Freigabe lässt sich gerade nicht prüfen, deshalb ist die Wiedergabe angehalten. Gleich noch einmal abspielen.";
 const GONE = "Spuren nicht (mehr) verfügbar – eventuell wurde die Freigabe zurückgenommen. Seite neu laden.";
 const CHANGED = "Eine Spur hat sich geändert. Seite neu laden.";
 const MISFIT = "Die Spuren sind kürzer oder länger als angegeben. Bitte Mika Bescheid geben.";
@@ -76,6 +88,8 @@ export type MasterState = "none" | "idle" | "loading" | "checking" | "ready" | "
 export type EngineSnapshot = {
   phase: "idle" | "loading" | "ready" | "error";
   error: string | null;
+  /** Why playback stopped by itself (no connection); cleared by play. */
+  notice: string | null;
   loadedBytes: number;
   totalBytes: number;
   /** The listener wants playback (also while it is buffering). */
@@ -207,9 +221,12 @@ export class StemEngine {
   /** What is scheduled on the group and level gains of the live graph. */
   private groupEnv: Groups = { stems: [{ t: 0, v: 1 }], master: [{ t: 0, v: 0 }] };
   private levelEnv: Groups = { stems: [{ t: 0, v: 1 }], master: [{ t: 0, v: 1 }] };
-  /** When the server last confirmed access (performance.now()). */
+  /** When the server last confirmed access to the tracks (performance.now()). */
   private verifiedAt = -Infinity;
   private verifying = false;
+  /** Checks without an answer in a row, and when the next one may go out. */
+  private verifyFails = 0;
+  private verifyAfter = 0;
 
   /** Test hooks; only filled with `debug`. */
   readonly debugLog: { run: number; k: number; track: string; at: number; offset: number; t0: number; pos0: number }[] = [];
@@ -279,10 +296,12 @@ export class StemEngine {
     this.intend = true;
     this.waiting = true;
     this.timer ??= setInterval(this.pump, PUMP_MS);
-    // Long without a word from the server (all loaded, a long pause): ask
-    // first whether these stems may still be played.
-    if (performance.now() - this.verifiedAt > VERIFY_MS) void this.verify();
-    else this.pump();
+    // A new attempt: the server is asked right away if the last yes is old
+    // (all loaded, a long pause); playback only starts after a yes.
+    this.verifyFails = 0;
+    this.verifyAfter = 0;
+    if (this.snap.notice) this.snap = { ...this.snap, notice: null };
+    this.pump();
     this.emit();
   }
 
@@ -404,6 +423,7 @@ export class StemEngine {
     return {
       phase: "idle",
       error: null,
+      notice: null,
       loadedBytes: 0,
       totalBytes: this.stems.reduce((a, t) => a + t.spec.size, 0),
       playing: false,
@@ -438,6 +458,8 @@ export class StemEngine {
   private fail(msg: string) {
     if (this.destroyed) return;
     this.abort.abort();
+    // Kept for "Erneut versuchen": it starts again where playback stopped.
+    this.pausedAt = this.curSample();
     this.intend = false;
     this.stopSources();
     if (this.timer) clearInterval(this.timer);
@@ -495,7 +517,9 @@ export class StemEngine {
       t.buf.set(data, start);
       t.have = start + data.length;
       t.fails = 0;
-      this.verifiedAt = performance.now();
+      // Only a track answer says the tracks may be played; the master is an
+      // entry file and is no proof that the tracks are still shared.
+      if (!t.isMaster) this.verifiedAt = performance.now();
     } catch (e) {
       t.inflight = false;
       if (this.destroyed || this.abort.signal.aborted) return;
@@ -551,11 +575,16 @@ export class StemEngine {
     else if (t.tag !== tag) throw new Fatal(CHANGED);
   }
 
-  /** Ask the server whether these stems may still be played (one byte). */
+  /**
+   * Ask the server whether these stems may still be played (one byte of a
+   * track: for a band member the server checks the version's and its stems'
+   * share). A refusal ends the player; no answer counts as no yes.
+   */
   private async verify() {
-    if (this.verifying || this.destroyed) return;
+    if (this.verifying || this.destroyed || performance.now() < this.verifyAfter) return;
     this.verifying = true;
     const t = this.stems[0];
+    let ok = false;
     try {
       const res = await fetch(this.opts.url(t.spec.id), {
         headers: { Range: "bytes=0-0" },
@@ -565,14 +594,32 @@ export class StemEngine {
       });
       await res.arrayBuffer().catch(() => undefined);
       this.checkAnswer(t, res);
-      if (res.status === 206) this.verifiedAt = performance.now();
+      ok = res.status === 206;
     } catch (e) {
       this.verifying = false;
+      if (this.destroyed || this.abort.signal.aborted) return;
       if (e instanceof Fatal) return this.fail(e.message);
-      // Network trouble: what is loaded may play; the next play asks again.
     }
     this.verifying = false;
-    if (!this.destroyed && this.snap.phase !== "error" && this.intend) this.pump();
+    if (this.destroyed || this.snap.phase === "error") return;
+    if (ok) {
+      this.verifiedAt = performance.now();
+      this.verifyFails = 0;
+      this.verifyAfter = 0;
+    } else {
+      this.verifyFails++;
+      this.verifyAfter = performance.now() + Math.min(8000, 1000 * 2 ** this.verifyFails);
+      // A start that cannot be confirmed does not wait forever.
+      if (this.intend && this.waiting && this.verifyFails >= VERIFY_TRIES) return this.offline();
+    }
+    if (this.intend) this.pump();
+  }
+
+  /** No yes from the server for too long: pause and say why. */
+  private offline() {
+    this.pause();
+    this.snap = { ...this.snap, notice: OFFLINE };
+    this.emit();
   }
 
   /** Checks as soon as the first frames or the info frames are there. */
@@ -736,7 +783,14 @@ export class StemEngine {
       return this.masterUnusable("lässt sich nicht nahtlos dekodieren");
     }
     if (m.m0 !== ref.m0) return this.masterUnusable("lässt sich nicht sample-genau ausrichten");
-    const lag = await this.masterLag();
+    let lag: number | null;
+    try {
+      lag = await this.masterLag();
+    } catch {
+      // Only the comparison is lost; the tracks play on.
+      if (this.destroyed) return;
+      return this.masterUnusable("lässt sich hier nicht dekodieren");
+    }
     if (lag === null) return this.masterUnusable("passt nicht eindeutig zu diesen Spuren");
     if (Math.abs(lag) > MAX_LAG) return this.masterUnusable(`liegt ${((Math.abs(lag) / this.sr) * 1000).toFixed(1).replace(".", ",")} ms versetzt zu den Spuren`);
     this.snap = { ...this.snap, master: { ...this.snap.master, state: "ready", reason: null } };
@@ -749,7 +803,8 @@ export class StemEngine {
   /**
    * Offset (samples) of the master against the track sum: at three places
    * the lag with the highest normalised cross-correlation. Null when a place
-   * has no clear match or the places disagree.
+   * has no clear match or the places disagree; otherwise the largest offset
+   * found, so every place must lie within MAX_LAG for the master to count.
    */
   private async masterLag(): Promise<number | null> {
     const total = this.totalSamples();
@@ -793,8 +848,7 @@ export class StemEngine {
     if (!lags.length) return null;
     // Every informative place must point to the same offset.
     if (Math.max(...lags) - Math.min(...lags) > MAX_LAG) return null;
-    lags.sort((a, b) => a - b);
-    return lags[Math.floor(lags.length / 2)];
+    return lags.reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a));
   }
 
   /** Mono sum of tracks over timeline samples [from, from + len). */
@@ -1053,7 +1107,13 @@ export class StemEngine {
   }
 
   private pump = () => {
-    if (!this.intend || !this.ctx || this.destroyed || !this.calibrated || this.verifying) return;
+    if (!this.intend || !this.ctx || this.destroyed || !this.calibrated) return;
+    // Access is asked again while playing, independent of the page's catalog
+    // poll (which pauses in a hidden tab). Starting needs a recent yes;
+    // playing on without any yes for long pauses.
+    const age = performance.now() - this.verifiedAt;
+    if (age > (this.waiting ? VERIFY_MS : REVERIFY_MS)) void this.verify();
+    if (!this.waiting && age > OFFLINE_MS) return this.offline();
     const now = this.ctx.currentTime;
     const cur = this.curSample();
     const curSeg = Math.floor(cur / SEG);
@@ -1065,7 +1125,7 @@ export class StemEngine {
     if (this.waiting) {
       const k = Math.floor(this.pausedAt / SEG);
       if (this.pausedAt >= this.totalSamples() && this.finalized) return this.finish();
-      if (this.segReady(k) && this.segReady(k + 1)) this.startAt(this.pausedAt);
+      if (this.segReady(k) && this.segReady(k + 1) && !this.verifying && performance.now() - this.verifiedAt <= VERIFY_MS) this.startAt(this.pausedAt);
       else this.emit();
       return;
     }

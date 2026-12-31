@@ -434,7 +434,10 @@ export type StemManifest = {
 // A track label is a short musical name ("Bass", "Gesang Lead", "Bläser 2").
 // No slashes, no file names and no id-like tokens: labels reach band members.
 const STEM_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,&+()'–-]{0,59}$/u;
-const FILE_EXT_RE = /\.(?:mp3|wav|aiff?|flac|m4a|aac|ogg|opus|json|txt|md|pdf|zip|rar|7z|als|logicx|ptx|cpr|rpp|flp|sesx?|band)\b/i;
+// Anything that looks like a file extension (a dot directly followed by a
+// short word at the end of a token: ".mp3", ".mid", ".aup3"), not only known
+// ones. "Stimme 2. Vers" passes; "Tp.Sax" is refused (write "Tp. Sax").
+const FILE_EXT_RE = /\.\p{L}[\p{L}\p{N}]{1,5}(?![\p{L}\p{N}])/u;
 
 function stemLabelOk(name: string): boolean {
   if (!STEM_NAME_RE.test(name) || FILE_EXT_RE.test(name)) return false;

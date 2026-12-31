@@ -233,7 +233,10 @@ export type ClientStems = {
   tracks: ClientStem[];
   /** The entry's stereo master to compare with (a file of the entry). */
   master: ClientFile | null;
-  /** Changes with every change of the stems: an open player must not go on. */
+  /**
+   * Changes with every change of the stems or the version's files, and for
+   * a band member with every new share: an open player must not go on.
+   */
   gen: string;
   // Admin only:
   shared?: boolean;

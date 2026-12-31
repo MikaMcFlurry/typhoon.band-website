@@ -138,6 +138,12 @@ export default function StemPanel({
         </div>
       )}
 
+      {started && !error && snap.notice && (
+        <p className="st-field-error mt-3" role="alert">
+          {snap.notice}
+        </p>
+      )}
+
       {started && !error && (
         <>
           <div className="mx-load mt-3">

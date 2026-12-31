@@ -174,6 +174,9 @@ test("Spuren.json: clear reasons, never a file name", () => {
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Bass/DI", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Bass DI.mp3", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Bass Notizen.txt", gruppe: "Bass" }] }), /Spur-Name ungültig/],
+    // Any file extension, not only known ones.
+    [manifest({ spuren: [{ datei: "geheim.mp3", name: "Session.mid", gruppe: "Bass" }] }), /Spur-Name ungültig/],
+    [manifest({ spuren: [{ datei: "geheim.mp3", name: "Mix (alt).aup3", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Spur 1xQ7mKp2ZrT9vLw3", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "Spur abcdefghijklmnopqrstuvw", gruppe: "Bass" }] }), /Spur-Name ungültig/],
     [manifest({ spuren: [{ datei: "geheim.mp3", name: "A", gruppe: "Tuba" }] }), /Spur-Gruppe unbekannt/],
@@ -431,6 +434,16 @@ test("band view: stems only while shared on their own, without source data", asy
   // The generation is an opaque short hash, not the admin's fingerprint.
   assert.match(s.gen, /^[0-9a-f]{16}$/);
   assert.notEqual(s.gen, stemsSig(e));
+  // A hide and re-share (of the version or of its stems) is a new approval:
+  // an open player of a band member must start again. Not so for the admin.
+  const genOf = (role, entryAt, stemsAt) => {
+    const v = catalogView(cat, session(role), new Map([[e.id, entryAt]]), {}, true, new Set(), { live: new Map([[e.id, stemsAt]]), changed: new Set() });
+    return v.songs.flatMap((x) => x.takes.flatMap((t) => t.entries)).find((x) => x.id === e.id).stems.gen;
+  };
+  assert.equal(genOf("band", 1, 2), s.gen);
+  assert.notEqual(genOf("band", 3, 4), s.gen, "re-shared version");
+  assert.notEqual(genOf("band", 1, 5), s.gen, "re-shared stems");
+  assert.equal(genOf("admin", 1, 2), genOf("admin", 3, 4));
   assert.deepEqual(s.tracks.map((t) => Object.keys(t).sort().join(",")), Array(4).fill("group,id,label,size"));
   assert.equal(s.master.id, e.stems.master);
   const json = JSON.stringify(view);
@@ -479,6 +492,25 @@ test("source binding: the first Last-Modified is kept, a replaced file is refuse
     checkSourceFile(race, other, { total: 10, modified: 6000 }),
   ]);
   assert.deepEqual(results.sort(), [false, true], "exactly one binds");
+});
+
+test("source binding: a band fetch never binds (share older than the bindings)", async () => {
+  forgetBindings();
+  const store = new MemoryStore();
+  const file = { src: "ph-bind-legacy", size: 500, modified: Date.UTC(2026, 11, 29, 20) };
+  const original = Date.UTC(2026, 11, 29, 21);
+  const replaced = original + 3_600_000;
+  // No binding yet (shared before bindings existed), the file was replaced
+  // since: the band's fetch must not make the new contents the bound ones.
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: replaced }, { bind: false }), false, "band: refused, nothing bound");
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: original }, { bind: false }), false, "band: also the original, until bound");
+  assert.equal((await store.list("bind")).length, 0, "no binding written");
+  // The admin's listening (or a share) binds what the admin hears.
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: original }), true, "admin binds");
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: original }, { bind: false }), true, "band: bound file plays");
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: replaced }, { bind: false }), false, "band: replaced file refused");
+  forgetBindings();
+  assert.equal(await checkSourceFile(store, file, { total: 500, modified: original }, { bind: false }), true, "binding read from the store");
 });
 
 test("source binding at share time: every stem is checked, a replaced one blocks", async () => {

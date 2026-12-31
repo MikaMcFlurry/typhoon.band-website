@@ -24,7 +24,19 @@ export function mixLabel(entry: CatEntry): string {
   return "Mix";
 }
 
-function stemsView(entry: CatEntry, stems: StemShares, admin: boolean): ClientStems | null {
+/**
+ * Changes whenever what an open player was allowed to play may have changed:
+ * the stems, the version's files (the master is one of them) and, for a
+ * band member, the shares they were given under (a hide and re-share is a
+ * new approval, also when the contents are the same). The admin's player is
+ * not reset by sharing.
+ */
+function stemsGen(entry: CatEntry, admin: boolean, sharedAt: number | undefined, stemsAt: number | undefined) {
+  const shares = admin ? "admin" : `${sharedAt ?? 0}|${stemsAt ?? 0}`;
+  return sha256(`gen|${stemsSig(entry) ?? ""}|${entrySig(entry)}|${shares}`).slice(0, 16);
+}
+
+function stemsView(entry: CatEntry, stems: StemShares, admin: boolean, sharedAt: number | undefined): ClientStems | null {
   const s = entry.stems;
   if (!s || (!admin && !stems.live.has(entry.id))) return null;
   const out: ClientStems = {
@@ -33,7 +45,7 @@ function stemsView(entry: CatEntry, stems: StemShares, admin: boolean): ClientSt
     duration: s.duration,
     tracks: s.tracks.map((t) => ({ id: t.id, label: t.label, group: t.group, size: t.size })),
     master: file(entry.files.find((f) => f.id === s.master)),
-    gen: sha256(`gen|${stemsSig(entry) ?? ""}`).slice(0, 16),
+    gen: stemsGen(entry, admin, sharedAt, stems.live.get(entry.id)),
   };
   if (admin) {
     out.shared = stems.live.has(entry.id);
@@ -60,7 +72,7 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     compare: file(compare),
     extras: extras.map((f) => file(f)!),
     hasInfo: entry.info.length > 0 || !!entry.qc,
-    stems: stemsView(entry, stems, admin),
+    stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
   if (admin) {
     out.shared = shared.has(entry.id);

@@ -93,11 +93,20 @@ export function forgetBindings() {
 
 /**
  * Is the file the source sends still the imported one? Its size must match
- * and its Last-Modified the bound one (bound now if none is yet). A missing
- * Last-Modified counts as changed (fail closed). Throws when the store is
- * unreachable.
+ * and its Last-Modified the bound one. A missing Last-Modified counts as
+ * changed (fail closed). Throws when the store is unreachable.
+ *
+ * Only the admin's fetches (and a share) bind a file that has no binding
+ * yet. A band member's fetch never does: what the band gets must have been
+ * bound by the admin's listening or sharing, also for a share that is older
+ * than the bindings. Without one it is refused like a changed file.
  */
-export async function checkSourceFile(store: Store, file: SourceRef, chunk: { total: number; modified?: number }): Promise<boolean> {
+export async function checkSourceFile(
+  store: Store,
+  file: SourceRef,
+  chunk: { total: number; modified?: number },
+  opts: { bind: boolean } = { bind: true },
+): Promise<boolean> {
   if (chunk.total !== file.size || chunk.modified === undefined || !Number.isFinite(chunk.modified)) return false;
   const key = bindKey(file);
   let ref = bound.get(key);
@@ -107,6 +116,7 @@ export async function checkSourceFile(store: Store, file: SourceRef, chunk: { to
       return doc && typeof doc.lm === "number" && Number.isFinite(doc.lm) ? doc.lm : undefined;
     };
     ref = await read();
+    if (ref === undefined && !opts.bind) return false;
     // Created only once: of two first fetches at the same time, one binds
     // and the other is checked against it.
     if (ref === undefined) {

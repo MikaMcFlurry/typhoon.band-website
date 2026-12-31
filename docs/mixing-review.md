@@ -52,8 +52,12 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   Mika listens, at the latest when the version or its tracks are shared (the share
   route then checks every file with a one-byte request). Every later fetch must bring
   the same `Last-Modified`, otherwise the audio route answers `409` and a share is
-  refused. A missing `Last-Modified` counts as changed. After "Ordner neu einlesen" the
-  file is a new file (new fingerprint), hidden for the band until Mika shares again.
+  refused. A missing `Last-Modified` counts as changed. A band member's fetch never
+  creates a binding: a file without one (a share older than the bindings) is refused
+  with `409` until Mika has listened to it or shared it again. After "Ordner neu
+  einlesen" the file is a new file (new fingerprint), hidden for the band until Mika
+  shares again. Known limit: a replacement with exactly the same size and the same
+  `Last-Modified` cannot be told apart without the Drive API, which is not used.
   Every audio answer carries a short tag of the imported file (`X-Mix-File`); the
   multitrack player refuses to mix chunks with different tags.
 - **Fresh checks per request.** Every band request (catalog, audio range, info, feedback)
@@ -236,11 +240,19 @@ sessions and notes, are never read.
 - Notes written in the multitrack player (mode `stems`) remember which tracks they
   were about. The band sees them only while exactly those tracks are shared; a band
   member cannot add one while the tracks are hidden (`404`). Mika always sees them.
+  An open page reads the notes again whenever the shares it sees change, so such a
+  note also disappears without a reload.
 - An open page asks for the catalog again every 45 seconds while it is visible, and
-  when it comes back into view. If the tracks were withdrawn or changed, the player
-  stops, drops what it loaded and says so. When "play" is pressed and the server's last
-  answer is more than 15 seconds old, the player asks it once more first, so a withdrawn
-  share also stops tracks that are fully loaded.
+  when it comes back into view. If the tracks were withdrawn or changed, or the version
+  or its tracks were hidden and shared again in between, the player stops, drops what
+  it loaded and says so. If the version that plays in stereo is withdrawn, it stops and
+  the next shared version is loaded without playing.
+- The multitrack player also asks the server itself, independent of the page and also
+  in a hidden tab: playback (play, resume, a jump) starts only with a yes from the last
+  15 seconds, and while it plays it asks again every 12 seconds. Only an answer for a
+  track counts (for a band member the server checks the version and its tracks share).
+  A refusal ends the player; without any answer for 90 seconds (no connection) it
+  pauses and says why, and a start that gets no answer after three tries does the same.
 - The band view of a version carries only what the player needs: sample rate, length,
   sum, track ids, labels, groups and sizes, and the master's id. It never shows file
   names, folder ids, revisions or share state.
@@ -257,9 +269,10 @@ sessions and notes, are never read.
   offers "Erneut versuchen" (a fresh start at the same position) and "Zurück zu
   Stereo". Leaving the track view after such an error and coming back also starts
   fresh. If only the
-  master fails (gone, replaced, unexpected answer, network), A/B is switched off with
-  the reason and the tracks keep playing; a missing or replaced master also makes the
-  player ask the server about the tracks at once, so a withdrawn release stops them.
+  master fails (gone, replaced, unexpected answer, network, a decode or alignment
+  error), A/B is switched off with the reason and the tracks keep playing; a missing or
+  replaced master also makes the player ask the server about the tracks at once, so a
+  withdrawn release stops them.
 - **Sample-exact timing.** Every MP3 is scanned for its frame positions. It is decoded
   in segments of 96 frames, starting 8 frames early and ending 2 late, and from each
   decode exactly the segment's samples are cut. Every track's segment *k* covers the
