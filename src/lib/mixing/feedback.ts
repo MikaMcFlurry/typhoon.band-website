@@ -248,7 +248,8 @@ export function acceptedRows(catalog: Catalog, titles: Record<string, string>, e
       let found: { take: string; version: string; num: number } | null = null;
       for (const take of song.takes) {
         const e = take.entries.find((x) => x.id === ev.entryId);
-        if (e) found = { take: take.code ? `Take ${take.code}` : "", version: `${e.code} – ${e.label}`, num: e.num ?? 999 };
+        const takeName = take.kind === "production" ? `Produktionsmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
+        if (e) found = { take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999 };
       }
       if (!found) continue;
       rows.push({

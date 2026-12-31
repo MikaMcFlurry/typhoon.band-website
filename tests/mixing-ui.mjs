@@ -274,6 +274,51 @@ await check("admin phone layout 390: no overflow", async () => {
   await c.close();
 });
 
+// ── Production mixes (separate folder, finished sets only) ───────────────
+await check("production mix: admin sees the new group first and plays it; earlier versions stay", async () => {
+  const r = await ap.evaluate(async () => {
+    const h = { "content-type": "application/json", "x-mix": "1" };
+    const set = await fetch("/api/mixing/admin/production", { method: "POST", headers: h, body: JSON.stringify({ folder: "ph-produktion", archiveDate: "29.12" }) });
+    const sync = await fetch("/api/mixing/admin/sync", { method: "POST", headers: h, body: "{}" });
+    return { set: set.status, sync: sync.status, added: sync.ok ? (await sync.json()).added : null };
+  });
+  assert(r.set === 200 && r.sync === 200 && r.added === 5, JSON.stringify(r));
+  await ap.reload();
+  const panel = song(ap, "01");
+  await panel.waitFor({ timeout: 15000 });
+  if (!(await panel.getAttribute("data-open"))) await panel.locator(".mx-song-head").click();
+  const takes = panel.getByRole("group", { name: "Take" });
+  const prod = takes.getByRole("button", { name: /^Produktionsmix/ });
+  assert((await prod.getAttribute("aria-pressed")) === "true", "production take preselected");
+  const chips = await panel.getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();
+  assert(JSON.stringify(chips) === JSON.stringify(["V1 Originalorgel", "V1 ohne Orgel", "V1 neue Orgel", "Hörvergleich"]), "chips " + chips.join(","));
+  assert((await panel.locator(".mx-entry .mx-badge", { hasText: "Produktionsmix" }).count()) === 1, "production badge");
+  assert((await panel.getByRole("button", { name: "Für Band freigeben" }).count()) === 1, "not shared yet");
+  if (!canSkipAudio) {
+    await panel.getByRole("button", { name: "Abspielen" }).click();
+    await ap.waitForFunction(() => (document.querySelector(".mx-song[data-open] audio")?.currentTime ?? 0) > 1.2, null, { timeout: 15000 });
+    await panel.getByRole("button", { name: "Pause" }).click();
+  }
+  await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V1 ohne Orgel", exact: true }).click();
+  await noOverflow(ap, "admin production 1280");
+  await shot(ap, "admin-produktion-1280");
+  await ap.setViewportSize({ width: 390, height: 844 });
+  await sleep(300);
+  await noOverflow(ap, "admin production 390");
+  await shot(ap, "admin-produktion-390");
+  await ap.setViewportSize({ width: 1280, height: 860 });
+  await takes.getByRole("button", { name: /^Bisherige Versionen/ }).click();
+  const old = await panel.getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();
+  assert(old.includes("V01") && old.includes("V02"), "earlier versions " + old.join(","));
+});
+await check("production mix: band sees nothing new without a share", async () => {
+  await bp.reload();
+  await song(bp, "01").locator(".mx-song-head").click();
+  const chips = await song(bp, "01").getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();
+  assert(JSON.stringify(chips) === JSON.stringify(["V01"]), "band chips " + chips.join(","));
+  assert((await bp.getByText("Produktionsmix").count()) === 0, "band sees no production mix");
+});
+
 await browser.close();
 console.log(`[${ENGINE}]\n` + results.join("\n"));
 console.log(failures ? `\n${failures} FAILED` : "\nall passed");

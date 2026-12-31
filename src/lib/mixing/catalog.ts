@@ -1,5 +1,6 @@
 import { isOpaqueId, sha256 } from "./crypto.ts";
 import { importCatalog, parseQc, sanitizeInfo } from "./importer.ts";
+import { importProduction, type ProductionOptions } from "./production.ts";
 import { delTree, getJSON, putJSON, type Store } from "./store.ts";
 import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source } from "./types.ts";
 
@@ -25,7 +26,13 @@ export function forgetCatalogCache() {
   cache = null;
 }
 
-export async function syncCatalog(store: Store, source: Source, root: string, idKey: string) {
+export async function syncCatalog(
+  store: Store,
+  source: Source,
+  root: string,
+  idKey: string,
+  production: ProductionOptions | null = null,
+) {
   const now = Date.now();
   const lock = await getJSON<{ at: number }>(store, SYNC_LOCK);
   if (lock && now - lock.at < 120_000) return { ok: false as const, reason: "läuft bereits" };
@@ -33,6 +40,7 @@ export async function syncCatalog(store: Store, source: Source, root: string, id
   try {
     const prev = await getJSON<Catalog>(store, CATALOG_KEY);
     const { catalog } = await importCatalog(source, root, idKey, prev, now);
+    await importProduction(source, production, idKey, prev, catalog);
     await putJSON(store, CATALOG_KEY, catalog);
     cache = { at: Date.now(), data: catalog };
     const before = new Set(prev ? allEntries(prev).map((x) => x.entry.id) : []);

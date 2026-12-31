@@ -13,6 +13,7 @@ export type PlayerFocus = { songId: string; entryId: string; pos: number | null 
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
   candidate: "T3-Kandidat",
+  production: "Produktionsmix",
   // The code already says what these are.
   comparison: null,
   loose: null,
@@ -61,12 +62,18 @@ export default function SongPanel({
   const all = useMemo<Located[]>(
     () =>
       song.takes.flatMap((t) =>
-        t.entries.map((entry) => ({ entry, takeId: t.id, takeCode: t.code && t.code !== "A/B" ? t.code : null, takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "" })),
+        t.entries.map((entry) =>
+          t.kind === "production"
+            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label }
+            : { entry, takeId: t.id, takeCode: t.code && t.code !== "A/B" ? t.code : null, takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "" },
+        ),
       ),
     [song],
   );
   const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
-  const firstTake = song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
+  // The production mix opens first; the earlier versions stay one tap away.
+  const hasProduction = song.takes.some((t) => t.kind === "production");
+  const firstTake = song.takes.find((t) => t.kind === "production") ?? song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
   const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
   const [entryId, setEntryId] = useState(() => focusLoc?.entry.id ?? pickDefault(firstTake.entries)?.id ?? "");
   const [prevId, setPrevId] = useState<string | null>(null);
@@ -407,7 +414,15 @@ export default function SongPanel({
             <div className="mx-row" role="group" aria-label="Take">
               {song.takes.map((t) => (
                 <button key={t.id} type="button" className="mx-chip" aria-pressed={t.id === take.id} onClick={() => chooseTake(t.id)}>
-                  {t.code ? (t.code === "A/B" ? "A/B-Vergleich" : `Take ${t.code}`) : "Song"}
+                  {t.kind === "production"
+                    ? "Produktionsmix"
+                    : t.code
+                      ? t.code === "A/B"
+                        ? "A/B-Vergleich"
+                        : `Take ${t.code}`
+                      : hasProduction
+                        ? "Bisherige Versionen"
+                        : "Song"}
                   {t.label && t.code !== "A/B" ? <span className="mx-chip-sub">{t.label}</span> : null}
                 </button>
               ))}

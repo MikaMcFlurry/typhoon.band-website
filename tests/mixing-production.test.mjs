@@ -1,0 +1,287 @@
+// Unit tests for the production mixes ("Produktionsmix V1") of /mixing.
+// Run: node --test tests/. Placeholder source and made-up listings only.
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { importCatalog } from "../src/lib/mixing/importer.ts";
+import { folderIdFrom, importProduction, normalizeDay, PRODUCTION_KEY, readProductionConfig } from "../src/lib/mixing/production.ts";
+import { PlaceholderSource, PLACEHOLDER_PRODUCTION, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
+import { MemoryStore, putJSON } from "../src/lib/mixing/store.ts";
+import { allEntries, entrySig, liveShares, setShared, shareDocs, syncCatalog } from "../src/lib/mixing/catalog.ts";
+import { catalogView } from "../src/lib/mixing/view.ts";
+
+const ID_KEY = "test-id-key-0123456789abcdef0123456789";
+const OPTS = { folder: PLACEHOLDER_PRODUCTION, archiveDate: "29.12" };
+
+class Recording extends PlaceholderSource {
+  listed = [];
+  read = [];
+  async listFolder(id) {
+    this.listed.push(id);
+    return super.listFolder(id);
+  }
+  async fetchText(id, max) {
+    this.read.push(id);
+    return super.fetchText(id, max);
+  }
+}
+
+async function build(opts = OPTS, src = new Recording(), prev = null) {
+  const { catalog } = await importCatalog(src, PLACEHOLDER_ROOT, ID_KEY, prev, Date.UTC(2026, 11, 31));
+  await importProduction(src, opts, ID_KEY, prev, catalog);
+  return { src, catalog };
+}
+
+const session = (role) => ({ role, name: role === "admin" ? "Mika" : "Jonas", nameKey: "k", created: 0, expires: Date.now() + 1e6, hash: "h" });
+const earlier = (cat) => allEntries(cat).filter((x) => x.take.kind !== "production").map((x) => [x.song.id, x.take.id, x.entry.id, entrySig(x.entry)]);
+
+test("production: finished variants join song 01 as their own group in front; earlier versions unchanged", async () => {
+  const { catalog: plain } = await build(null);
+  const { src, catalog } = await build();
+  assert.deepEqual(earlier(catalog), earlier(plain), "earlier versions keep ids and contents");
+
+  const s1 = catalog.songs.find((s) => s.code === "01");
+  const [group, ...rest] = s1.takes;
+  assert.deepEqual(rest, plain.songs.find((s) => s.code === "01").takes);
+  assert.equal(group.kind, "production");
+  assert.equal(group.label, "Aufnahme 29.12.");
+  assert.deepEqual(
+    group.entries.map((e) => [e.kind, e.code]),
+    [
+      ["production", "V1 Originalorgel"],
+      ["production", "V1 ohne Orgel"],
+      ["production", "V1 neue Orgel"],
+      ["comparison", "Hörvergleich"],
+    ],
+  );
+  const [withOrgan, without, other, cmp] = group.entries;
+  assert.equal(withOrgan.label, "Produktionsmix V1 · Aufnahme 29.12. · Originalorgel");
+  assert.equal(withOrgan.num, 1);
+  assert.equal(withOrgan.current, false);
+  assert.deepEqual(
+    withOrgan.files.map((f) => [f.name, f.role, f.label]),
+    [
+      ["Hörmix – Originalorgel – Testlied V1.mp3", "hoerkopie", "V1 Originalorgel · Hörmix"],
+      ["01-6-V1-gleich-laut.mp3", "compare", "V1 Originalorgel · gleich laut"],
+    ],
+  );
+  assert.equal(withOrgan.main, withOrgan.files[0].id);
+  assert.equal(withOrgan.compare, withOrgan.files[1].id);
+  assert.deepEqual(withOrgan.info.map((i) => i.name), ["V1-Info.txt", "V1-Aenderungsbericht.txt"]);
+  assert.deepEqual(without.files.map((f) => f.name), ["Hörmix – Ohne Orgel – Testlied V1.mp3", "01-7-V1-ohne-Orgel-gleich-laut.mp3"]);
+  assert.deepEqual(other.files.map((f) => f.name), ["Hörmix – Neue Orgel – Testlied V1.mp3", "01-8-V1-neue-Orgel-gleich-laut.mp3"]);
+  assert.deepEqual(
+    cmp.files.map((f) => [f.label, f.role]),
+    [
+      ["T3 A gleich laut", "compare"],
+      ["T3 A gegen V1 im Wechsel", "other"],
+    ],
+  );
+  assert.equal(new Set(group.entries.map((e) => e.id)).size, 4, "one entry (share, rating, notes) per variant");
+
+  // Read only what is needed: never single tracks, other folders or files.
+  for (const id of ["ph-p1-st", "ph-p-notes"]) assert.ok(!src.listed.includes(id), id + " must not be listed");
+  assert.ok(!src.read.some((id) => id.startsWith("ph-p")), "nothing of the production is read during the import");
+  const json = JSON.stringify(catalog);
+  for (const s of [".wav", "Premaster", "Spur-01", "Arbeitsplan", "Testlied V2", "Unfertig"]) assert.ok(!json.includes(s), s);
+
+  // Another recording day: a song of its own, named verbatim after its folder.
+  assert.equal(catalog.songs.length, 4);
+  const own = catalog.songs[3];
+  assert.equal(own.code, "03");
+  assert.equal(own.label, "Zweites Testlied (Platzhalter) · Aufnahme 30.12.");
+  assert.deepEqual(own.takes.map((t) => [t.kind, t.label]), [["production", "Aufnahme 30.12."]]);
+  assert.deepEqual(own.takes[0].entries.map((e) => [e.code, e.compare, e.files[0].label]), [["V1", null, "V1 · Hörkopie"]], "the earlier naming scheme");
+
+  // Unfinished versions stay out; notes carry counts only.
+  assert.equal(catalog.complete, true);
+  for (const w of [
+    "Produktion 29.12 · 01: 1 unvollständige Fassung übersprungen.",
+    "Produktion 29.12 · 02: 1 unvollständige Fassung übersprungen.",
+    "Produktion: 1 Ordner ohne „TT.MM – Nr Titel“ übersprungen.",
+  ]) {
+    assert.ok(catalog.warnings.includes(w), w);
+  }
+});
+
+test("production: without a recording day every set is its own song; entry ids do not depend on placement", async () => {
+  const { catalog: joined } = await build();
+  const { catalog: apart } = await build({ folder: PLACEHOLDER_PRODUCTION, archiveDate: null });
+  assert.deepEqual(apart.songs.map((s) => s.code), ["01", "02", "03", "01", "03"]);
+  assert.equal(apart.songs[3].label, "Testlied (Platzhalter) · Aufnahme 29.12.");
+  assert.ok(!apart.songs.slice(0, 3).some((s) => s.takes.some((t) => t.kind === "production")));
+  const ids = (cat) => allEntries(cat).filter((x) => x.take.kind === "production").map((x) => x.entry.id).sort();
+  assert.deepEqual(ids(apart), ids(joined));
+});
+
+test("production: unreadable folders keep the last state; re-import neither duplicates nor loses", async () => {
+  const { catalog: first } = await build();
+
+  class Broken extends PlaceholderSource {
+    async listFolder(id) {
+      if (id === PLACEHOLDER_PRODUCTION) throw Error("Drive listing failed (500)");
+      return super.listFolder(id);
+    }
+  }
+  const { catalog: kept } = await build(OPTS, new Broken(), first);
+  assert.deepEqual(kept.songs, first.songs);
+  assert.equal(kept.complete, false);
+  assert.ok(kept.warnings.includes("Produktionsordner nicht lesbar (letzter Stand bleibt)."));
+
+  class SetBroken extends PlaceholderSource {
+    async listFolder(id) {
+      if (id === "ph-p1") throw Error("Drive listing failed (500)");
+      return super.listFolder(id);
+    }
+  }
+  const { catalog: setKept } = await build(OPTS, new SetBroken(), first);
+  assert.deepEqual(setKept.songs, first.songs);
+  assert.ok(setKept.warnings.includes("Produktion 29.12 · 01: nicht lesbar (letzter Stand bleibt)."));
+
+  const { catalog: again } = await build(OPTS, new Recording(), first);
+  assert.deepEqual(again.songs, first.songs, "no duplicate group");
+
+  const { catalog: off } = await build(null, new Recording(), first);
+  assert.equal(off.songs.length, 3);
+  assert.ok(!off.songs.some((s) => s.takes.some((t) => t.kind === "production")), "switched off: group gone");
+  assert.deepEqual(earlier(off), earlier(first));
+});
+
+test("production: completeness gate (listening copy + master of the same version and variant + info, unique, plain variant names)", async () => {
+  const DIR = "dir";
+  const tree = {
+    prodTop000001: [["setFolder001", "29.12 – 05 Gate", DIR], ["looseFile001", "Notiz.txt", 10]],
+    setFolder001: [
+      ["a1", "S-V1-Hoerkopie.mp3", 1000],
+      ["a2", "S-V1-Master.wav", 0],
+      ["b1", "S-V2-Hoerkopie.mp3", 1000],
+      ["b2", "S-V2-Master.wav", 5000],
+      ["c1", "S-V3-Hoerkopie.mp3", 1000],
+      ["c2", "S-V3-Master.wav", 5000],
+      ["c3", "V3-Info.txt", 20],
+      ["d1", "S-V3-aB3dE5fG7hJ9kLm2-Hoerkopie.mp3", 1000],
+      ["d2", "S-V3-aB3dE5fG7hJ9kLm2-Master.wav", 5000],
+      ["e1", "A-V4-Hoerkopie.mp3", 1000],
+      ["e2", "B-V4-Hörkopie.mp3", 1000],
+      ["e3", "A-V4-Master.wav", 5000],
+      ["e4", "B-V4-Master.wav", 5000],
+      ["e5", "V4-Info.txt", 20],
+      ["f1", "S-V1-Hoerkopie.mp3.part", 1000],
+      // The other naming scheme, in the same set.
+      ["h1", "Hörmix – Ohne Orgel – Gate V3.mp3", 1000],
+      ["h2", "Master – Ohne Orgel – Gate V3.wav", 5000],
+      ["h3", "Premaster – Ohne Orgel – Gate V3.wav", 5000],
+      ["i1", "Hörmix – Neue Orgel – Gate V3.mp3", 1000],
+      ["i2", "Premaster – Neue Orgel – Gate V3.wav", 5000],
+      ["j1", "Hörmix – Mit Orgel – Gate V3.wav", 5000],
+      ["k1", "Hörmix – Gate V5.mp3", 0],
+      ["k2", "Master – Gate V5.wav", 5000],
+      ["k3", "V5-Info.txt", 20],
+      ["g1", "Vergleich", DIR],
+      ["g2", "Vergleich", DIR],
+    ],
+  };
+  const listed = [];
+  const source = {
+    kind: "drive",
+    async listFolder(id) {
+      listed.push(id);
+      if (!tree[id]) throw Error("Drive listing failed (404)");
+      const items = tree[id].map(([iid, name, size]) => ({
+        id: iid,
+        name,
+        mime: size === DIR ? "application/vnd.google-apps.folder" : /\.mp3$/.test(name) ? "audio/mpeg" : /\.wav$/.test(name) ? "audio/wav" : "text/plain",
+        size: size === DIR ? 0 : size,
+        modified: Date.UTC(2026, 11, 31),
+        folder: size === DIR,
+      }));
+      return { items, complete: true };
+    },
+    async fetchText() {
+      throw Error("not read during import");
+    },
+    async fetchAudio() {
+      throw Error("no audio");
+    },
+  };
+  const cat = { v: 1, importedAt: 0, complete: true, warnings: [], indexName: null, indexStand: null, songs: [] };
+  await importProduction(source, { folder: "prodTop000001", archiveDate: "29.12" }, ID_KEY, null, cat);
+  assert.equal(cat.songs.length, 1);
+  assert.equal(cat.songs[0].label, "Gate · Aufnahme 29.12.");
+  // V3 plain + "Ohne Orgel" (named scheme) are complete; the plain one is
+  // "mit Orgel" because its pair without organ exists. Incomplete: V1 (empty
+  // master), V2 (no info), the id-like variant, both V4 (not unique), "Neue
+  // Orgel" (only a premaster) and V5 (empty listening copy). A WAV named like
+  // a listening copy is not one.
+  assert.deepEqual(cat.songs[0].takes[0].entries.map((e) => [e.code, e.files[0].label]), [
+    ["V3 mit Orgel", "V3 mit Orgel · Hörkopie"],
+    ["V3 ohne Orgel", "V3 ohne Orgel · Hörmix"],
+  ]);
+  assert.ok(cat.warnings.includes("Produktion 29.12 · 05: 7 unvollständige Fassungen übersprungen."), cat.warnings.join(" | "));
+  assert.ok(cat.warnings.includes("Produktion 29.12 · 05: Vergleich nicht übernommen (mehr als ein Ordner)."));
+  assert.ok(!listed.includes("g1") && !listed.includes("g2"));
+});
+
+test("production settings: folder links, ids and recording days are validated", async () => {
+  assert.equal(folderIdFrom("https://drive.google.com/drive/folders/abcDEF123456_-x?usp=sharing"), "abcDEF123456_-x");
+  assert.equal(folderIdFrom(" https://drive.google.com/drive/u/0/folders/abcDEF123456 "), "abcDEF123456");
+  assert.equal(folderIdFrom("abcDEF123456"), "abcDEF123456");
+  for (const bad of ["https://evil.example/drive/folders/abcDEF123456", "../etc/passwd", "short", "", 42, null, "a".repeat(101)]) {
+    assert.equal(folderIdFrom(bad), null, String(bad));
+  }
+  assert.equal(normalizeDay("29.12"), "29.12");
+  assert.equal(normalizeDay("29.12."), "29.12");
+  assert.equal(normalizeDay("1.2"), "01.02");
+  for (const bad of ["31.13", "0.12", "29-12", "29.12.2026", 2912, null]) assert.equal(normalizeDay(bad), null, String(bad));
+
+  const store = new MemoryStore();
+  assert.equal(await readProductionConfig(store), null);
+  await putJSON(store, PRODUCTION_KEY, { v: 1, folder: "../x", archiveDate: "29.12", at: 1 });
+  assert.equal(await readProductionConfig(store), null, "an invalid id is ignored");
+  await putJSON(store, PRODUCTION_KEY, { v: 1, folder: "abcDEF123456", archiveDate: "29.12.", at: 1 });
+  assert.deepEqual(await readProductionConfig(store), { v: 1, folder: "abcDEF123456", archiveDate: "29.12", at: 1 });
+});
+
+test("production: hidden from the band until shared, shares of earlier versions stay valid", async () => {
+  const store = new MemoryStore();
+  const src = new PlaceholderSource();
+  const r1 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY);
+  const old = allEntries(r1.catalog).find((x) => x.song.code === "01" && x.entry.code === "V01").entry;
+  await setShared(store, old.id, { sig: entrySig(old) });
+
+  const r2 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  assert.ok(r2.ok);
+  assert.equal(r2.added, 5, "four entries in song 01 and one in the other recording day");
+  let { live, changed } = liveShares(r2.catalog, await shareDocs(store));
+  assert.deepEqual([...live.keys()], [old.id], "the earlier share still holds");
+  assert.equal(changed.size, 0);
+
+  const band = catalogView(r2.catalog, session("band"), live, {}, true);
+  assert.deepEqual(allIds(band), [old.id], "band sees only the earlier shared version");
+  const admin = catalogView(r2.catalog, session("admin"), live, {}, true);
+  const s1 = admin.songs.find((s) => s.code === "01");
+  assert.equal(s1.takes[0].kind, "production");
+  assert.equal(s1.takes[1].kind, undefined);
+  assert.ok(s1.takes[0].entries.every((e) => e.shared === false));
+  assert.equal(s1.takes[0].entries[0].mix, "Hörmix (MP3)");
+  // The production song of the other recording day (own song, older scheme).
+  const own = admin.songs.find((s) => s.code === "03" && s.takes[0].kind === "production");
+  assert.equal(own.takes[0].entries[0].mix, "Hörkopie (MP3)");
+  assert.ok(!JSON.stringify(admin).includes("ph-p"), "no source ids reach the client");
+
+  const prod = allEntries(r2.catalog).find((x) => x.entry.code === "V1 ohne Orgel").entry;
+  await setShared(store, prod.id, { sig: entrySig(prod) });
+  ({ live } = liveShares(r2.catalog, await shareDocs(store)));
+  const band2 = catalogView(r2.catalog, session("band"), live, {}, true);
+  assert.deepEqual(allIds(band2).sort(), [old.id, prod.id].sort());
+  const t = band2.songs[0].takes[0];
+  assert.deepEqual([t.kind, t.entries.map((e) => e.code)], ["production", ["V1 ohne Orgel"]], "exactly the shared variant");
+
+  const r3 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  assert.equal(r3.added, 0, "a repeated import adds nothing");
+  assert.equal(liveShares(r3.catalog, await shareDocs(store)).live.size, 2, "both shares still hold");
+});
+
+function allIds(view) {
+  return view.songs.flatMap((s) => s.takes.flatMap((t) => t.entries.map((e) => e.id)));
+}
