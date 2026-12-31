@@ -209,8 +209,10 @@ export default function SongPanel({
   // file was loaded under (new import, hide and re-share), or a refusal,
   // stops the player and empties it. The last confirmed answer is kept per
   // loaded source across pauses: without any answer for 90 s it pauses, and
-  // a new start after that needs an answer within the time limit.
-  const stereoOk = useRef<{ key: string | null; at: number }>({ key: null, at: 0 });
+  // a new start after that owes an answer within the time limit. A start that
+  // still owes one (paused before it came) stops the next start at once; its
+  // check runs on, and an answer lets the start after that play.
+  const stereoOk = useRef<{ key: string | null; at: number; owed: boolean }>({ key: null, at: 0, owed: false });
   useEffect(() => {
     if (admin || stemsOn || !playing || !fileId) return;
     let over = false;
@@ -222,10 +224,14 @@ export default function SongPanel({
       if (drop) load(null);
       setAudioError(msg);
     };
-    const check = async () => {
+    const check = async (start: boolean) => {
       const held = loaded.current;
       if (busy || over || !held || !held.startsWith(`${fileId}#`)) return;
-      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now() };
+      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now(), owed: false };
+      if (start && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) {
+        if (stereoOk.current.owed) halt(OFFLINE_MSG, false);
+        stereoOk.current.owed = true;
+      }
       busy = true;
       try {
         const res = await fetch(`/api/mixing/audio/${fileId}`, {
@@ -235,11 +241,16 @@ export default function SongPanel({
           signal: timeoutSignal(CHECK_TIMEOUT_MS),
         });
         await res.body?.cancel().catch(() => undefined);
-        if (over || loaded.current !== held) return;
-        if (res.ok) {
-          if (res.headers.get("X-Mix-Entry-Gen") !== held.slice(fileId.length + 1)) return halt(CHANGED_MSG, true);
-          stereoOk.current = { key: held, at: Date.now() };
+        if (loaded.current !== held) return;
+        // A confirmed answer counts even after a pause, so the next start may play.
+        if (res.ok && res.headers.get("X-Mix-Entry-Gen") === held.slice(fileId.length + 1)) {
+          stereoOk.current = { key: held, at: Date.now(), owed: false };
           setAudioError((e) => (e === OFFLINE_MSG ? null : e));
+          return;
+        }
+        if (over) return;
+        if (res.ok) {
+          return halt(CHANGED_MSG, true);
         } else if (res.status === 401) {
           halt("Abgemeldet.", true);
           window.dispatchEvent(new Event("mix:signed-out"));
@@ -254,8 +265,8 @@ export default function SongPanel({
       }
       if (!over && stereoOk.current.key === held && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) halt(OFFLINE_MSG, false);
     };
-    void check();
-    const id = setInterval(() => void check(), STEREO_CHECK_MS);
+    void check(true);
+    const id = setInterval(() => void check(false), STEREO_CHECK_MS);
     return () => {
       over = true;
       clearInterval(id);
