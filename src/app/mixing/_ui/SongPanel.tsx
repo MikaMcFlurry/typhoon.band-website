@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteStatus, Role } from "@/lib/mixing/types";
+import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
 import { fmtClock, fmtDate, getJson, send } from "./api";
+import StemPanel from "./stems/StemPanel";
+import { preloadEngine, useStems } from "./stems/useStems";
 
 type Mode = "matched" | "original";
+type Playback = "stereo" | "stems";
 
 /** Where the admin wants the player to start (from the notes overview). */
 export type PlayerFocus = { songId: string; entryId: string; pos: number | null };
@@ -24,6 +27,8 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
   abgelehnt: "Abgelehnt",
   erledigt: "Erledigt",
 };
+
+type ShareResult = { shared: Record<string, number>; changed: string[]; stems: Record<string, number>; stemsChanged: string[] };
 
 type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string };
 
@@ -48,13 +53,16 @@ export default function SongPanel({
   song,
   role,
   focus,
+  placeholder = false,
   onShared,
   onTitle,
 }: {
   song: ClientSong;
   role: Role;
   focus?: PlayerFocus | null;
-  onShared: (shared: Record<string, number>, changed: string[]) => void;
+  /** Test mode: enables the multitrack test hooks. */
+  placeholder?: boolean;
+  onShared: (shared: Record<string, number>, changed: string[], stems?: Record<string, number>, stemsChanged?: string[]) => void;
   onTitle: (songId: string, title: string) => void;
 }) {
   const admin = role === "admin";
@@ -90,6 +98,11 @@ export default function SongPanel({
   const [duration, setDuration] = useState(0);
   const [waiting, setWaiting] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
+
+  // ── Tracks ("Spuren"): the multitrack player of this version ───────────
+  const [playback, setPlayback] = useState<Playback>("stereo");
+  const st = useStems(entry?.id, entry?.stems, { debug: placeholder });
+  const stemsOn = playback === "stems" && !!entry?.stems;
 
   /** Load a file; keeps the position and the play state (A/B switching). */
   const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean } = {}) => {
@@ -139,13 +152,39 @@ export default function SongPanel({
   function select(nextId: string, opts: { at?: number; autoplay?: boolean } = {}) {
     const next = all.find((x) => x.entry.id === nextId);
     if (!next) return;
+    if (nextId === entryId && stemsOn) return;
+    // Another version plays in stereo again, from where the tracks were.
+    const fromStems = stemsOn ? { at: st.now(), autoplay: !!st.snap?.playing } : {};
+    if (stemsOn) st.pause();
+    setPlayback("stereo");
     if (nextId !== entryId) {
       setPrevId(entryId);
       setEntryId(nextId);
       setTakeId(next.takeId);
     }
     setExtraId(null);
-    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep: true, ...opts });
+    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep: true, ...fromStems, ...opts });
+  }
+
+  /** Stereo file or the tracks; the position carries over. */
+  function choosePlayback(p: Playback) {
+    if (!entry?.stems || p === playback) return;
+    const a = audioRef.current;
+    if (p === "stems") {
+      const at = a?.currentTime ?? time;
+      const was = !!a && !a.paused && !a.ended;
+      a?.pause();
+      setPlayback("stems");
+      void preloadEngine();
+      if (st.engine) st.load({ at, play: was });
+      else st.seek(at);
+    } else {
+      const at = st.now();
+      const was = !!st.snap?.playing;
+      st.pause();
+      setPlayback("stereo");
+      load(file?.id ?? null, { at, autoplay: was });
+    }
   }
 
   function chooseTake(id: string) {
@@ -168,6 +207,7 @@ export default function SongPanel({
   }
 
   function togglePlay() {
+    if (stemsOn) return st.toggle();
     const a = audioRef.current;
     if (!a || !file) return;
     if (!loaded.current) load(file.id);
@@ -176,6 +216,7 @@ export default function SongPanel({
   }
 
   function seekTo(t: number) {
+    if (stemsOn) return st.seek(Math.max(0, t));
     const a = audioRef.current;
     if (!a) return;
     const max = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - 0.05 : t;
@@ -186,7 +227,10 @@ export default function SongPanel({
   /** Jump to a note: right version, right place, and play. */
   function playNote(n: ClientNote) {
     const at = n.pos ?? 0;
-    if (n.entryId === entry?.id) {
+    if (n.entryId === entry?.id && stemsOn) {
+      st.seek(at);
+      st.play();
+    } else if (n.entryId === entry?.id) {
       seekTo(at);
       audioRef.current?.play().catch(() => undefined);
     } else {
@@ -243,7 +287,7 @@ export default function SongPanel({
   const [cat, setCat] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const nowPos = () => audioRef.current?.currentTime ?? time;
+  const nowPos = () => (stemsOn ? st.now() : (audioRef.current?.currentTime ?? time));
   function capturePin() {
     if (pinAt !== null || text.trim()) return;
     const t = nowPos();
@@ -252,6 +296,35 @@ export default function SongPanel({
       setWithTime(true);
     }
   }
+  /** What was actually playing (a version with only a level-matched file is "matched"). */
+  function noteMode(): NoteMode {
+    if (!entry) return null;
+    if (stemsOn) {
+      if (st.snap?.view !== "master") return "stems";
+      const m = entry.stems?.master;
+      return !m ? null : m.id === entry.compare?.id ? "matched" : "original";
+    }
+    return extraId || !file ? null : file.id === entry.compare?.id ? "matched" : "original";
+  }
+
+  // The listener's fader settings as a note for Mika (never applied anywhere).
+  const [suggest, setSuggest] = useState<"idle" | "saving" | "saved">("idle");
+  const stMix = st.mix;
+  const curEntryId = entry?.id;
+  useEffect(() => setSuggest("idle"), [stMix, curEntryId]);
+  async function saveSuggestion(textValue: string) {
+    if (!entry || suggest === "saving") return;
+    setSuggest("saving");
+    try {
+      await send("/api/mixing/feedback", { entryId: entry.id, kind: "note", text: textValue, pos: null, cat: "Balance & Raum", mode: "stems" });
+      setSuggest("saved");
+      await loadFeedback();
+    } catch (err) {
+      setSuggest("idle");
+      setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
+    }
+  }
+
   async function addNote(e: React.FormEvent) {
     e.preventDefault();
     if (!entry || saving || text.trim().length < 2) return;
@@ -264,8 +337,7 @@ export default function SongPanel({
         text,
         pos: withTime ? (pinAt ?? nowPos()) : null,
         cat: cat || null,
-        // What was actually playing (a version with only a level-matched file is "matched").
-        mode: extraId || !file ? null : file.id === entry.compare?.id ? "matched" : "original",
+        mode: noteMode(),
       });
       setText("");
       setPinAt(null);
@@ -305,7 +377,12 @@ export default function SongPanel({
 
   const [noteScope, setNoteScope] = useState<"entry" | "all">("entry");
   const shownNotes = notes.filter((n) => noteScope === "all" || n.entryId === entry?.id);
-  const markers = duration > 0 ? notes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= duration) : [];
+  // What the transport shows: the stereo file or the tracks.
+  const curTime = stemsOn ? st.time : time;
+  const curDuration = stemsOn ? (st.snap?.duration ?? entry?.stems?.duration ?? 0) : duration;
+  const curPlaying = stemsOn ? !!st.snap?.playing : playing;
+  const curWaiting = stemsOn ? !!st.snap?.waiting : waiting;
+  const markers = curDuration > 0 ? notes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
   const codeOf = (id: string) => all.find((x) => x.entry.id === id)?.entry.code ?? "?";
 
   // ── Admin: share + title ───────────────────────────────────────────────
@@ -316,11 +393,27 @@ export default function SongPanel({
     setShareBusy(true);
     setAdminError(null);
     try {
-      const res = await send<{ shared: Record<string, number>; changed: string[] }>(
+      const res = await send<ShareResult>(
         "/api/mixing/admin/share",
         entry.shared ? { entryId: entry.id, shared: false } : { entryId: entry.id, shared: true, rev: entry.rev },
       );
-      onShared(res.shared, res.changed);
+      onShared(res.shared, res.changed, res.stems, res.stemsChanged);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+  async function toggleStemsShare() {
+    if (!entry?.stems || shareBusy) return;
+    setShareBusy(true);
+    setAdminError(null);
+    try {
+      const res = await send<ShareResult>(
+        "/api/mixing/admin/share",
+        entry.stems.shared ? { entryId: entry.id, stems: false } : { entryId: entry.id, stems: true, stemsRev: entry.stems.rev },
+      );
+      onShared(res.shared, res.changed, res.stems, res.stemsChanged);
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
     } finally {
@@ -363,6 +456,8 @@ export default function SongPanel({
 
   if (!entry) return null;
   const hasBoth = !!(entry.main && entry.compare);
+  const stemView = st.snap?.view ?? "stems";
+  const canPlay = stemsOn ? st.snap?.phase !== "error" : !!file;
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
 
@@ -460,10 +555,41 @@ export default function SongPanel({
                 </button>
               </div>
             )}
+            {admin && entry.stems && (
+              <div className="mx-share mt-2">
+                <p className="mono text-chalk-2">
+                  {entry.stems.shared
+                    ? `Spuren für die Band freigegeben seit ${fmtDate(entry.stems.sharedAt)}`
+                    : entry.stems.changed
+                      ? "Spuren seit der Freigabe geändert – für die Band verborgen. Neu anhören, dann erneut freigeben."
+                      : entry.shared
+                        ? "Spuren nicht freigegeben – die Band hört nur Stereo."
+                        : "Spuren: erst die Version freigeben, dann die Spuren extra."}
+                </p>
+                {(entry.shared || entry.stems.shared) && (
+                  <button type="button" className={entry.stems.shared ? "btn-line btn-sm" : "btn-tape btn-sm"} onClick={toggleStemsShare} disabled={shareBusy}>
+                    {entry.stems.shared ? "Spuren-Freigabe zurücknehmen" : "Spuren freigeben"}
+                  </button>
+                )}
+              </div>
+            )}
             {adminError && <p className="st-field-error mt-2">{adminError}</p>}
           </div>
 
-          {hasBoth ? (
+          {entry.stems && (
+            <div className="mx-seg mt-5" role="group" aria-label="Wiedergabe">
+              <button type="button" aria-pressed={!stemsOn} onClick={() => choosePlayback("stereo")}>
+                Stereo
+              </button>
+              <button type="button" aria-pressed={stemsOn} onClick={() => choosePlayback("stems")} onPointerEnter={() => void preloadEngine()}>
+                Spuren · {entry.stems.tracks.length}
+              </button>
+            </div>
+          )}
+
+          {stemsOn && entry.stems ? (
+            <StemPanel stems={entry.stems} st={st} onExit={() => choosePlayback("stereo")} onSuggest={(t) => void saveSuggestion(t)} suggest={suggest} />
+          ) : hasBoth ? (
             <>
               <div className="mx-seg mt-5" role="group" aria-label="Lautstärke-Abgleich">
                 <button type="button" aria-pressed={mode === "matched" && !extraId} onClick={() => chooseMode("matched")}>
@@ -493,7 +619,7 @@ export default function SongPanel({
             </p>
           )}
 
-          {entry.extras.length > 0 && (
+          {!stemsOn && entry.extras.length > 0 && (
             <div className="mt-4">
               <h3 className="mono-cap text-chalk-2">Weitere Dateien</h3>
               <div className="mx-row mt-2">
@@ -514,16 +640,27 @@ export default function SongPanel({
           <div className="mx-transport" role="region" aria-label={`Player ${song.code}`}>
             <div className="shell mx-transport-inner">
               <div className="mx-transport-row">
-                <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!file} aria-label={playing ? "Pause" : "Abspielen"}>
-                  {playing ? <PauseIcon /> : <PlayIcon />}
+                <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!canPlay} aria-label={curPlaying ? "Pause" : "Abspielen"}>
+                  {curPlaying ? <PauseIcon /> : <PlayIcon />}
                 </button>
-                <button type="button" className="ctl" onClick={() => seekTo(time - 5)} disabled={!file} aria-label="5 Sekunden zurück">
+                <button type="button" className="ctl" onClick={() => seekTo(nowPos() - 5)} disabled={!canPlay} aria-label="5 Sekunden zurück">
                   <span className="mono">−5</span>
                 </button>
-                <button type="button" className="ctl" onClick={() => seekTo(time + 5)} disabled={!file} aria-label="5 Sekunden vor">
+                <button type="button" className="ctl" onClick={() => seekTo(nowPos() + 5)} disabled={!canPlay} aria-label="5 Sekunden vor">
                   <span className="mono">+5</span>
                 </button>
-                {canAB && (
+                {stemsOn && entry.stems?.master ? (
+                  <button
+                    type="button"
+                    className="mx-ab"
+                    onClick={() => st.setView(stemView === "master" ? "stems" : "master")}
+                    disabled={!st.snap || st.snap.phase === "error" || st.snap.master.state === "unusable"}
+                    aria-label={`Zwischen Spuren-Summe und Stereo-Master umschalten, jetzt: ${stemView === "master" ? "Stereo-Master" : "Spuren"}`}
+                  >
+                    <span className="mono-cap">A/B</span>
+                    <span className="mono">{stemView === "master" ? "Master ⇄ Spuren" : "Spuren ⇄ Master"}</span>
+                  </button>
+                ) : !stemsOn && canAB && (
                   <button
                     type="button"
                     className="mx-ab"
@@ -538,31 +675,36 @@ export default function SongPanel({
               </div>
               <div className="mx-seekwrap">
                 <span className="mono mx-time" aria-hidden="true">
-                  {fmtClock(time)}
+                  {fmtClock(curTime)}
                 </span>
                 <div className="mx-seek">
                   <input
                     type="range"
                     min={0}
-                    max={duration || 0}
+                    max={curDuration || 0}
                     step={0.1}
-                    value={Math.min(time, duration || 0)}
+                    value={Math.min(curTime, curDuration || 0)}
                     onChange={(e) => seekTo(Number(e.target.value))}
-                    disabled={!duration}
+                    disabled={!curDuration || !canPlay}
                     aria-label="Position"
-                    aria-valuetext={`${fmtClock(time)} von ${fmtClock(duration)}`}
-                    style={{ "--fill": duration ? `${(time / duration) * 100}%` : "0%" } as React.CSSProperties}
+                    aria-valuetext={`${fmtClock(curTime)} von ${fmtClock(curDuration)}`}
+                    style={{ "--fill": curDuration ? `${(curTime / curDuration) * 100}%` : "0%" } as React.CSSProperties}
                   />
                   {markers.map((n) => (
-                    <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / duration) * 100}%` }} aria-hidden="true" />
+                    <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / curDuration) * 100}%` }} aria-hidden="true" />
                   ))}
                 </div>
                 <span className="mono mx-time" aria-hidden="true">
-                  {fmtClock(duration || null)}
+                  {fmtClock(curDuration || null)}
                 </span>
               </div>
               <p className="mx-hint mx-now" aria-live="polite">
-                {audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei")}
+                {stemsOn
+                  ? (st.snap?.error ??
+                    (curWaiting
+                      ? "Lädt …"
+                      : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`))
+                  : (audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei"))}
               </p>
             </div>
           </div>
@@ -663,12 +805,12 @@ export default function SongPanel({
                 }}
               />
               <span>
-                An Stelle <span className="mono">{fmtClock(pinAt ?? time)}</span> anheften
+                An Stelle <span className="mono">{fmtClock(pinAt ?? curTime)}</span> anheften
               </span>
             </label>
-            {withTime && pinAt !== null && Math.abs(time - pinAt) >= 1 && (
+            {withTime && pinAt !== null && Math.abs(curTime - pinAt) >= 1 && (
               <button type="button" className="mx-linkbtn" onClick={() => setPinAt(nowPos())}>
-                Auf jetzt setzen ({fmtClock(time)})
+                Auf jetzt setzen ({fmtClock(curTime)})
               </button>
             )}
             <fieldset className="st-choices mt-3">

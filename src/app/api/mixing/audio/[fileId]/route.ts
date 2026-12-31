@@ -1,4 +1,4 @@
-import { findFile, isShared, loadCatalog } from "@/lib/mixing/catalog";
+import { findFile, isShared, isStemsShared, loadCatalog } from "@/lib/mixing/catalog";
 import { capRange, fail, parseRange, PRIVATE_HEADERS } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
 
@@ -30,7 +30,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
       const fresh = await loadCatalog(ctx.store, 5000);
       loc = fresh ? findFile(fresh, fileId) : null;
     }
-    if (loc && session.role !== "admin" && !(await isShared(ctx.store, loc.entry))) loc = null;
+    // Band: the version must be shared, and for a stem also its stems.
+    if (loc && session.role !== "admin" && !(await (loc.stem ? isStemsShared(ctx.store, loc.entry) : isShared(ctx.store, loc.entry)))) loc = null;
   } catch {
     return fail(503, "Gerade nicht erreichbar.");
   }

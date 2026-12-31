@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AudioChunk, Source, SourceItem, SourceListing } from "./types.ts";
 
 // Synthetic stand-in for the private Drive folder, for local runs, tests and
@@ -6,10 +8,26 @@ import type { AudioChunk, Source, SourceItem, SourceListing } from "./types.ts";
 // candidate, listening comparisons, info and QC files) with neutral names
 // and generated sine tones. It contains no real audio and no real names.
 // Never used in production (see runtime.ts).
+//
+// Stems: a candidate with a "Spuren" folder uses the synthetic MP3 files of
+// tests/fixtures/mixing-stems (made by make.sh there). They are only read
+// when MIXING_STEM_FIXTURES names that folder; otherwise that candidate is
+// left out of the listing.
 
 export const PLACEHOLDER_ROOT = "ph-root";
 
-type Node = { name: string; mime: string; seconds?: number; level?: number; text?: string; children?: string[] };
+type Node = {
+  name: string;
+  mime: string;
+  seconds?: number;
+  level?: number;
+  text?: string;
+  children?: string[];
+  /** Synthetic MP3 fixture file (served as is). */
+  file?: string;
+  /** Folder that is only listed when the stem fixtures are available. */
+  fixtures?: boolean;
+};
 
 const SEC = 24;
 const nodes = new Map<string, Node>();
@@ -39,8 +57,8 @@ txt(
   "text/markdown",
 );
 
-// Song 01: versions, a T3 candidate and a listening comparison.
-folder("ph-s1", "01 – Testblock (Platzhalter, kein echtes Audio)", ["ph-s1-v00", "ph-s1-v01", "ph-s1-v02", "ph-s1-t3", "ph-s1-cmp"]);
+// Song 01: versions, T3 candidates (one with stems) and a listening comparison.
+folder("ph-s1", "01 – Testblock (Platzhalter, kein echtes Audio)", ["ph-s1-v00", "ph-s1-v01", "ph-s1-v02", "ph-s1-t3", "ph-s1-t3b", "ph-s1-cmp"]);
 folder("ph-s1-v00", "V00 – Rohmix (Platzhalter)", ["ph-s1-v00-c", "ph-s1-v00-i"]);
 mp3("ph-s1-v00-c", "Typhoon-01-V00-Songcut-Vergleich.mp3", SEC, 0.2);
 txt("ph-s1-v00-i", "V00-Info.txt", info("V00"));
@@ -51,7 +69,15 @@ mp3("ph-s1-v01-x", "Solo-Hoervergleich-V01-00m10s.mp3", 5, 0.2);
 nodes.set("ph-s1-v01-w", { name: "Typhoon-01-V01-Musikalischer-Mix-Master.wav", mime: "audio/x-wav", seconds: 4 });
 txt("ph-s1-v01-i", "V01-Info.txt", info("V01"));
 txt("ph-s1-v01-q", "V01-Master-QC.json", qc("Typhoon-01-V01-Musikalischer-Mix-Master.wav", "Typhoon-01-V01-Musikalischer-Mix-Vergleich.mp3", -17.4), "application/json");
-folder("ph-s1-v02", "V02 – Testmix warm (Platzhalter)", ["ph-s1-v02-m", "ph-s1-v02-c", "ph-s1-v02-i", "ph-s1-v02-q"]);
+folder("ph-s1-v02", "V02 – Testmix warm (Platzhalter)", ["ph-s1-v02-m", "ph-s1-v02-c", "ph-s1-v02-i", "ph-s1-v02-q", "ph-s1-v02-sp"]);
+// A "Spuren" folder whose manifest names another version: never imported.
+folder("ph-s1-v02-sp", "Spuren", ["ph-s1-v02-spm"]);
+txt(
+  "ph-s1-v02-spm",
+  "Spuren.json",
+  JSON.stringify({ format: "typhoon-spuren-1", song: "01", take: "", fassung: "V09", summe: "premaster", abtastrate: 48000, dauer: 16, spuren: [{ datei: "x.mp3", name: "Test", gruppe: "Bass" }] }),
+  "application/json",
+);
 mp3("ph-s1-v02-m", "Typhoon-01-V02-Musikalischer-Mix-Master.mp3", SEC, 0.6);
 mp3("ph-s1-v02-c", "Typhoon-01-V02-Musikalischer-Mix-Vergleich.mp3", SEC, 0.2);
 txt("ph-s1-v02-i", "V02-Info.txt", info("V02"));
@@ -60,8 +86,48 @@ folder("ph-s1-t3", "T3-A Testkandidat – Song 01", ["ph-s1-t3-h", "ph-s1-t3-i",
 mp3("ph-s1-t3-h", "Typhoon-01-T3-A-Hoerkopie.mp3", SEC, 0.45);
 txt("ph-s1-t3-i", "T3-A-Info.txt", info("T3-A"));
 folder("ph-s1-t3-v", "Vergleich", ["ph-s1-t3-v1", "ph-s1-t3-v2"]);
-mp3("ph-s1-t3-v1", "01-A-vorher-V00-gleich-laut.mp3", SEC, 0.2);
-mp3("ph-s1-t3-v2", "01-B-nachher-T3-A-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-s1-t3-v1", "Test-01-A-alt-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-s1-t3-v2", "Test-01-B-neu-gleich-laut.mp3", SEC, 0.2);
+// T3-B: like a real multi-song candidate, a per-song folder "01" with the
+// listening copy of the master and a "Spuren" folder with synthetic stems.
+folder("ph-s1-t3b", "T3-B Testkandidat mit Spuren – Song 01", ["ph-s1-t3b-01", "ph-s1-t3b-i"]);
+nodes.get("ph-s1-t3b")!.fixtures = true;
+txt("ph-s1-t3b-i", "T3-B-Info.txt", info("T3-B"));
+folder("ph-s1-t3b-01", "01", ["ph-s1-t3b-h", "ph-s1-t3b-sp"]);
+const fx = (id: string, name: string, file: string) => nodes.set(id, { name, mime: "audio/mpeg", file });
+fx("ph-s1-t3b-h", "Typhoon-01-T3-B-Hoerkopie.mp3", "master.mp3");
+folder("ph-s1-t3b-sp", "Spuren", ["ph-sp-m", "ph-sp-1", "ph-sp-2", "ph-sp-3", "ph-sp-4", "ph-sp-x"]);
+txt(
+  "ph-sp-m",
+  "Spuren.json",
+  JSON.stringify(
+    {
+      format: "typhoon-spuren-1",
+      song: "01",
+      take: "",
+      fassung: "T3-B",
+      summe: "premaster",
+      abtastrate: 48000,
+      dauer: 16,
+      master: "Typhoon-01-T3-B-Hoerkopie.mp3",
+      spuren: [
+        { datei: "01-Testspur-Gesang.mp3", name: "Testspur Gesang", gruppe: "Gesang" },
+        { datei: "02-Testspur-Blaeser.mp3", name: "Testspur Bläser", gruppe: "Bläser" },
+        { datei: "03-Testspur-Bass.mp3", name: "Testspur Bass (mono)", gruppe: "Bass" },
+        { datei: "04-Testspur-Drums.mp3", name: "Testspur Drums", gruppe: "Drums" },
+      ],
+    },
+    null,
+    2,
+  ),
+  "application/json",
+);
+fx("ph-sp-1", "01-Testspur-Gesang.mp3", "gesang.mp3");
+fx("ph-sp-2", "02-Testspur-Blaeser.mp3", "blaeser.mp3");
+fx("ph-sp-3", "03-Testspur-Bass.mp3", "bass.mp3");
+fx("ph-sp-4", "04-Testspur-Drums.mp3", "drums.mp3");
+txt("ph-sp-x", "Notizen.txt", "Nicht im Manifest: wird nie gelesen.");
+
 folder("ph-s1-cmp", "Hörvergleich – V01 gegen V02 (gleich laut)", ["ph-s1-cmp-a", "ph-s1-cmp-b", "ph-s1-cmp-i"]);
 mp3("ph-s1-cmp-a", "A-V01-gleichlaut.mp3", SEC, 0.2);
 mp3("ph-s1-cmp-b", "B-V02-gleichlaut.mp3", SEC, 0.2);
@@ -127,11 +193,32 @@ export function placeholderWav(id: string, seconds: number, level: number): Uint
   return out;
 }
 
+const fixtureCache = new Map<string, Uint8Array | null>();
+
+/** Bytes of a stem fixture, or null when MIXING_STEM_FIXTURES is not set. */
+function fixture(file: string): Uint8Array | null {
+  if (fixtureCache.has(file)) return fixtureCache.get(file)!;
+  const dir = process.env.MIXING_STEM_FIXTURES;
+  let data: Uint8Array | null = null;
+  if (dir && /^[a-z]+\.mp3$/.test(file)) {
+    try {
+      data = new Uint8Array(readFileSync(join(dir, file)));
+    } catch {
+      data = null;
+    }
+  }
+  fixtureCache.set(file, data);
+  return data;
+}
+
+const fixturesReady = () => ["master.mp3", "gesang.mp3", "blaeser.mp3", "bass.mp3", "drums.mp3"].every((f) => fixture(f));
+
 function itemFor(id: string): SourceItem {
   const n = nodes.get(id)!;
   const isFolder = n.mime === "application/vnd.google-apps.folder";
   let size = 0;
   if (n.text) size = Buffer.byteLength(n.text);
+  else if (n.file) size = fixture(n.file)?.byteLength ?? 0;
   else if (n.seconds) size = 44 + Math.round(RATE * n.seconds) * 2;
   return { id, name: n.name.normalize("NFC"), mime: n.mime, size, modified: Date.UTC(2026, 11, 30, 8), folder: isFolder };
 }
@@ -142,7 +229,8 @@ export class PlaceholderSource implements Source {
   async listFolder(id: string): Promise<SourceListing> {
     const n = nodes.get(id);
     if (!n?.children) throw Error("Unknown folder");
-    return { items: n.children.map(itemFor), complete: true };
+    const ready = fixturesReady();
+    return { items: n.children.filter((c) => ready || !nodes.get(c)?.fixtures).map(itemFor), complete: true };
   }
 
   async fetchText(id: string, maxBytes: number): Promise<string> {
@@ -153,6 +241,13 @@ export class PlaceholderSource implements Source {
 
   async fetchAudio(id: string, range: { start: number; end: number } | null): Promise<AudioChunk> {
     const n = nodes.get(id);
+    const data = n?.file ? fixture(n.file) : null;
+    if (data) {
+      const total = data.byteLength;
+      if (!range) return { status: 200, body: data, start: 0, end: total - 1, total, type: "audio/mpeg" };
+      const end = Math.min(range.end, total - 1);
+      return { status: 206, body: data.subarray(range.start, end + 1), start: range.start, end, total, type: "audio/mpeg" };
+    }
     if (!n || n.mime !== "audio/mpeg" || !n.seconds) throw Error("Unknown audio");
     const wav = placeholderWav(id, n.seconds, n.level ?? 0.4);
     const total = wav.byteLength;

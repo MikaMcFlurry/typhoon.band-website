@@ -87,8 +87,9 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     }
   }
 
-  function applyShared(shared: Record<string, number>, changed: string[]) {
+  function applyShared(shared: Record<string, number>, changed: string[], stems: Record<string, number> = {}, stemsChanged: string[] = []) {
     const changedSet = new Set(changed);
+    const stemsChangedSet = new Set(stemsChanged);
     setCatalog((c) =>
       c
         ? {
@@ -97,7 +98,13 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
               ...s,
               takes: s.takes.map((t) => ({
                 ...t,
-                entries: t.entries.map((e) => ({ ...e, shared: e.id in shared, sharedAt: shared[e.id] ?? null, changed: changedSet.has(e.id) })),
+                entries: t.entries.map((e) => ({
+                  ...e,
+                  shared: e.id in shared,
+                  sharedAt: shared[e.id] ?? null,
+                  changed: changedSet.has(e.id),
+                  stems: e.stems ? { ...e.stems, shared: e.id in stems, sharedAt: stems[e.id] ?? null, changed: stemsChangedSet.has(e.id) } : e.stems,
+                })),
               })),
             })),
           }
@@ -274,6 +281,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                         song={song}
                         role={role}
                         focus={songFocus}
+                        placeholder={placeholder || !!catalog?.placeholder}
                         onShared={applyShared}
                         onTitle={applyTitle}
                       />

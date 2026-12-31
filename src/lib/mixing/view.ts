@@ -1,10 +1,13 @@
-import { entrySig } from "./catalog.ts";
-import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, Session } from "./types.ts";
+import { entrySig, stemsSig } from "./catalog.ts";
+import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, ClientStems, Session } from "./types.ts";
 
 // Role-filtered catalog for the client. Built field by field (never spread)
 // so source ids and file names cannot leak by accident. Band members only get
 // entries that are shared right now; songs and takes without a shared entry
-// are dropped entirely.
+// are dropped entirely. Stems reach a band member only while they are
+// shared on their own as well.
+
+export type StemShares = { live: Map<string, number>; changed: Set<string> };
 
 function file(f: CatFile | undefined): ClientFile | null {
   return f ? { id: f.id, label: f.label, role: f.role, size: f.size } : null;
@@ -20,7 +23,26 @@ export function mixLabel(entry: CatEntry): string {
   return "Mix";
 }
 
-function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<string>, admin: boolean): ClientEntry {
+function stemsView(entry: CatEntry, stems: StemShares, admin: boolean): ClientStems | null {
+  const s = entry.stems;
+  if (!s || (!admin && !stems.live.has(entry.id))) return null;
+  const out: ClientStems = {
+    sum: s.sum,
+    sampleRate: s.sampleRate,
+    duration: s.duration,
+    tracks: s.tracks.map((t) => ({ id: t.id, label: t.label, group: t.group, size: t.size })),
+    master: file(entry.files.find((f) => f.id === s.master)),
+  };
+  if (admin) {
+    out.shared = stems.live.has(entry.id);
+    out.sharedAt = stems.live.get(entry.id) ?? null;
+    out.rev = stemsSig(entry) ?? undefined;
+    out.changed = stems.changed.has(entry.id);
+  }
+  return out;
+}
+
+function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<string>, stems: StemShares, admin: boolean): ClientEntry {
   const compare = entry.files.find((f) => f.id === entry.compare);
   // When only a level-matched file exists it is not offered as "original".
   const main = entry.main !== entry.compare ? entry.files.find((f) => f.id === entry.main) : undefined;
@@ -36,6 +58,7 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     compare: file(compare),
     extras: extras.map((f) => file(f)!),
     hasInfo: entry.info.length > 0 || !!entry.qc,
+    stems: stemsView(entry, stems, admin),
   };
   if (admin) {
     out.shared = shared.has(entry.id);
@@ -53,6 +76,7 @@ export function catalogView(
   titles: Record<string, string>,
   placeholder: boolean,
   changed: Set<string> = new Set(),
+  stems: StemShares = { live: new Map(), changed: new Set() },
 ): ClientCatalog {
   const admin = session.role === "admin";
   const songs: ClientSong[] = [];
@@ -62,7 +86,7 @@ export function catalogView(
         id: take.id,
         code: take.code,
         label: take.label,
-        entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, changed, admin)),
+        entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, changed, stems, admin)),
       }))
       .filter((t) => t.entries.length > 0);
     if (!takes.length) continue;

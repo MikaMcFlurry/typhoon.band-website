@@ -256,6 +256,336 @@ await check("revoking V02 stops the band immediately", async () => {
   assert(JSON.stringify(chips) === JSON.stringify(["V01"]), "chips after revoke " + chips.join(","));
 });
 
+// ── Multitrack player: synthetic stems of the placeholder candidate T3-B ──
+// (the server runs with MIXING_STEM_FIXTURES; placeholder mode exposes the
+// engine as window.__tymixStems for these checks).
+const stemsCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: ENGINE === "chromium", hasTouch: true });
+const sp = await stemsCtx.newPage();
+const sPanel = song(sp, "01");
+let stemsState = "off";
+let ids = null;
+await check("stems 390: loads only on tap, in small parts; mixer fits with 44 px targets", async () => {
+  await login(sp, "admin", ADMIN_PW);
+  await sp.locator(".mx-song").first().waitFor({ timeout: 15000 });
+  await sPanel.locator(".mx-song-head").click();
+  await sPanel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "T3-B", exact: true }).click();
+  await sPanel.getByRole("group", { name: "Wiedergabe" }).getByRole("button", { name: "Spuren · 4" }).click();
+  await sPanel.getByText("Testspur Gesang · Testspur Bläser · Testspur Bass (mono) · Testspur Drums").waitFor();
+  ids = await sp.evaluate(async () => {
+    const cat = await (await fetch("/api/mixing/catalog")).json();
+    const e = cat.songs.flatMap((s) => s.takes.flatMap((t) => t.entries)).find((x) => x.code === "T3-B");
+    return { entry: e.id, tracks: e.stems.tracks.map((t) => t.id), master: e.stems.master?.id ?? null, sr: e.stems.sampleRate, duration: e.stems.duration };
+  });
+  const stemRequests = () => sp.evaluate((tracks) => performance.getEntriesByType("resource").filter((r) => tracks.some((id) => r.name.includes(id))).length, ids.tracks);
+  await sleep(500);
+  assert((await stemRequests()) === 0, "no stem download before the tap");
+  await noOverflow(sp, "stems 390 before load");
+  await sPanel.getByRole("button", { name: /^Spuren laden/ }).click();
+  await sp.waitForFunction(
+    () => {
+      const root = document.querySelector(".mx-song[data-open] .mx-stems");
+      return !!root && (/Alle \d+ Spuren geladen/.test(root.textContent ?? "") || !!root.querySelector("[role=alert]"));
+    },
+    null,
+    { timeout: 90000 },
+  );
+  const alert = sPanel.locator(".mx-stems [role=alert]");
+  if (await alert.count()) {
+    const msg = ((await alert.textContent()) ?? "").replace("Zurück zu Stereo", "").trim();
+    // A browser that cannot decode the tracks (Playwright's WebKit build for
+    // Windows has no media backend) must get a clear message and a way back
+    // to stereo. Chromium must always work.
+    if (ENGINE !== "webkit") throw Error("stems failed: " + msg);
+    assert(msg.length > 15, "clear message: " + msg);
+    await shot(sp, "stems-error-390");
+    await sPanel.getByRole("button", { name: "Zurück zu Stereo" }).click();
+    await sPanel.locator('[aria-label="Wiedergabe"] button[aria-pressed="true"]', { hasText: "Stereo" }).waitFor();
+    results.push(`info ${ENGINE} stems: "${msg}" → back to stereo`);
+    stemsState = "degraded";
+    return;
+  }
+  stemsState = "ready";
+  const reqs = await stemRequests();
+  assert(reqs >= ids.tracks.length * 3, `range requests in parts (64 KiB in test mode): ${reqs}`);
+  const small = await sp.evaluate(() =>
+    [...document.querySelectorAll(".mx-song[data-open] .mx-stems button, .mx-song[data-open] .mx-stems input[type=range], .mx-song[data-open] .mx-stems label.mx-check, .mx-song[data-open] [aria-label='Wiedergabe'] button")]
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width && r.height < 43.5 ? `${(el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 28)} ${Math.round(r.width)}x${Math.round(r.height)}` : null;
+      })
+      .filter(Boolean),
+  );
+  assert(!small.length, "small targets: " + small.join(", "));
+  await noOverflow(sp, "stems 390");
+  await sPanel.locator("label.mx-check", { hasText: "Panorama" }).click();
+  await sPanel.getByRole("slider", { name: "Panorama Testspur Bass (mono)" }).waitFor();
+  await noOverflow(sp, "stems 390 with pan");
+  await sPanel.locator(".mx-stems").screenshot({ path: path.join(OUT, `${ENGINE}-stems-390.png`) });
+  for (const [w, h] of [[320, 700], [1280, 860], [390, 844]]) {
+    await sp.setViewportSize({ width: w, height: h });
+    await sleep(300);
+    await noOverflow(sp, `stems ${w} with pan`);
+    if (w !== 390) await sPanel.locator(".mx-stems").screenshot({ path: path.join(OUT, `${ENGINE}-stems-${w}.png`) });
+  }
+});
+
+if (stemsState === "ready") await check("stems: mute/solo/fader are a personal view; a suggestion note only on request", async () => {
+  const stored = () =>
+    sp.evaluate(() => {
+      const k = Object.keys(localStorage).find((x) => x.startsWith("tymix-stems:"));
+      return k ? JSON.parse(localStorage.getItem(k) ?? "null") : null;
+    });
+  assert((await stored()) === null, "neutral mix is not stored");
+  await sPanel.getByRole("button", { name: "Testspur Bass (mono) solo" }).click();
+  await sPanel.getByRole("button", { name: "Testspur Drums stumm" }).click();
+  await sPanel.getByRole("slider", { name: "Lautstärke Testspur Gesang" }).focus();
+  for (let i = 0; i < 4; i++) await sp.keyboard.press("ArrowRight");
+  const mix = await stored();
+  const tr = Object.values(mix?.tracks ?? {});
+  assert(tr.some((t) => t.solo) && tr.some((t) => t.mute) && tr.some((t) => t.gainDb === 2), "stored view " + JSON.stringify(mix));
+  const off = await sPanel.locator(".mx-strip[data-off=yes]").count();
+  assert(off === 3, "solo bass + muted drums: 3 strips off, got " + off);
+  await sPanel.getByRole("button", { name: "Als Mix-Vorschlag speichern" }).click();
+  await sPanel.getByText("Als Notiz gespeichert.").waitFor();
+  await sPanel.getByText(/Mix-Vorschlag aus dem Spuren-Mixer/).first().waitFor();
+  await sPanel.locator(".mx-stems").getByRole("button", { name: "Zurücksetzen" }).click();
+  assert((await stored()) === null, "reset clears the stored view");
+  assert((await sPanel.locator(".mx-strip[data-off=yes]").count()) === 0, "all strips on after reset");
+});
+
+if (stemsState === "ready") await check("stems: offline render = independent continuous decode; master aligned; only one side audible", async () => {
+  await sPanel.getByRole("group", { name: "Spuren oder Stereo-Master" }).getByRole("button", { name: /Master/ }).click();
+  await sp.waitForFunction(
+    () => {
+      const s = window.__tymixStems?.snapshot();
+      return !!s && ((s.master.state === "ready" && s.view === "master") || s.master.state === "unusable");
+    },
+    null,
+    { timeout: 60000 },
+  );
+  const r = await sp.evaluate(async (ids) => {
+    const e = window.__tymixStems;
+    if (e.snapshot().master.state !== "ready") return { error: "master " + e.snapshot().master.reason };
+    const sr = ids.sr;
+    const dec = new OfflineAudioContext(1, 1, sr);
+    const decode = async (id) => dec.decodeAudioData(await (await fetch(`/api/mixing/audio/${id}`)).arrayBuffer());
+    const bufs = await Promise.all(ids.tracks.map(decode));
+    const n = Math.min(...bufs.map((b) => b.length));
+    const ref = [new Float32Array(n), new Float32Array(n)];
+    for (const b of bufs) {
+      for (let c = 0; c < 2; c++) {
+        const d = b.getChannelData(Math.min(c, b.numberOfChannels - 1));
+        for (let i = 0; i < n; i++) ref[c][i] += d[i];
+      }
+    }
+    const mb = await decode(ids.master);
+    const mref = [mb.getChannelData(0), mb.getChannelData(Math.min(1, mb.numberOfChannels - 1))];
+    const shiftOf = (out, ref, from) => {
+      let best = { s: 0, err: Infinity };
+      const W = 4096;
+      const p = Math.min(out[0].length - W, sr / 2);
+      for (let s = -3000; s <= 3000; s++) {
+        let err = 0;
+        for (let i = p; i < p + W; i++) {
+          const j = from + i + s;
+          const d = j >= 0 && j < ref[0].length ? Math.abs(out[0][i] - ref[0][j]) : 1;
+          if (d > err) {
+            err = d;
+            if (err >= best.err) break;
+          }
+        }
+        if (err < best.err) best = { s, err };
+      }
+      return best.s;
+    };
+    const diff = (out, ref, from, s) => {
+      let max = 0;
+      let at = -1;
+      let peak = 0;
+      for (let c = 0; c < 2; c++) {
+        for (let i = 0; i < out[c].length; i++) {
+          const j = from + i + s;
+          if (j < 0 || j >= ref[c].length) continue;
+          const d = Math.abs(out[c][i] - ref[c][j]);
+          peak = Math.max(peak, Math.abs(out[c][i]));
+          if (d > max) {
+            max = d;
+            at = from + i;
+          }
+        }
+      }
+      return { max, at, peak };
+    };
+    const total = e.debugInfo().total;
+    const out = { total, windows: {} };
+    for (const [name, from, len] of [
+      ["start", 0, 5 * sr],
+      ["middle", 7 * sr + 12345, 3 * sr],
+      ["end", total - 2 * sr, 2 * sr],
+    ]) {
+      const st = await e.debugRender(from, len, "stems");
+      const ma = await e.debugRender(from, len, "master");
+      const ss = shiftOf(st, ref, from);
+      const ms = shiftOf(ma, mref, from);
+      // Lag between the rendered stem sum and the rendered master.
+      let lag = 0;
+      let bestC = -Infinity;
+      for (let l = -64; l <= 64; l++) {
+        let c = 0;
+        for (let i = 2000; i < st[0].length - 2000; i += 3) c += st[0][i] * ma[0][i + l];
+        if (c > bestC) {
+          bestC = c;
+          lag = l;
+        }
+      }
+      out.windows[name] = { stems: { shift: ss, ...diff(st, ref, from, ss) }, master: { shift: ms, ...diff(ma, mref, from, ms) }, lag };
+    }
+    return out;
+  }, ids);
+  assert(!r.error, r.error);
+  // The timeline keeps the decoder's constant lead and the end padding of
+  // the files, the same for every track; only a few ms around the manifest.
+  assert(Math.abs(r.total / ids.sr - ids.duration) < 0.1, `timeline ${r.total} samples vs ${ids.duration} s`);
+  const w = Object.values(r.windows);
+  const shifts = new Set(w.flatMap((x) => [x.stems.shift, x.master.shift]));
+  assert(shifts.size === 1, "one global offset for stems and master: " + JSON.stringify(r.windows));
+  for (const [name, x] of Object.entries(r.windows)) {
+    assert(x.stems.peak > 0.05 && x.master.peak > 0.05, `${name}: rendered audio present`);
+    assert(x.stems.max < 1e-3, `${name}: stems differ by ${x.stems.max} at sample ${x.stems.at} (master must stay silent)`);
+    assert(x.master.max < 1e-3, `${name}: master differs by ${x.master.max} at sample ${x.master.at} (stems must stay silent)`);
+    assert(x.lag === 0, `${name}: master lag ${x.lag}`);
+  }
+  results.push(`info ${ENGINE} stems render: offset ${[...shifts][0]} samples, max diff ${Math.max(...w.map((x) => Math.max(x.stems.max, x.master.max))).toExponential(1)}`);
+  await sPanel.getByRole("group", { name: "Spuren oder Stereo-Master" }).getByRole("button", { name: "Spuren", exact: true }).click();
+  await sp.waitForFunction(() => window.__tymixStems.snapshot().view === "stems");
+});
+
+if (stemsState === "ready" && !canSkipAudio) await check("stems: play, seek, A/B and pause/resume on one sample clock", async () => {
+  const E = () =>
+    sp.evaluate(() => {
+      const e = window.__tymixStems;
+      const s = e.snapshot();
+      return { t: e.time(), playing: s.playing, view: s.view, run: Math.max(0, ...e.debugLog.map((x) => x.run)) };
+    });
+  await sp.evaluate(() => {
+    window.__tymixStems.debugLog.length = 0;
+  });
+  const playBtn = sPanel.getByRole("button", { name: "Abspielen", exact: true });
+  const pauseBtn = sPanel.getByRole("button", { name: "Pause", exact: true });
+  await playBtn.click();
+  await sp.waitForFunction(() => window.__tymixStems.time() > 1.5, null, { timeout: 20000 });
+  await sPanel.getByRole("button", { name: "5 Sekunden vor" }).click();
+  await sPanel.getByRole("button", { name: "5 Sekunden vor" }).click();
+  await sleep(700);
+  const s1 = await E();
+  assert(s1.t > 11 && s1.playing, "after seek " + JSON.stringify(s1));
+  const ab = sPanel.getByRole("button", { name: /Zwischen Spuren-Summe und Stereo-Master umschalten/ });
+  await ab.click();
+  await sleep(500);
+  const s2 = await E();
+  assert(s2.view === "master" && s2.playing && s2.t > s1.t && s2.t < s1.t + 1.5, "A/B to the master while playing " + JSON.stringify(s2));
+  // Normally the master already runs along silently; right after a jump it
+  // may not have caught up yet, then the engine restarts at the same spot.
+  if (s2.run !== s1.run) results.push(`info ${ENGINE} stems A/B: restarted once at ${s2.t.toFixed(2)} s (master had not caught up)`);
+  await ab.click();
+  await sleep(300);
+  await pauseBtn.click();
+  const p1 = await E();
+  await sleep(600);
+  const p2 = await E();
+  assert(!p2.playing && p2.t === p1.t, `paused position moved ${p1.t} -> ${p2.t}`);
+  await playBtn.click();
+  await sleep(800);
+  const s3 = await E();
+  assert(s3.playing && s3.t > p2.t && s3.t < p2.t + 1.5, `resume ${p2.t} -> ${JSON.stringify(s3)}`);
+  await pauseBtn.click();
+  const { log, info } = await sp.evaluate(() => ({ log: window.__tymixStems.debugLog.slice(), info: window.__tymixStems.debugInfo() }));
+  const SEG = info.seg;
+  const sr = ids.sr;
+  const runs = new Map();
+  for (const x of log) {
+    if (!runs.has(x.run)) runs.set(x.run, []);
+    runs.get(x.run).push(x);
+  }
+  const problems = [];
+  for (const [run, xs] of runs) {
+    const { t0, pos0 } = xs[0];
+    const byK = new Map();
+    for (const x of xs) {
+      if (x.t0 !== t0 || x.pos0 !== pos0) problems.push(`run ${run}: clock changed`);
+      const want = t0 + (x.k * SEG + x.offset - pos0) / sr;
+      if (Math.abs(want - x.at) > 1e-9) problems.push(`run ${run} seg ${x.k}: start ${x.at} off the clock ${want}`);
+      if (!byK.has(x.k)) byK.set(x.k, []);
+      byK.get(x.k).push(x);
+    }
+    const ks = [...byK.keys()].sort((a, b) => a - b);
+    ks.forEach((k, i) => {
+      const g = byK.get(k);
+      const tracks = new Set(g.map((x) => x.track));
+      if (ids.tracks.some((id) => !tracks.has(id))) problems.push(`run ${run} seg ${k}: a track is missing`);
+      if (g.length !== tracks.size) problems.push(`run ${run} seg ${k}: scheduled twice`);
+      if (new Set(g.map((x) => x.at)).size !== 1 || new Set(g.map((x) => x.offset)).size !== 1) problems.push(`run ${run} seg ${k}: tracks start apart`);
+      if (i > 0 && k !== ks[i - 1] + 1) problems.push(`run ${run}: gap before seg ${k}`);
+      const off = g[0].offset;
+      if (i === 0 ? k * SEG + off !== pos0 : off !== 0) problems.push(`run ${run} seg ${k}: offset ${off}`);
+    });
+  }
+  // Play, the jumps (two quick ones may merge while loading) and the resume.
+  assert(runs.size >= 3, "runs: " + runs.size);
+  assert(!problems.length, problems.slice(0, 6).join("; "));
+  const resumed = runs.get(p2.run + 1)?.[0];
+  assert(resumed && resumed.pos0 === Math.round(p2.t * sr), `resume starts where pause stopped: ${resumed?.pos0} vs ${p2.t * sr}`);
+  assert(log.some((x) => x.track === ids.master), "the master runs along for a seamless A/B");
+});
+
+if (stemsState === "ready") await check("stems: a note pins the stems position; its time button jumps back there", async () => {
+  await sp.evaluate(() => window.__tymixStems.seek(9.25));
+  await sleep(300);
+  const ta = sPanel.locator("textarea");
+  await ta.focus();
+  await ta.fill("Spurentest: Bass hier lauter");
+  await sPanel.getByRole("button", { name: "Notiz speichern" }).click();
+  await sPanel.getByText("Gespeichert.", { exact: true }).waitFor();
+  const jump = sPanel.getByRole("button", { name: "T3-B ab 0:09 abspielen" });
+  await jump.first().waitFor();
+  await sp.evaluate(() => window.__tymixStems.seek(2));
+  await jump.first().click();
+  await sleep(600);
+  const t = await sp.evaluate(() => window.__tymixStems.time());
+  assert(t >= 9.2 && t < 11, "jumped to " + t);
+  const pause = sPanel.getByRole("button", { name: "Pause", exact: true });
+  if (await pause.count()) await pause.click();
+  await noOverflow(sp, "stems 390 with notes");
+  await sp.evaluate(() => window.scrollTo(0, 0));
+  await shot(sp, "stems-390-page");
+});
+
+await check("stems share: the band gets the Spuren option only while the stems are shared", async () => {
+  const pause = sPanel.getByRole("button", { name: "Pause", exact: true });
+  if (await pause.count()) await pause.click();
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).click();
+  await sPanel.getByText(/Spuren für die Band freigegeben seit/).waitFor();
+  const bPanel = song(bp, "01");
+  const openT3b = async () => {
+    await bp.reload();
+    await bPanel.locator(".mx-song-head").click();
+    await bPanel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "T3-B", exact: true }).click();
+  };
+  await openT3b();
+  await bPanel.getByRole("group", { name: "Wiedergabe" }).getByRole("button", { name: "Spuren · 4" }).waitFor();
+  assert((await bPanel.getByRole("button", { name: /Spuren freigeben|Spuren-Freigabe/ }).count()) === 0, "no stems share controls for the band");
+  await noOverflow(bp, "band 390 with Spuren option");
+  await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).waitFor();
+  await openT3b();
+  await sleep(300);
+  assert((await bPanel.getByRole("group", { name: "Wiedergabe" }).count()) === 0, "Spuren option gone after the revoke");
+  await sPanel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+});
+await stemsCtx.close();
+
 await check("admin phone layout 390: no overflow", async () => {
   const c = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: ENGINE === "chromium", hasTouch: true });
   const p = await c.newPage();

@@ -71,6 +71,41 @@ export type CatEntry = {
   qc: SrcRef | null;
   modified: number;
   current: boolean;
+  /**
+   * Separately exported tracks of this version, from a "Spuren" folder with
+   * a valid manifest. Kept apart from `files` (and from the entry's share
+   * fingerprint): the band only gets them with a second, explicit share.
+   */
+  stems?: CatStems | null;
+};
+
+// ── Stems (multitrack) ────────────────────────────────────────────────────
+export const STEM_GROUPS = ["Gesang", "Backing", "Bläser", "Bass", "Gitarre", "Keys", "Drums", "Percussion", "Sonstiges"] as const;
+export type StemGroup = (typeof STEM_GROUPS)[number];
+
+export type CatStem = {
+  id: string;
+  src: string;
+  name: string;
+  /** Display name from the manifest. */
+  label: string;
+  group: StemGroup;
+  size: number;
+  modified: number;
+};
+
+export type CatStems = {
+  /** Source id of the "Spuren" folder. */
+  src: string;
+  manifest: SrcRef;
+  /** What the tracks add up to: the premaster bus or the finished master. */
+  sum: "premaster" | "master";
+  sampleRate: number;
+  /** Seconds, from the manifest (the client checks the real files). */
+  duration: number;
+  tracks: CatStem[];
+  /** File id (of `files`) of the unchanged stereo master to compare with. */
+  master: string | null;
 };
 
 export type CatTake = { id: string; src: string; code: string; label: string; entries: CatEntry[] };
@@ -144,12 +179,14 @@ type EventBase = {
   byRole: Role;
   byKey: string;
 };
+/** What was playing when a note was written. */
+export type NoteMode = "matched" | "original" | "stems" | null;
 export type NoteEvent = EventBase & {
   t: "note";
   text: string;
   pos: number | null;
   cat: string | null;
-  mode: "matched" | "original" | null;
+  mode: NoteMode;
 };
 export type RatingEvent = EventBase & { t: "rating"; value: number };
 export type StatusEvent = EventBase & { t: "status"; noteId: string; status: NoteStatus };
@@ -169,12 +206,30 @@ export type ClientEntry = {
   compare: ClientFile | null;
   extras: ClientFile[];
   hasInfo: boolean;
+  /** Admin: always when present. Band: only while the stems are shared. */
+  stems?: ClientStems | null;
   // Admin only:
   shared?: boolean;
   sharedAt?: number | null;
   /** Fingerprint of the current contents; a share must name it. */
   rev?: string;
   /** Shared once, but the contents changed since: hidden until re-shared. */
+  changed?: boolean;
+};
+
+export type ClientStem = { id: string; label: string; group: StemGroup; size: number };
+
+export type ClientStems = {
+  sum: "premaster" | "master";
+  sampleRate: number;
+  duration: number;
+  tracks: ClientStem[];
+  /** The entry's stereo master to compare with (a file of the entry). */
+  master: ClientFile | null;
+  // Admin only:
+  shared?: boolean;
+  sharedAt?: number | null;
+  rev?: string;
   changed?: boolean;
 };
 
@@ -209,7 +264,7 @@ export type ClientNote = {
   text: string;
   pos: number | null;
   cat: string | null;
-  mode: "matched" | "original" | null;
+  mode: NoteMode;
   mine: boolean;
   status?: NoteStatus;
   statusAt?: number | null;

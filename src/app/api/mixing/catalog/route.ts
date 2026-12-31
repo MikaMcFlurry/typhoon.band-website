@@ -14,8 +14,8 @@ export async function GET(req: Request) {
   const { ctx, session } = g;
   try {
     const [catalog, docs, titles] = await Promise.all([loadCatalog(ctx.store), shareDocs(ctx.store), loadTitles(ctx.store)]);
-    const { live, changed } = liveShares(catalog, docs);
-    return json(catalogView(catalog, session, live, titles, ctx.placeholder, changed));
+    const { live, changed, stems, stemsChanged } = liveShares(catalog, docs);
+    return json(catalogView(catalog, session, live, titles, ctx.placeholder, changed, { live: stems, changed: stemsChanged }));
   } catch {
     return fail(503, "Katalog gerade nicht erreichbar.");
   }

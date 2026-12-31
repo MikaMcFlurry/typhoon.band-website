@@ -8,6 +8,7 @@ import {
   type ClientRatings,
   type FeedbackEvent,
   type NoteEvent,
+  type NoteMode,
   type NoteStatus,
   type RatingEvent,
   type Session,
@@ -119,7 +120,7 @@ function base(session: Session, songId: string, entryId: string) {
   };
 }
 
-export function cleanNoteInput(body: Record<string, unknown>): { text: string; pos: number | null; cat: string | null; mode: "matched" | "original" | null } | string {
+export function cleanNoteInput(body: Record<string, unknown>): { text: string; pos: number | null; cat: string | null; mode: NoteMode } | string {
   const text = typeof body.text === "string" ? body.text.normalize("NFC").replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim() : "";
   if (text.length < 2) return "Bitte etwas schreiben.";
   if (text.length > 1500) return "Höchstens 1500 Zeichen.";
@@ -134,7 +135,7 @@ export function cleanNoteInput(body: Record<string, unknown>): { text: string; p
     if (!(NOTE_CATEGORIES as readonly string[]).includes(String(body.cat))) return "Unbekannte Kategorie.";
     cat = String(body.cat);
   }
-  const mode = body.mode === "matched" || body.mode === "original" ? body.mode : null;
+  const mode = body.mode === "matched" || body.mode === "original" || body.mode === "stems" ? body.mode : null;
   return { text, pos, cat, mode };
 }
 

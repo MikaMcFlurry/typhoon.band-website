@@ -21,7 +21,7 @@ the mixes and the Drive folder.
 | Login | admin password (≥ 20 characters) | separate band password (≥ 16 characters) plus a short name of the member's own choice. The name is a label, **not** proof of identity. |
 | Session | 14 days | 30 days |
 | Sees | every imported version, all notes and statuses, ratings by name | only versions Mika has shared, one at a time, and band feedback on them. Never statuses, Mika's own notes or ratings, or other admin data. |
-| Can | import, share or hide each version, hide everything, set song titles, set note status, export, rotate passwords, end band sessions | play, switch A/B, seek, rate 1–5, add general or timestamped notes (optional category) |
+| Can | import, share or hide each version and, separately, its tracks; hide everything, set song titles, set note status, export, rotate passwords, end band sessions | play, switch A/B, seek, rate 1–5, add general or timestamped notes (optional category); where Mika shared a version's tracks, use the multitrack player |
 
 Sessions are random 256-bit tokens. The store keeps only their SHA-256, under a separate
 prefix per role, and cookies carry the role prefix. Swapping the prefix cannot raise a
@@ -141,6 +141,117 @@ kept, because they happen before anything is saved. Once the new catalog is save
 sync reports success even if the follow-up share check fails; the band side checks every
 share against the current contents on each request anyway.
 
+## Tracks ("Spuren"): multitrack player
+
+A version can bring its separately exported tracks. The band and Mika then hear them
+together, sample-exact, and may mute, solo, set a level per track, pan, set a total
+listening level and reset. They can also switch A/B to the unchanged stereo master.
+Nothing is ever mixed down on the server, and no track is made up: only files the
+audio owner exported and named in a manifest are offered.
+
+### What the audio owner delivers
+
+The tracks go in a folder `Spuren` (or `Stems`) in the version folder, or in its
+per-song folder for a multi-song candidate (`T3-X …/07/Spuren`). The folder holds:
+
+- **One MP3 listening copy per track**, at most 16 MB each and 200 MB together, at most
+  24 tracks. All of them must come from **one export pass of the same session**: the
+  same start (bar 1, including any pre-roll), the same length to the sample, and the
+  same sample rate. They must also share one encoder with the same settings, for
+  example LAME at 128–192 kbit/s CBR, with no normalising or trimming afterwards.
+  Mono tracks may stay mono.
+- **Post-fader, as in the mix.** Each track is exported with the mix's own fader, pan
+  and inserts, so that the sum of all tracks is the premaster (the mix before the
+  master bus). If bus compression or a limiter sits on the master, the sum is **not**
+  exactly the master; the manifest says `"summe": "premaster"`, and the player says so.
+- **`Spuren.json`**, the manifest. Only files it names are read:
+
+```json
+{
+  "format": "typhoon-spuren-1",
+  "song": "07",
+  "take": "",
+  "fassung": "T3-X",
+  "summe": "premaster",
+  "abtastrate": 48000,
+  "dauer": 201.235,
+  "master": "Song-07-T3-X-Hoerkopie.mp3",
+  "spuren": [
+    { "datei": "01-Gesang.mp3", "name": "Gesang", "gruppe": "Gesang" },
+    { "datei": "02-Blaeser.mp3", "name": "Bläser", "gruppe": "Bläser" }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `song`, `take`, `fassung` | Must match the folder the manifest lies in (song code, take letter or `""`, version code `V02` / `T3-X`). A manifest that names another version is ignored, with a warning in the admin view. |
+| `summe` | `premaster` (tracks add up to the mix before mastering) or `master` |
+| `abtastrate` | 32000, 44100 or 48000 Hz, the same for every file |
+| `dauer` | Length in seconds (1–1200); the player checks it against the files |
+| `master` | Optional: file name of the version's stereo master in the same version (or per-song) folder, for A/B. Missing means A/B is off. |
+| `spuren[]` | `datei` (an MP3 in the `Spuren` folder), `name` (shown, at most 60 characters), `gruppe` (one of Gesang, Backing, Bläser, Bass, Gitarre, Keys, Drums, Percussion, Sonstiges) |
+
+If a named file is missing, too big or not an MP3, the version gets **no** tracks, and
+the admin view shows the reason without any file names. Other files in the folder,
+such as WAVs, sessions and notes, are never read.
+
+### Access
+
+- Tracks are files of their version and inherit nothing from it. The band gets them
+  only when Mika shares the **tracks separately**, after sharing the version
+  ("Spuren freigeben"). `share/<entryId>.stems.json` holds the fingerprint of the
+  manifest and every track file (`stemsSig`). It also holds the signature and time of
+  the version share it was given under.
+- The tracks share is valid only while the version share it was given under is still
+  the same share. Revoking or re-sharing the version, or hiding all, deletes it, so the
+  band has to be given the tracks again. A changed track or manifest hides the tracks
+  again (admin view: "Spuren seit der Freigabe geändert"), while the stereo version
+  stays shared.
+- `POST /api/mixing/admin/share` with `{entryId, stems: true, stemsRev}` shares the
+  tracks: `409` if the version is not shared or the tracks changed. `{entryId,
+  stems: false}` hides them. The audio route checks, on every range request of a track,
+  the tracks share; for any other file it checks the version share. Hidden and unknown
+  both answer `404`.
+- The band view of a version carries only what the player needs: sample rate, length,
+  sum, track ids, labels, groups and sizes, and the master's id. It never shows file
+  names, folder ids, revisions or share state.
+
+### Player
+
+- **Loading.** Nothing is loaded until the listener taps "Spuren laden (x MB)". Then
+  the tracks come in ranges of 1 MB, four at a time, through the same auth-checked
+  audio route. Playback can start once the first seconds of every track are there.
+  The master is loaded only when someone asks for A/B or for level matching.
+- **Sample-exact timing.** Every MP3 is scanned for its frame positions. It is decoded
+  in segments of 96 frames, starting 8 frames early and ending 2 late, and from each
+  decode exactly the segment's samples are cut. Every track's segment *k* covers the
+  same samples, and all of them start at the same `AudioContext` time. Play, pause,
+  seek and resume all go through one start point (`t0`, sample `pos0`), so the tracks
+  cannot drift apart. Before anything plays, the first two assembled segments of each
+  track are compared with one continuous decode, and once everything is loaded two
+  segments in the middle of the first track are compared as well. If they differ, the
+  player refuses with a clear message and offers stereo instead.
+- **Timeline.** The player measures how many samples the browser's decoder drops at
+  the start of a file, and every track and the master must drop the same number. Some
+  decoders trim the MP3 encoder delay (about 23 ms with LAME, 1105 samples at 48 kHz)
+  and some do not. Between browsers, a position can therefore differ by up to about
+  23 ms, which is inaudible. Within one browser, tracks and master always line up.
+- **A/B against the master.** The master counts as aligned only if its sample rate,
+  frame count and encoder delay match the tracks, and a cross-correlation with the
+  track sum peaks at 0 ± 2 samples. Then it runs along silently in its own group, and
+  A/B is a 30 ms crossfade between the groups. Only one group is ever audible, so the
+  stems and the master never play at once. If the master is not aligned, A/B is off
+  and the reason is shown.
+- **Level-matched comparison.** "Gleich laut vergleichen" measures the integrated
+  loudness (ITU-R BS.1770-4) of the track sum with all faders at 0 dB and of the master.
+  It then turns the louder side down by the difference. Faders still act on top.
+- **Personal view.** Faders, mute, solo and pan are kept per version in this browser
+  only (`localStorage` key `tymix-stems:<entryId>`). They never change the originals or
+  what others hear. "Als Mix-Vorschlag speichern" stores the deviations as a normal
+  note (category "Balance & Raum", mode `stems`), which Mika can accept or reject like
+  any other note.
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,
@@ -187,17 +298,29 @@ curl -X POST localhost:3000/api/mixing/setup -H "Authorization: Bearer $TOKEN" \
 
 Tests:
 
-- `node --test tests/mixing-unit.test.mjs` runs the unit tests (Node 24).
+- `node --test tests/mixing-unit.test.mjs tests/mixing-stems.test.mjs` runs the unit
+  tests (Node 24). The second file covers the MP3 frame scanner, `Spuren.json`, the
+  tracks import, the tracks share binding and the loudness meter.
 - `bash tests/mixing-local-check.sh` runs after `npm run build` and needs nothing else.
   It starts a throw-away local server with placeholder audio and runs two test files:
   - `tests/mixing-e2e.mjs`: admin, band and anonymous clients, then the same again after
-    a restart.
+    a restart, including the tracks share and its binding to the version share.
   - `tests/mixing-ui.mjs`: a headless browser at phone, iPad and desktop widths, covering
     A/B switching, notes and revocation. It installs `playwright-core` into the work
     folder. `PW_ENGINES="chromium webkit"` adds WebKit. Playwright's WebKit build for
     Windows cannot play any audio (it fails even on a local WAV), so there the test
     first checks the engine and reports the playback steps as `skip`. Chromium must
     always play; playback on iPhone and iPad still needs a short check on a real device.
+    For the multitrack player it renders the tracks offline through the player's own
+    segments and compares them with an independent continuous decode, at the start,
+    the middle and the end. It does the same for the master, checks that only one side
+    is audible, and reads the player's scheduling log after play, jumps, A/B, pause and
+    resume.
+- Multitrack fixtures: `tests/fixtures/mixing-stems/` holds four synthetic 16 s tracks
+  (one mono) and their exact sum as master, made by `make.sh` there with ffmpeg/LAME.
+  They are tones and clicks only, no real audio. The placeholder source offers them as
+  candidate "T3-B" of song 01, but only when `MIXING_STEM_FIXTURES` names that folder
+  (the local check sets it). Without it, that candidate is left out.
 
   Both test files refuse to run against non-localhost URLs.
 
@@ -205,7 +328,7 @@ Tests:
 
 | | |
 |---|---|
-| `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css` |
+| `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css`; `_ui/stems/` is the multitrack player (`engine.ts` audio engine, `useStems.ts`, `StemPanel.tsx`) |
 | `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access}` |
-| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer, catalog, feedback, views, HTTP guards |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter) |
 | `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |

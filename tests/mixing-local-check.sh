@@ -3,7 +3,8 @@
 # Needs a finished `npm run build`. Starts `next start` on a free local port
 # with a throw-away store, then runs:
 #   e2e  two sessions + anonymous client, then again after a server restart
-#   ui   headless browser (phone, iPad, desktop widths, A/B switching)
+#   ui   headless browser (phone, iPad, desktop widths, A/B switching,
+#        multitrack player on the synthetic stems of tests/fixtures/mixing-stems)
 # Usage: bash tests/mixing-local-check.sh [e2e] [ui]      (default: both)
 # Env: MIXING_CHECK_DIR (work dir, default mktemp), MIXING_CHECK_PORT (3197),
 #      PW_DIR (dir for playwright-core, default $MIXING_CHECK_DIR/pw),
@@ -26,7 +27,7 @@ DIGEST=$(node -e "console.log(require('crypto').createHash('sha256').update(proc
 SERVER=
 start_server() { # <store dir> <log name>
   if curl -s -o /dev/null "$BASE/"; then echo "port $PORT is busy"; return 1; fi
-  MIXING_STORE_DIR="$1" MIXING_SOURCE=placeholder MIXING_SETUP_TOKEN_SHA256="$DIGEST" \
+  MIXING_STORE_DIR="$1" MIXING_SOURCE=placeholder MIXING_SETUP_TOKEN_SHA256="$DIGEST" MIXING_STEM_FIXTURES="$PWD/tests/fixtures/mixing-stems" \
     node node_modules/next/dist/bin/next start -p "$PORT" > "$WORK/server-$2.log" 2>&1 &
   SERVER=$!
   for _ in $(seq 90); do
