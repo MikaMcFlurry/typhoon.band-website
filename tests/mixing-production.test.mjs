@@ -524,7 +524,7 @@ test("production: a production folder listed in part drops the old group of a se
   assert.equal(findEntry(r2.catalog, loc.entry.id), null);
   assert.deepEqual(prodIds(r2.catalog, "29.12"), []);
   assert.deepEqual(prodIds(r2.catalog, "30.12"), other);
-  assert.ok(r2.catalog.warnings.includes("Produktionsordner nur teilweise gelistet (letzter Stand bleibt)."), r2.catalog.warnings.join(" | "));
+  assert.ok(r2.catalog.warnings.includes("Produktionsordner nur teilweise gelistet (letzter Stand bleibt für 1 von 2 Sätzen)."), r2.catalog.warnings.join(" | "));
   const live = liveShares(r2.catalog, await shareDocs(store)).live;
   assert.ok(!live.has(loc.entry.id));
   assert.deepEqual(allIds(catalogView(r2.catalog, session("band"), live, {}, true)), []);
@@ -533,6 +533,15 @@ test("production: a production folder listed in part drops the old group of a se
   const { catalog: gone } = await build(OPTS, new Shaped({ partial: [PLACEHOLDER_PRODUCTION], rename: { "ph-p1": "Alt – Testlied" } }), r1.catalog);
   assert.deepEqual(prodIds(gone, "29.12"), []);
   assert.deepEqual(prodIds(gone, "30.12"), other);
+
+  // Was set 01 the only group so far, the warning promises no last state.
+  const { catalog: only } = await build(OPTS, new Shaped({ unreadable: ["ph-p2"] }));
+  assert.ok(prodIds(only, "29.12").length);
+  assert.deepEqual(prodIds(only, "30.12"), []);
+  const { catalog: none } = await build(OPTS, new Shaped({ partial: [PLACEHOLDER_PRODUCTION], rename }), only);
+  assert.deepEqual(prodIds(none, "29.12"), []);
+  assert.deepEqual(prodIds(none, "30.12"), []);
+  assert.ok(none.warnings.includes("Produktionsordner nur teilweise gelistet."), none.warnings.join(" | "));
 });
 
 test("production: a song of the main folder renumbered while it cannot be read holds up sets of its new number only", async () => {
