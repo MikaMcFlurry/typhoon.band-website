@@ -384,20 +384,23 @@ export default function SongPanel({
 
   /**
    * A/B label: add the take when the two versions sit in different takes, and
-   * name the production mix when both carry the same code ("Hörvergleich").
+   * when both carry the same code ("Hörvergleich") say which one is the
+   * production mix and which one is earlier.
    */
   const sameCode = (x: Located, other: Located) => x.takeId !== other.takeId && x.entry.code === other.entry.code;
   const abName = (x: Located, other: Located) =>
     x.takeCode && x.takeId !== other.takeId
       ? `Take ${x.takeCode} ${x.entry.code}`
-      : x.production && sameCode(x, other)
-        ? `Produktionsmix ${x.entry.code}`
+      : sameCode(x, other) && x.production !== other.production
+        ? x.production
+          ? `Produktionsmix ${x.entry.code}`
+          : `${x.entry.code} (bisher)`
         : x.entry.code;
   const abShort = (x: Located, other: Located) =>
     x.takeCode && x.takeId !== other.takeId
       ? `${x.takeCode}·${x.entry.code}`
-      : x.production && sameCode(x, other)
-        ? `Produktion·${x.entry.code}`
+      : sameCode(x, other) && x.production !== other.production
+        ? `${x.production ? "Produktion" : "Bisher"}·${x.entry.code}`
         : x.entry.code;
 
   return (

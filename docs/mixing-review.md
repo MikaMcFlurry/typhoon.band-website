@@ -158,6 +158,13 @@ POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
 - Set `archiveDate` once. A group stays with the song it was first placed in, because
   feedback belongs to a song: changing the date later only affects sets imported for the
   first time.
+- The main import may miss a song: Drive lists the main folder only in part, or a song
+  folder that was never imported cannot be read. Then a group that was already placed in
+  that song stays under the same song ID (shown with only its production take until the
+  song is listed again), so its entries, shares and notes stay attached. A set of the
+  recording day that was never placed and whose song is not there yet waits with a
+  warning ("wartet auf die vollständige Songliste") instead of becoming a song of its
+  own.
 - Entry IDs include the set folder, its day and number, and the song the group sits in.
   Renaming a set to another day or number (or losing its song) makes its variants new,
   hidden entries: the band needs a new share, and earlier feedback stays with the old
@@ -211,9 +218,11 @@ Each variant becomes its own entry:
   it, it is called "V1 mit Orgel".
 - The plain level-matched copy (`…-V1-gleich-laut.mp3`) belongs to the one variant with
   the usual organ ("mit Orgel", "Originalorgel" or no variant name).
-- The "Hörvergleich" entry never carries a skipped version. A level-matched copy of a
-  version of this set that no entry took, and any file naming a skipped version
-  ("…-gegen-V2-…"), are held back with a warning.
+- The "Hörvergleich" entry never carries an unfinished version. A version counts as part
+  of this set as soon as any of its files is there: listening copy, master, premaster,
+  info or change report. A level-matched copy of such a version that no entry took, and
+  any file naming a version that was skipped or has no entry yet ("…-gegen-V2-…"), are
+  held back with a warning.
 - Labels read "Produktionsmix V1 · Aufnahme TT.MM. · …". The type badge names only
   what the file is called ("Hörmix (MP3)" or "Hörkopie (MP3)").
 

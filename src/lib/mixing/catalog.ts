@@ -39,8 +39,8 @@ export async function syncCatalog(
   await putJSON(store, SYNC_LOCK, { at: now });
   try {
     const prev = await getJSON<Catalog>(store, CATALOG_KEY);
-    const { catalog } = await importCatalog(source, root, idKey, prev, now);
-    await importProduction(source, production, idKey, prev, catalog);
+    const { catalog, songsListed } = await importCatalog(source, root, idKey, prev, now);
+    await importProduction(source, production, idKey, prev, catalog, songsListed);
     await putJSON(store, CATALOG_KEY, catalog);
     cache = { at: Date.now(), data: catalog };
     const before = new Set(prev ? allEntries(prev).map((x) => x.entry.id) : []);

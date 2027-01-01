@@ -309,10 +309,9 @@ await check("production mix: admin sees the new group first and plays it; earlie
   await sleep(300);
   await noOverflow(ap, "admin production 390");
   const ab = panel.getByRole("button", { name: /^Zwischen .* umschalten$/ });
-  if (await ab.count()) {
-    const seen = ((await ab.innerText()) ?? "").replace(/\s+/g, " ");
-    assert(!seen.includes("Originalorgel ⇄"), "narrow A/B names only the target: " + seen);
-  }
+  assert((await ab.count()) === 1, "A/B button after switching variants");
+  const seen = ((await ab.innerText()) ?? "").replace(/\s+/g, " ").trim();
+  assert(seen === "A/B ⇄ V1 Originalorgel", "narrow A/B names only the target: " + seen);
   await shot(ap, "admin-produktion-390");
   await ap.setViewportSize({ width: 320, height: 640 });
   await sleep(300);

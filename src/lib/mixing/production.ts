@@ -43,6 +43,8 @@ const LISTEN_WORD = "H(?:ö|oe)r(?:mix|kopie)";
 const NAMED_RE = new RegExp(`^(${LISTEN_WORD}|Master|Premaster)\\s+[–—-]\\s+(?:(.+?)\\s+[–—-]\\s+)?(.+?)\\s+V(\\d{1,3})\\.(mp3|wav)$`, "iu");
 // "…-V1-ohne-Orgel-Hoerkopie.mp3", "…-V1-ohne-Orgel-Master.wav".
 const SUFFIX_RE = new RegExp(`-V(\\d{1,3})(?:-(${VARIANT}))?-(${LISTEN_WORD}|Master)\\.(mp3|wav)$`, "iu");
+// "…-V2-Premaster.wav": never imported, only evidence that V2 is under way.
+const SUFFIX_PREMASTER_RE = new RegExp(`-V(\\d{1,3})(?:-(${VARIANT}))?-Premaster\\.(mp3|wav)$`, "iu");
 const MATCHED_RE = new RegExp(`(?:^|-)V(\\d{1,3})(?:-(${VARIANT}))?-gleich-?laut\\.mp3$`, "iu");
 // Variants that mean "the version with its usual organ": the plain level-
 // matched copy ("…-V1-gleich-laut.mp3") belongs to such a variant.
@@ -112,6 +114,15 @@ const variantKey = (s: string) =>
 
 type Part = { role: "listen" | "master"; num: number; variant: string; word: string; item: SourceItem };
 
+/** The version a file of a set belongs to (listening copy, master, premaster, info or report), or null. */
+function versionOf(item: SourceItem): number | null {
+  if (item.folder) return null;
+  const name = item.name.normalize("NFC");
+  const n =
+    NAMED_RE.exec(name)?.[4] ?? SUFFIX_RE.exec(name)?.[1] ?? SUFFIX_PREMASTER_RE.exec(name)?.[1] ?? INFO_RE.exec(name)?.[1] ?? REPORT_RE.exec(name)?.[1];
+  return n === undefined ? null : Number(n);
+}
+
 /** A listening copy or master of one version and variant, or null. */
 function partOf(item: SourceItem): Part | null {
   if (item.folder) return null;
@@ -146,7 +157,8 @@ type ProdSet = { folder: SourceItem; day: string; code: string; title: string };
 /**
  * Add the production sets to a freshly imported catalog. Without options the
  * catalog carries no production group. A folder or set that cannot be read,
- * or is listed only in part, keeps its last imported state.
+ * or is listed only in part, keeps its last imported state. `songsListed`
+ * says whether the main import saw every song (see ImportResult).
  */
 export async function importProduction(
   source: Source,
@@ -154,6 +166,7 @@ export async function importProduction(
   idKey: string,
   prev: Catalog | null,
   catalog: Catalog,
+  songsListed = catalog.complete,
 ): Promise<void> {
   // A song the main import kept from last time may still carry last time's
   // production groups: they are placed again below.
@@ -205,6 +218,10 @@ export async function importProduction(
       const old = before.get(set.folder.id);
       try {
         const song = homeOf(set);
+        if (!song) {
+          warnings.push(`${where}: wartet auf die vollständige Songliste${old ? " (letzter Stand bleibt)" : ""}.`);
+          return old ?? null;
+        }
         const take = await readSet(set, where, song);
         return take ? { take, song } : null;
       } catch (e) {
@@ -247,8 +264,11 @@ export async function importProduction(
    * The song a set belongs to: where its group was last time, while the set
    * keeps its day and number and that song still exists; otherwise the song
    * with the same number from the main folder's recording day, or its own.
+   * While the main import may have missed songs, a placed group stays where
+   * it was (its entry ids, shares and notes with it), and a set of the
+   * recording day whose song is not there yet waits (null).
    */
-  function homeOf(set: ProdSet): CatSong {
+  function homeOf(set: ProdSet): CatSong | null {
     const id = opaqueId(idKey, "s", set.folder.id);
     const ownSong: CatSong = { id, src: set.folder.id, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [] };
     const was = before.get(set.folder.id);
@@ -256,10 +276,12 @@ export async function importProduction(
       if (was.song.id === id) return ownSong;
       const main = catalog.songs.find((s) => s.id === was.song.id);
       if (main) return main;
+      if (!songsListed) return was.song;
     }
     if (opts?.archiveDate && set.day === opts.archiveDate) {
       const main = catalog.songs.find((s) => s.code.toUpperCase() === set.code);
       if (main) return main;
+      if (!songsListed) return null;
     }
     return ownSong;
   }
@@ -371,25 +393,29 @@ export async function importProduction(
 
     // The rest of "Vergleich" (earlier mixes at the same loudness, alternating
     // comparisons) as one comparison entry. Held back: level-matched copies of
-    // a version of this set that no entry took (its variant was skipped, or
-    // the copy was not unique), and anything that names a skipped version.
-    const nums = new Set(versions.map((v) => v.num));
+    // a version of this set that no entry took (its variant was skipped, the
+    // copy was not unique, or the version so far has only a master, premaster,
+    // info or report), and anything that names a version of this set that was
+    // skipped or has no entry.
+    const nums = new Set(items.map(versionOf).filter((n): n is number => n !== null));
+    const listed = new Set(entries.map((e) => e.num));
+    const held = new Set([...skipped, ...[...nums].filter((n) => !listed.has(n))]);
     const ownCopy = (i: SourceItem) => {
       const m = MATCHED_RE.exec(i.name.normalize("NFC"));
       return !!m && nums.has(Number(m[1]));
     };
-    let held = 0;
+    let heldFiles = 0;
     const rest = compareItems
       .filter((i) => {
         if (used.has(i.id)) return false;
-        if (ownCopy(i) || [...skipped].some((n) => mentions(i.name, n))) {
-          held++;
+        if (ownCopy(i) || [...held].some((n) => mentions(i.name, n))) {
+          heldFiles++;
           return false;
         }
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
-    if (held) warnings.push(`${where}: ${held} Vergleichsdatei${held === 1 ? "" : "en"} ohne vollständige Fassung zurückgehalten.`);
+    if (heldFiles) warnings.push(`${where}: ${heldFiles} Vergleichsdatei${heldFiles === 1 ? "" : "en"} ohne vollständige Fassung zurückgehalten.`);
     if (rest.length) {
       const files = rest.map((item) =>
         file(item, /gleich-?laut/i.test(item.name) ? "compare" : "other", humanLabel(item.name, set.code).replace(/^\d{1,2} (?=\S)/, "")),
