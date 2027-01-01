@@ -300,12 +300,23 @@ await check("production mix: admin sees the new group first and plays it; earlie
     await panel.getByRole("button", { name: "Pause" }).click();
   }
   await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V1 ohne Orgel", exact: true }).click();
+  await sleep(300);
+  const now = (await panel.locator(".mx-now").textContent()) ?? "";
+  assert(!now.includes("V1 ohne Orgel · V1 ohne Orgel"), "version named once: " + now);
   await noOverflow(ap, "admin production 1280");
   await shot(ap, "admin-produktion-1280");
   await ap.setViewportSize({ width: 390, height: 844 });
   await sleep(300);
   await noOverflow(ap, "admin production 390");
+  const ab = panel.getByRole("button", { name: /^Zwischen .* umschalten$/ });
+  if (await ab.count()) {
+    const seen = ((await ab.innerText()) ?? "").replace(/\s+/g, " ");
+    assert(!seen.includes("Originalorgel ⇄"), "narrow A/B names only the target: " + seen);
+  }
   await shot(ap, "admin-produktion-390");
+  await ap.setViewportSize({ width: 320, height: 640 });
+  await sleep(300);
+  await noOverflow(ap, "admin production 320");
   await ap.setViewportSize({ width: 1280, height: 860 });
   await takes.getByRole("button", { name: /^Bisherige Versionen/ }).click();
   const old = await panel.getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();

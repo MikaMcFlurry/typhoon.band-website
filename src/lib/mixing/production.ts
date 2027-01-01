@@ -21,6 +21,13 @@ import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, 
 // joins the song with the same number there, as its own group in front of
 // the earlier versions, which stay exactly as they are; any other set becomes
 // a song of its own, named verbatim after its folder.
+//
+// A group stays with the song it was first placed in (feedback is kept per
+// song), as long as its folder keeps its day and number. Entry ids include
+// the folder, its day and number and that song: whenever one of them changes,
+// the variants are new entries, hidden until the admin shares them again.
+// A listing that comes back incomplete counts as unreadable: that folder keeps
+// its last state, nothing new is taken from it.
 
 export const PRODUCTION_KEY = "config/production.json";
 export type ProductionConfig = { v: 1; folder: string; archiveDate: string | null; at: number };
@@ -50,6 +57,12 @@ const isMp3 = (i: SourceItem) =>
   !i.folder && i.mime === "audio/mpeg" && /\.mp3$/i.test(i.name) && i.size > 0 && i.size <= MAX_AUDIO_BYTES;
 const isText = (i: SourceItem) => !i.folder && i.size > 0 && i.size <= MAX_TEXT_BYTES;
 const isProduction = (t: CatTake) => t.kind === "production";
+/** The production folder's set folder id from a group's src ("<id>:p:…"). */
+const setOf = (t: CatTake) => t.src.slice(0, Math.max(0, t.src.indexOf(":p")));
+/** Does a file name refer to version n ("…-V1-…", "V01 …")? */
+const mentions = (name: string, n: number) => new RegExp(`(?:^|[^\\p{L}\\p{N}])V0*${n}(?!\\p{N})`, "iu").test(name.normalize("NFC"));
+
+class PartialListing extends Error {}
 const numOf = (re: RegExp, name: string) => {
   const m = re.exec(name.normalize("NFC"));
   return m ? Number(m[1]) : null;
@@ -132,8 +145,8 @@ type ProdSet = { folder: SourceItem; day: string; code: string; title: string };
 
 /**
  * Add the production sets to a freshly imported catalog. Without options the
- * catalog carries no production group. A folder or set that cannot be read
- * keeps its last imported state.
+ * catalog carries no production group. A folder or set that cannot be read,
+ * or is listed only in part, keeps its last imported state.
  */
 export async function importProduction(
   source: Source,
@@ -150,25 +163,24 @@ export async function importProduction(
   const warnings: string[] = [];
   const list = async (id: string): Promise<SourceListing> => {
     const res = await source.listFolder(id);
-    if (!res.complete) {
-      catalog.complete = false;
-      warnings.push("Ein Ordner der Produktion wurde nur teilweise gelistet.");
-    }
+    if (!res.complete) throw new PartialListing();
     return res;
   };
+  const failure = (e: unknown) => (e instanceof PartialListing ? "nur teilweise gelistet" : "nicht lesbar");
 
-  const before = new Map<string, { take: CatTake; song: CatSong }>();
-  for (const song of prev?.songs ?? []) for (const take of song.takes) if (isProduction(take)) before.set(take.src, { take, song });
+  // Last time's groups by set folder, with the song each one was placed in.
+  type Placed = { take: CatTake; song: CatSong };
+  const before = new Map<string, Placed>();
+  for (const song of prev?.songs ?? []) for (const take of song.takes) if (isProduction(take) && setOf(take)) before.set(setOf(take), { take, song });
 
-  type Placed = { take: CatTake; set: ProdSet | null; song: CatSong | null };
   const placed: Placed[] = [];
   let top: SourceListing | null = null;
   try {
     top = await list(opts.folder);
-  } catch {
+  } catch (e) {
     catalog.complete = false;
-    warnings.push(`Produktionsordner nicht lesbar${before.size ? " (letzter Stand bleibt)" : ""}.`);
-    for (const p of before.values()) placed.push({ take: p.take, set: null, song: p.song });
+    warnings.push(`Produktionsordner ${failure(e)}${before.size ? " (letzter Stand bleibt)" : ""}.`);
+    placed.push(...before.values());
   }
 
   if (top) {
@@ -189,53 +201,73 @@ export async function importProduction(
       warnings.push(`Produktion: nur ${MAX_SETS} von ${sets.length} Ordnern gelesen.`);
     }
     const read = await mapLimit(sets.slice(0, MAX_SETS), 3, async (set): Promise<Placed | null> => {
-      const where = `Produktion ${set.day} · ${set.code}`;
+      const where = `Produktion ${set.day}. · ${set.code}`;
+      const old = before.get(set.folder.id);
       try {
-        const take = await readSet(set, where);
-        return take ? { take, set, song: null } : null;
-      } catch {
+        const song = homeOf(set);
+        const take = await readSet(set, where, song);
+        return take ? { take, song } : null;
+      } catch (e) {
         catalog.complete = false;
-        const old = before.get(set.folder.id + ":p");
-        warnings.push(`${where}: nicht lesbar${old ? " (letzter Stand bleibt)" : ""}.`);
-        return old ? { take: old.take, set, song: null } : null;
+        warnings.push(`${where}: ${failure(e)}${old ? " (letzter Stand bleibt)" : ""}.`);
+        return old ?? null;
       }
     });
     for (const p of read) if (p) placed.push(p);
+    // Sets past the limit keep what they had.
+    for (const set of sets.slice(MAX_SETS)) {
+      const old = before.get(set.folder.id);
+      if (old) placed.push(old);
+    }
   }
 
-  // Each group goes in front of the song with the same number from the main
-  // folder's recording day, or becomes its own song.
+  // Each group goes in front of its song from the main folder, or is a song
+  // of its own.
   const front = new Map<string, CatTake[]>();
   const own = new Map<string, CatSong>();
   for (const p of placed) {
-    let song: CatSong | undefined;
-    if (p.set) {
-      const set = p.set;
-      if (opts.archiveDate && set.day === opts.archiveDate) song = catalog.songs.find((s) => s.code.toUpperCase() === set.code);
-      if (!song) {
-        const id = opaqueId(idKey, "s", set.folder.id);
-        own.set(id, { id, src: set.folder.id, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [p.take] });
-        continue;
-      }
-    } else if (p.song) {
-      const was = p.song;
-      song = catalog.songs.find((s) => s.id === was.id);
-      if (!song) {
-        const kept = own.get(was.id) ?? { ...was, takes: [] };
-        kept.takes = [...kept.takes, p.take];
-        own.set(kept.id, kept);
-        continue;
-      }
+    if (catalog.songs.some((s) => s.id === p.song.id)) {
+      front.set(p.song.id, [...(front.get(p.song.id) ?? []), p.take]);
+    } else {
+      const kept = own.get(p.song.id) ?? { ...p.song, takes: [] };
+      kept.takes = [...kept.takes, p.take];
+      own.set(kept.id, kept);
     }
-    if (song) front.set(song.id, [...(front.get(song.id) ?? []), p.take]);
   }
   catalog.songs = catalog.songs.map((s) => (front.has(s.id) ? { ...s, takes: [...front.get(s.id)!, ...s.takes] } : s));
   catalog.songs.push(...own.values());
   catalog.warnings = [...new Set([...warnings, ...catalog.warnings])].slice(0, 40);
 
+  /** "<set folder>:p:<day>:<number>": a group's identity without its song. */
+  function groupOf(set: ProdSet) {
+    return `${set.folder.id}:p:${set.day}:${set.code}`;
+  }
+
+  /**
+   * The song a set belongs to: where its group was last time, while the set
+   * keeps its day and number and that song still exists; otherwise the song
+   * with the same number from the main folder's recording day, or its own.
+   */
+  function homeOf(set: ProdSet): CatSong {
+    const id = opaqueId(idKey, "s", set.folder.id);
+    const ownSong: CatSong = { id, src: set.folder.id, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [] };
+    const was = before.get(set.folder.id);
+    if (was && was.take.src === `${groupOf(set)}:${was.song.id}`) {
+      if (was.song.id === id) return ownSong;
+      const main = catalog.songs.find((s) => s.id === was.song.id);
+      if (main) return main;
+    }
+    if (opts?.archiveDate && set.day === opts.archiveDate) {
+      const main = catalog.songs.find((s) => s.code.toUpperCase() === set.code);
+      if (main) return main;
+    }
+    return ownSong;
+  }
+
   /** One song folder of the production: a group with one entry per variant. */
-  async function readSet(set: ProdSet, where: string): Promise<CatTake | null> {
+  async function readSet(set: ProdSet, where: string, song: CatSong): Promise<CatTake | null> {
     const items = (await list(set.folder.id)).items;
+    const group = `${groupOf(set)}:${song.id}`;
 
     // Listening copies and masters, paired by version and variant.
     const parts = items.map(partOf).filter((p): p is Part => p !== null);
@@ -269,17 +301,30 @@ export async function importProduction(
     const entries: CatEntry[] = [];
     const ranks = new Map<string, number>();
     const used = new Set<string>();
+    const skipped = new Set<number>();
     let incomplete = 0;
     for (const v of versions) {
       const key = keyOf(v);
       const vkey = variantKey(v.variant);
       const master = masters.filter((m) => keyOf(m) === key);
-      const info = items.filter((i) => isText(i) && numOf(INFO_RE, i.name) === v.num);
-      const report = items.filter((i) => isText(i) && numOf(REPORT_RE, i.name) === v.num);
+      // Every file of that name counts, then the one file must be usable.
+      const info = items.filter((i) => !i.folder && numOf(INFO_RE, i.name) === v.num);
+      const report = items.filter((i) => !i.folder && numOf(REPORT_RE, i.name) === v.num);
       const variant = v.variant ? variantName(v.variant) : null;
       const unique = versions.filter((o) => keyOf(o) === key).length === 1;
-      if (!unique || !isMp3(v.item) || master.length !== 1 || !(master[0].item.size > 0) || info.length !== 1 || report.length > 1 || (v.variant && !variant)) {
+      if (
+        !unique ||
+        !isMp3(v.item) ||
+        master.length !== 1 ||
+        !(master[0].item.size > 0) ||
+        info.length !== 1 ||
+        !isText(info[0]) ||
+        report.length > 1 ||
+        (report.length === 1 && !isText(report[0])) ||
+        (v.variant && !variant)
+      ) {
         incomplete++;
+        skipped.add(v.num);
         continue;
       }
       // A plain version is "with organ" exactly when its pair without organ
@@ -299,7 +344,7 @@ export async function importProduction(
         used.add(same[0].id);
       }
       const refs: SrcRef[] = [...info, ...report].map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
-      const src = `${set.folder.id}:p:${key}`;
+      const src = `${group}:${key}`;
       ranks.set(src, PLAIN_KEYS.has(vkey) ? 0 : vkey === "ohne-orgel" ? 1 : 2);
       entries.push({
         id: opaqueId(idKey, "e", src),
@@ -325,14 +370,32 @@ export async function importProduction(
     entries.sort((a, b) => (b.num ?? 0) - (a.num ?? 0) || rank(a) - rank(b) || a.code.localeCompare(b.code, "de"));
 
     // The rest of "Vergleich" (earlier mixes at the same loudness, alternating
-    // comparisons) as one comparison entry.
-    const rest = compareItems.filter((i) => !used.has(i.id)).sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
+    // comparisons) as one comparison entry. Held back: level-matched copies of
+    // a version of this set that no entry took (its variant was skipped, or
+    // the copy was not unique), and anything that names a skipped version.
+    const nums = new Set(versions.map((v) => v.num));
+    const ownCopy = (i: SourceItem) => {
+      const m = MATCHED_RE.exec(i.name.normalize("NFC"));
+      return !!m && nums.has(Number(m[1]));
+    };
+    let held = 0;
+    const rest = compareItems
+      .filter((i) => {
+        if (used.has(i.id)) return false;
+        if (ownCopy(i) || [...skipped].some((n) => mentions(i.name, n))) {
+          held++;
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
+    if (held) warnings.push(`${where}: ${held} Vergleichsdatei${held === 1 ? "" : "en"} ohne vollständige Fassung zurückgehalten.`);
     if (rest.length) {
       const files = rest.map((item) =>
         file(item, /gleich-?laut/i.test(item.name) ? "compare" : "other", humanLabel(item.name, set.code).replace(/^\d{1,2} (?=\S)/, "")),
       );
       const main = files.find((f) => f.role === "compare") ?? files[0];
-      const src = `${set.folder.id}:p:vergleich`;
+      const src = `${group}:vergleich`;
       entries.push({
         id: opaqueId(idKey, "e", src),
         src,
@@ -350,8 +413,8 @@ export async function importProduction(
       });
     }
     return {
-      id: opaqueId(idKey, "t", set.folder.id + ":p"),
-      src: set.folder.id + ":p",
+      id: opaqueId(idKey, "t", group),
+      src: group,
       kind: "production",
       code: "",
       label: `Aufnahme ${set.day}.`,

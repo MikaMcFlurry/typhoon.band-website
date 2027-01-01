@@ -26,7 +26,10 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
   erledigt: "Erledigt",
 };
 
-type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string };
+type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean };
+
+/** A file label without the version code it starts with ("V1 ohne Orgel · gleich laut" → "gleich laut"). */
+const withoutCode = (label: string, code: string) => (label.startsWith(`${code} · `) ? label.slice(code.length + 3) : label);
 
 const playable = (e: ClientEntry) => !!(e.main || e.compare);
 
@@ -64,8 +67,14 @@ export default function SongPanel({
       song.takes.flatMap((t) =>
         t.entries.map((entry) =>
           t.kind === "production"
-            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label }
-            : { entry, takeId: t.id, takeCode: t.code && t.code !== "A/B" ? t.code : null, takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "" },
+            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label, production: true }
+            : {
+                entry,
+                takeId: t.id,
+                takeCode: t.code && t.code !== "A/B" ? t.code : null,
+                takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "",
+                production: false,
+              },
         ),
       ),
     [song],
@@ -373,9 +382,23 @@ export default function SongPanel({
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
 
-  /** A/B label: add the take when the two versions sit in different takes. */
-  const abName = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `Take ${x.takeCode} ${x.entry.code}` : x.entry.code);
-  const abShort = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `${x.takeCode}·${x.entry.code}` : x.entry.code);
+  /**
+   * A/B label: add the take when the two versions sit in different takes, and
+   * name the production mix when both carry the same code ("Hörvergleich").
+   */
+  const sameCode = (x: Located, other: Located) => x.takeId !== other.takeId && x.entry.code === other.entry.code;
+  const abName = (x: Located, other: Located) =>
+    x.takeCode && x.takeId !== other.takeId
+      ? `Take ${x.takeCode} ${x.entry.code}`
+      : x.production && sameCode(x, other)
+        ? `Produktionsmix ${x.entry.code}`
+        : x.entry.code;
+  const abShort = (x: Located, other: Located) =>
+    x.takeCode && x.takeId !== other.takeId
+      ? `${x.takeCode}·${x.entry.code}`
+      : x.production && sameCode(x, other)
+        ? `Produktion·${x.entry.code}`
+        : x.entry.code;
 
   return (
     <div className="mx-panel" ref={rootRef}>
@@ -448,7 +471,13 @@ export default function SongPanel({
           </div>
           {admin && (
             <p className="mx-legend mt-2">
-              <span className="mx-dot" data-shared="yes" /> für die Band freigegeben <span className="mx-dot ml-3" data-current="yes" /> aktuelle Version laut Hörindex
+              <span className="mx-dot" data-shared="yes" /> für die Band freigegeben
+              {take.entries.some((e) => e.current) && (
+                <>
+                  {" "}
+                  <span className="mx-dot ml-3" data-current="yes" /> aktuelle Version laut Hörindex
+                </>
+              )}
             </p>
           )}
 
@@ -547,7 +576,17 @@ export default function SongPanel({
                     aria-label={prev ? `Zwischen ${abName(prev, loc)} und ${abName(loc, prev)} umschalten` : "A/B: zuerst eine andere Version wählen"}
                   >
                     <span className="mono-cap">A/B</span>
-                    <span className="mono">{prev ? `${abShort(prev, loc)} ⇄ ${abShort(loc, prev)}` : "andere Version wählen"}</span>
+                    {prev ? (
+                      <span className="mono">
+                        {/* Narrow screens name only the version it switches to; the one playing is named below. */}
+                        <span className="block truncate sm:hidden">⇄ {abShort(prev, loc)}</span>
+                        <span className="hidden truncate sm:block">
+                          {abShort(prev, loc)} ⇄ {abShort(loc, prev)}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="mono">andere Version wählen</span>
+                    )}
                   </button>
                 )}
               </div>
@@ -577,7 +616,7 @@ export default function SongPanel({
                 </span>
               </div>
               <p className="mx-hint mx-now" aria-live="polite">
-                {audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei")}
+                {audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}` : "Keine Hördatei")}
               </p>
             </div>
           </div>

@@ -155,9 +155,13 @@ POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
 - `archiveDate` is the recording day of the main folder. Sets from that day join the song
   with the same number there. Sets from other days become their own song, labelled
   "<title> · Aufnahme TT.MM.".
-- Set `archiveDate` once. Feedback belongs to a song, so changing the date later moves
-  the production group to another song, while the feedback already given stays with the
-  old one.
+- Set `archiveDate` once. A group stays with the song it was first placed in, because
+  feedback belongs to a song: changing the date later only affects sets imported for the
+  first time.
+- Entry IDs include the set folder, its day and number, and the song the group sits in.
+  Renaming a set to another day or number (or losing its song) makes its variants new,
+  hidden entries: the band needs a new share, and earlier feedback stays with the old
+  entries in the store.
 - `GET` returns only `{ configured, archiveDate }`.
 - `{ "folder": null }` removes the setting. The next import then drops the group; its
   feedback stays in the store.
@@ -185,10 +189,13 @@ and a master belong together when version and variant match, whatever the scheme
 
 **Completeness gate.** A version is imported only when all of these hold:
 
-- its listening copy (an MP3 with a size), its master and exactly one info file are
-  present;
-- there is at most one change report;
+- its listening copy (an MP3 with a size), its master (with a size) and exactly one
+  info file are present, and the info file is not empty;
+- there is at most one change report, and it is not empty;
 - no other listening copy has the same version and variant.
+
+Files are counted by name first, so an empty duplicate of `V1-Info.txt` still blocks the
+version.
 
 Anything else is skipped and counted in a warning ("unvollständige Fassung(en)
 übersprungen"), so a set that is still being written never shows up half-done. The next
@@ -204,6 +211,9 @@ Each variant becomes its own entry:
   it, it is called "V1 mit Orgel".
 - The plain level-matched copy (`…-V1-gleich-laut.mp3`) belongs to the one variant with
   the usual organ ("mit Orgel", "Originalorgel" or no variant name).
+- The "Hörvergleich" entry never carries a skipped version. A level-matched copy of a
+  version of this set that no entry took, and any file naming a skipped version
+  ("…-gegen-V2-…"), are held back with a warning.
 - Labels read "Produktionsmix V1 · Aufnahme TT.MM. · …". The type badge names only
   what the file is called ("Hörmix (MP3)" or "Hörkopie (MP3)").
 
@@ -212,8 +222,9 @@ front of the earlier versions, which appear as "Bisherige Versionen". The import
 touches earlier versions, their IDs, shares, ratings or notes. New entries stay hidden
 from the band until the admin shares each one, as everywhere else.
 
-If the production folder or one set cannot be read, that part keeps its previous state
-and the admin sees a warning. The main import is unaffected either way.
+If the production folder or one set cannot be read, or Drive lists it only in part, that
+part keeps its previous state and nothing new is taken from it; the admin sees a warning.
+The main import is unaffected either way.
 
 ## Feedback and export
 
