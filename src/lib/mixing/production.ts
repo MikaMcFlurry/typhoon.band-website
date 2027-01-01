@@ -218,7 +218,6 @@ export async function importProduction(
     if (res.complete) top = res;
     else {
       catalog.complete = false;
-      warnings.push(`Produktionsordner nur teilweise gelistet${before.size ? " (letzter Stand bleibt)" : ""}.`);
       // What the part shows still counts: a set it lists under another day or
       // number, or no longer as a set, loses its old group.
       for (const [folderId, was] of before) {
@@ -226,6 +225,10 @@ export async function importProduction(
         const set = item ? setFrom(item) : null;
         if (!item || (set && keptOf(set))) placed.push(was);
       }
+      // The warning names what actually stays.
+      const kept =
+        !placed.length ? "" : placed.length === before.size ? " (letzter Stand bleibt)" : ` (letzter Stand bleibt für ${placed.length} von ${before.size} Sätzen)`;
+      warnings.push(`Produktionsordner nur teilweise gelistet${kept}.`);
     }
   } catch {
     catalog.complete = false;
