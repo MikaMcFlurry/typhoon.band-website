@@ -24,6 +24,7 @@ const CHANGED_MSG = "Diese Fassung wurde geändert oder neu freigegeben – Wied
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
   candidate: "T3-Kandidat",
+  production: "Produktionsmix",
   // The code already says what these are.
   comparison: null,
   loose: null,
@@ -38,7 +39,10 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
 
 type ShareResult = { shared: Record<string, number>; changed: string[]; stems: Record<string, number>; stemsChanged: string[] };
 
-type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string };
+type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean };
+
+/** A file label without the version code it starts with ("V1 ohne Orgel · gleich laut" → "gleich laut"). */
+const withoutCode = (label: string, code: string) => (label.startsWith(`${code} · `) ? label.slice(code.length + 3) : label);
 
 const playable = (e: ClientEntry) => !!(e.main || e.compare);
 
@@ -77,12 +81,24 @@ export default function SongPanel({
   const all = useMemo<Located[]>(
     () =>
       song.takes.flatMap((t) =>
-        t.entries.map((entry) => ({ entry, takeId: t.id, takeCode: t.code && t.code !== "A/B" ? t.code : null, takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "" })),
+        t.entries.map((entry) =>
+          t.kind === "production"
+            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label, production: true }
+            : {
+                entry,
+                takeId: t.id,
+                takeCode: t.code && t.code !== "A/B" ? t.code : null,
+                takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "",
+                production: false,
+              },
+        ),
       ),
     [song],
   );
   const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
-  const firstTake = song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
+  // The production mix opens first; the earlier versions stay one tap away.
+  const hasProduction = song.takes.some((t) => t.kind === "production");
+  const firstTake = song.takes.find((t) => t.kind === "production") ?? song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
   const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
   const [entryId, setEntryId] = useState(() => focusLoc?.entry.id ?? pickDefault(firstTake.entries)?.id ?? "");
   const [prevId, setPrevId] = useState<string | null>(null);
@@ -637,9 +653,26 @@ export default function SongPanel({
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
 
-  /** A/B label: add the take when the two versions sit in different takes. */
-  const abName = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `Take ${x.takeCode} ${x.entry.code}` : x.entry.code);
-  const abShort = (x: Located, other: Located) => (x.takeCode && x.takeId !== other.takeId ? `${x.takeCode}·${x.entry.code}` : x.entry.code);
+  /**
+   * A/B label: add the take when the two versions sit in different takes, and
+   * when both carry the same code ("Hörvergleich") say which one is the
+   * production mix and which one is earlier.
+   */
+  const sameCode = (x: Located, other: Located) => x.takeId !== other.takeId && x.entry.code === other.entry.code;
+  const abName = (x: Located, other: Located) =>
+    x.takeCode && x.takeId !== other.takeId
+      ? `Take ${x.takeCode} ${x.entry.code}`
+      : sameCode(x, other) && x.production !== other.production
+        ? x.production
+          ? `Produktionsmix ${x.entry.code}`
+          : `${x.entry.code} (bisher)`
+        : x.entry.code;
+  const abShort = (x: Located, other: Located) =>
+    x.takeCode && x.takeId !== other.takeId
+      ? `${x.takeCode}·${x.entry.code}`
+      : sameCode(x, other) && x.production !== other.production
+        ? `${x.production ? "Produktion" : "Bisher"}·${x.entry.code}`
+        : x.entry.code;
 
   return (
     <div className="mx-panel" ref={rootRef}>
@@ -678,7 +711,15 @@ export default function SongPanel({
             <div className="mx-row" role="group" aria-label="Take">
               {song.takes.map((t) => (
                 <button key={t.id} type="button" className="mx-chip" aria-pressed={t.id === take.id} onClick={() => chooseTake(t.id)}>
-                  {t.code ? (t.code === "A/B" ? "A/B-Vergleich" : `Take ${t.code}`) : "Song"}
+                  {t.kind === "production"
+                    ? "Produktionsmix"
+                    : t.code
+                      ? t.code === "A/B"
+                        ? "A/B-Vergleich"
+                        : `Take ${t.code}`
+                      : hasProduction
+                        ? "Bisherige Versionen"
+                        : "Song"}
                   {t.label && t.code !== "A/B" ? <span className="mx-chip-sub">{t.label}</span> : null}
                 </button>
               ))}
@@ -704,7 +745,13 @@ export default function SongPanel({
           </div>
           {admin && (
             <p className="mx-legend mt-2">
-              <span className="mx-dot" data-shared="yes" /> für die Band freigegeben <span className="mx-dot ml-3" data-current="yes" /> aktuelle Version laut Hörindex
+              <span className="mx-dot" data-shared="yes" /> für die Band freigegeben
+              {take.entries.some((e) => e.current) && (
+                <>
+                  {" "}
+                  <span className="mx-dot ml-3" data-current="yes" /> aktuelle Version laut Hörindex
+                </>
+              )}
             </p>
           )}
 
@@ -867,7 +914,17 @@ export default function SongPanel({
                     aria-label={prev ? `Zwischen ${abName(prev, loc)} und ${abName(loc, prev)} umschalten` : "A/B: zuerst eine andere Version wählen"}
                   >
                     <span className="mono-cap">A/B</span>
-                    <span className="mono">{prev ? `${abShort(prev, loc)} ⇄ ${abShort(loc, prev)}` : "andere Version wählen"}</span>
+                    {prev ? (
+                      <span className="mono">
+                        {/* Narrow screens name only the version it switches to; the one playing is named below. */}
+                        <span className="block truncate sm:hidden">⇄ {abShort(prev, loc)}</span>
+                        <span className="hidden truncate sm:block">
+                          {abShort(prev, loc)} ⇄ {abShort(loc, prev)}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="mono">andere Version wählen</span>
+                    )}
                   </button>
                 )}
               </div>
@@ -904,7 +961,7 @@ export default function SongPanel({
                       : masterPending
                         ? "Stereo-Master lädt …"
                         : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`))
-                  : (audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${file.label}` : "Keine Hördatei"))}
+                  : (audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}` : "Keine Hördatei"))}
               </p>
             </div>
           </div>

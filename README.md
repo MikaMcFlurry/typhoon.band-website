@@ -548,9 +548,15 @@ one audio clock, with mute, solo, per-track level, pan and A/B against the uncha
 stereo master. Fader settings are only the listener's own view. The band gets the
 tracks only through their own share, which is bound to the version share.
 
+Finished production mixes can come from a second, separate Drive folder. Mika names it
+once through an admin-only route, and only finished sets are imported. Each one shows up
+as a preselected "Produktionsmix" group in front of the earlier versions. It stays hidden
+from the band like everything else, and earlier versions, shares and ratings are not
+touched.
+
 Architecture, security model, one-time setup and local tests are described in
 [`docs/mixing-review.md`](docs/mixing-review.md). Never commit passwords, the setup
-token or the Drive folder ID.
+token or the Drive folder IDs.
 
 ## Deferred / next batches
 

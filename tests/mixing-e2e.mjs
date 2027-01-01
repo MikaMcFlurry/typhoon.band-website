@@ -443,6 +443,87 @@ if (phase === "phase1") {
     assert.equal(fa.ratings[v02.entry.id].mine, 1);
   });
 
+  await check("production folder: admin only, validated, the id is never echoed", async () => {
+    const P = "/api/mixing/admin/production";
+    assert.equal((await anon.req(P)).status, 401);
+    assert.equal((await band.req(P)).status, 403);
+    assert.equal((await band.req(P, { method: "POST", body: { folder: "ph-produktion", archiveDate: "29.12" } })).status, 403);
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "ph-produktion" }, headers: { "x-mix": "0" } })).status, 403, "CSRF header");
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "ph-produktion" }, headers: { origin: "https://evil.example" } })).status, 403, "origin");
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "../etc" } })).status, 400);
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "ph-produktion", archiveDate: "31.13" } })).status, 400);
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "ph-unbekannt-0" } })).status, 422);
+    assert.equal((await admin.req(P, { method: "POST", body: { folder: "ph-produktion", archiveDate: 2912 } })).status, 400, "date must be text");
+    const res = await admin.req(P, { method: "POST", body: { folder: "https://drive.google.com/drive/folders/ph-produktion?usp=sharing", archiveDate: "29.12." } });
+    const text = await res.text();
+    assert.equal(res.status, 200, text);
+    assert.doesNotMatch(text, /ph-produktion/);
+    assert.deepEqual(JSON.parse(text), { ok: true, configured: true, archiveDate: "29.12" });
+    const got = await (await admin.req(P)).text();
+    assert.doesNotMatch(got, /ph-produktion/);
+    assert.deepEqual(JSON.parse(got), { configured: true, archiveDate: "29.12" });
+  });
+
+  let prodEntry = null;
+  await check("production import: admin sees and plays the new group; band sees nothing new; earlier versions and ratings kept", async () => {
+    const before = await adminCatalog();
+    const fbBefore = await json(await admin.req(`/api/mixing/feedback?song=${songId}`));
+    const sync = await admin.req("/api/mixing/admin/sync", { method: "POST", body: {} });
+    const sj = await json(sync);
+    assert.equal(sync.status, 200, JSON.stringify(sj));
+    assert.equal(sj.added, 5);
+    assert.equal(sj.changed, 0, "no earlier share changed");
+    const after = await adminCatalog();
+    const old = (c) => entries(c).filter((x) => x.take.kind !== "production").map((x) => [x.song.id, x.entry.id, x.entry.rev, x.entry.shared]);
+    assert.deepEqual(old(after), old(before), "earlier versions, fingerprints and shares unchanged");
+    assert.deepEqual((await json(await admin.req(`/api/mixing/feedback?song=${songId}`))).ratings, fbBefore.ratings, "ratings unchanged");
+    const s1 = after.songs.find((s) => s.id === songId);
+    assert.equal(s1.takes[0].kind, "production");
+    assert.deepEqual(s1.takes[0].entries.map((e) => e.code), ["V1 Originalorgel", "V1 ohne Orgel", "V1 neue Orgel", "Hörvergleich"]);
+    prodEntry = s1.takes[0].entries[0];
+    assert.equal(prodEntry.kind, "production");
+    assert.equal(prodEntry.shared, false);
+    assert.equal(prodEntry.mix, "Hörmix (MP3)");
+    assert.equal(after.songs.length, 4);
+    assert.ok(after.songs.some((s) => s.folderLabel === "Zweites Testlied (Platzhalter) · Aufnahme 30.12."));
+    assert.ok(after.warnings.some((w) => /unvollständige Fassung/.test(w)));
+    assert.doesNotMatch(JSON.stringify(after), /ph-p|\.wav|Premaster/);
+    const a = await admin.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-1023" } });
+    assert.equal(a.status, 206);
+    await a.arrayBuffer();
+    const c = await admin.req(`/api/mixing/audio/${prodEntry.compare.id}`, { headers: { range: "bytes=0-99" } });
+    assert.equal(c.status, 206);
+    await c.arrayBuffer();
+    const info = await json(await admin.req(`/api/mixing/info/${prodEntry.id}`));
+    assert.match(info.text, /Produktionsmix V1/);
+    assert.match(info.text, /Änderungsbericht/);
+    assert.doesNotMatch(info.text, /\.txt|example\.invalid/);
+    // Shared before: V02 and the stems candidate (left shared for the restart check).
+    const bc = await json(await band.req("/api/mixing/catalog"));
+    assert.deepEqual(entries(bc).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId].sort(), "band: still only V02 and T3-B");
+    assert.equal((await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } })).status, 404);
+    assert.equal((await band.req(`/api/mixing/info/${prodEntry.id}`)).status, 404);
+    assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: prodEntry.id, kind: "rating", value: 5 } })).status, 404);
+  });
+
+  await check("production: sharing one variant shows exactly it; revoking hides it again", async () => {
+    assert.ok(prodEntry, "production entry");
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: prodEntry.id, shared: true, rev: prodEntry.rev } })).status, 200);
+    const bc = await json(await band.req("/api/mixing/catalog"));
+    assert.deepEqual(entries(bc).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId, prodEntry.id].sort());
+    const t = bc.songs[0].takes.find((x) => x.kind === "production");
+    assert.deepEqual(t.entries.map((e) => e.code), ["V1 Originalorgel"]);
+    const a = await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } });
+    assert.equal(a.status, 206);
+    await a.arrayBuffer();
+    assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: prodEntry.id, kind: "rating", value: 5 } })).status, 201);
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: prodEntry.id, shared: false } })).status, 200);
+    assert.deepEqual(entries(await json(await band.req("/api/mixing/catalog"))).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId].sort());
+    assert.equal((await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } })).status, 404);
+    const fa = await json(await admin.req(`/api/mixing/feedback?song=${songId}`));
+    assert.equal(fa.ratings[prodEntry.id]?.count, 1, "the rating stays after the revoke");
+  });
+
   await check("logout ends the server session", async () => {
     const c = client("tmp");
     await login(c, "band", BAND_PW, "Temp");

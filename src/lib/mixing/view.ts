@@ -19,6 +19,8 @@ export function mixLabel(entry: CatEntry): string {
   if (!main) return "Keine Hördatei";
   if (/rohmix/i.test(entry.label) || main.role === "rohmix") return "Rohmix (ungemastert)";
   if (main.role === "master") return "Master";
+  // Production mixes: say what the file is called, nothing more.
+  if (entry.kind === "production") return /Hörmix$/.test(main.label) ? "Hörmix (MP3)" : "Hörkopie (MP3)";
   if (main.role === "hoerkopie") return "Hörkopie des Masters";
   if (main.role === "compare") return entry.kind === "version" ? "Pegelgleiche Vergleichsdatei" : "Vergleichsdatei";
   return "Mix";
@@ -104,6 +106,7 @@ export function catalogView(
     const takes = song.takes
       .map((take) => ({
         id: take.id,
+        ...(take.kind === "production" ? { kind: "production" as const } : {}),
         code: take.code,
         label: take.label,
         entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, changed, stems, admin)),

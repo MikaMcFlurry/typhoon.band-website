@@ -152,6 +152,48 @@ folder("ph-s3", "03 – Nur Rohmix (Platzhalter)", ["ph-s3-v00"]);
 folder("ph-s3-v00", "V00 – Rohmix (Platzhalter)", ["ph-s3-v00-c"]);
 mp3("ph-s3-v00-c", "Typhoon-03-V00-Songcut-Vergleich.mp3", SEC, 0.2);
 
+// A separate production folder (not inside the root, like the real one):
+// finished "V1" sets per recording day and song. Set it as the admin with
+// POST /api/mixing/admin/production { folder: PLACEHOLDER_PRODUCTION }.
+export const PLACEHOLDER_PRODUCTION = "ph-produktion";
+const wav = (id: string, name: string) => nodes.set(id, { name, mime: "audio/x-wav", seconds: 4 });
+folder(PLACEHOLDER_PRODUCTION, "V1 Produktion (Platzhalter)", ["ph-p1", "ph-p2", "ph-p3", "ph-p-plan", "ph-p-notes"]);
+txt("ph-p-plan", "00-Arbeitsplan.txt", "Arbeitsplan (Platzhalter): wird nie gelesen.");
+folder("ph-p-notes", "Notizen (Platzhalter)", []);
+// Song 01 of the root's recording day: three complete variants, a level-
+// matched comparison folder, single tracks (never read) and an unfinished V2.
+folder("ph-p1", "29.12 – 01 Testlied (Platzhalter)", [
+  "ph-p1-h", "ph-p1-m", "ph-p1-pm", "ph-p1-oh", "ph-p1-om", "ph-p1-nh", "ph-p1-nm", "ph-p1-i", "ph-p1-b", "ph-p1-v", "ph-p1-st", "ph-p1-x",
+]);
+mp3("ph-p1-h", "Hörmix – Originalorgel – Testlied V1.mp3", SEC, 0.55);
+wav("ph-p1-m", "Master – Originalorgel – Testlied V1.wav");
+wav("ph-p1-pm", "Premaster – Originalorgel – Testlied V1.wav");
+mp3("ph-p1-oh", "Hörmix – Ohne Orgel – Testlied V1.mp3", SEC, 0.5);
+wav("ph-p1-om", "Master – Ohne Orgel – Testlied V1.wav");
+mp3("ph-p1-nh", "Hörmix – Neue Orgel – Testlied V1.mp3", SEC, 0.52);
+wav("ph-p1-nm", "Master – Neue Orgel – Testlied V1.wav");
+txt("ph-p1-i", "V1-Info.txt", info("Produktionsmix V1"));
+txt("ph-p1-b", "V1-Aenderungsbericht.txt", "Änderungsbericht (Platzhalter): Gesang etwas nach vorn, Orgel leiser.");
+folder("ph-p1-v", "Vergleich", ["ph-p1-v1", "ph-p1-v2", "ph-p1-v3", "ph-p1-v4", "ph-p1-v5"]);
+mp3("ph-p1-v1", "01-5-T3-A-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-p1-v2", "01-6-V1-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-p1-v3", "01-7-V1-ohne-Orgel-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-p1-v4", "01-8-V1-neue-Orgel-gleich-laut.mp3", SEC, 0.2);
+mp3("ph-p1-v5", "01-9-T3-A-gegen-V1-im-Wechsel.mp3", SEC, 0.2);
+folder("ph-p1-st", "Einzelspuren", ["ph-p1-st1"]);
+mp3("ph-p1-st1", "Spur-01-Platzhalter.mp3", 4, 0.2);
+mp3("ph-p1-x", "Hörmix – Originalorgel – Testlied V2.mp3", SEC, 0.5);
+// A song of another recording day: becomes a song of its own (the earlier
+// naming scheme, "…-V1-Hoerkopie.mp3" next to "…-V1-Master.wav").
+folder("ph-p2", "30.12 – 03 Zweites Testlied (Platzhalter)", ["ph-p2-h", "ph-p2-m", "ph-p2-i"]);
+mp3("ph-p2-h", "PH-03-Zweites-Testlied-V1-Hoerkopie.mp3", SEC, 0.5);
+wav("ph-p2-m", "PH-03-Zweites-Testlied-V1-Master.wav");
+txt("ph-p2-i", "V1-Info.txt", info("Produktionsmix V1"));
+// Not finished yet (no master): not imported.
+folder("ph-p3", "29.12 – 02 Unfertig (Platzhalter)", ["ph-p3-h", "ph-p3-i"]);
+mp3("ph-p3-h", "PH-02-Unfertig-V1-Hoerkopie.mp3", SEC, 0.5);
+txt("ph-p3-i", "V1-Info.txt", info("Produktionsmix V1"));
+
 const RATE = 16000;
 const wavCache = new Map<string, Uint8Array>();
 

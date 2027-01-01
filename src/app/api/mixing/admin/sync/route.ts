@@ -1,6 +1,7 @@
 import { housekeeping, readAccess, readSourceConfig } from "@/lib/mixing/access";
 import { liveShares, shareDocs, syncCatalog } from "@/lib/mixing/catalog";
 import { fail, json } from "@/lib/mixing/http";
+import { readProductionConfig } from "@/lib/mixing/production";
 import { guard } from "@/lib/mixing/runtime";
 
 export const runtime = "nodejs";
@@ -15,9 +16,13 @@ export async function POST(req: Request) {
   const { ctx } = g;
   let result: Awaited<ReturnType<typeof syncCatalog>>;
   try {
-    const [access, source] = await Promise.all([readAccess(ctx.store), readSourceConfig(ctx.store)]);
+    const [access, source, production] = await Promise.all([
+      readAccess(ctx.store),
+      readSourceConfig(ctx.store),
+      readProductionConfig(ctx.store),
+    ]);
     if (!access || !source) return fail(503, "Nicht eingerichtet.");
-    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey);
+    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production);
   } catch (error) {
     // Logs and the admin see only a fixed cause, never ids or file names.
     const cause = syncFailure(error);

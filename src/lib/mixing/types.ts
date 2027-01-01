@@ -7,7 +7,8 @@
 export type Role = "admin" | "band";
 
 export type FileRole = "master" | "compare" | "rohmix" | "hoerkopie" | "excerpt" | "other";
-export type EntryKind = "version" | "candidate" | "comparison" | "loose";
+/** "production": a finished production mix ("Produktionsmix V1"), see production.ts. */
+export type EntryKind = "version" | "candidate" | "comparison" | "loose" | "production";
 
 /** One row of a source folder listing. */
 export type SourceItem = {
@@ -110,7 +111,8 @@ export type CatStems = {
   master: string | null;
 };
 
-export type CatTake = { id: string; src: string; code: string; label: string; entries: CatEntry[] };
+/** `kind: "production"`: the production group of one recording day. */
+export type CatTake = { id: string; src: string; kind?: "production"; code: string; label: string; entries: CatEntry[] };
 
 export type CatSong = {
   id: string;
@@ -250,7 +252,7 @@ export type ClientStems = {
   changed?: boolean;
 };
 
-export type ClientTake = { id: string; code: string; label: string; entries: ClientEntry[] };
+export type ClientTake = { id: string; kind?: "production"; code: string; label: string; entries: ClientEntry[] };
 
 export type ClientSong = {
   id: string;

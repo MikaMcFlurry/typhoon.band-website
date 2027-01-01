@@ -375,6 +375,103 @@ sessions and notes, are never read.
   note (category "Balance & Raum", mode `stems`), which Mika can accept or reject like
   any other note.
 
+## Production mixes (separate folder)
+
+Finished production mixes live in their own Drive folder, outside the main folder. The
+admin names it once. Its ID is kept only in the private store (`config/production.json`):
+it never goes into git, a response or a log line.
+
+```
+POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
+{ "folder": "<Drive folder link or ID>", "archiveDate": "TT.MM" }
+```
+
+- `archiveDate` is the recording day of the main folder. Sets from that day join the song
+  with the same number there. Sets from other days become their own song, labelled
+  "<title> · Aufnahme TT.MM.".
+- Set `archiveDate` once. A group stays with the song it was first placed in, because
+  feedback belongs to a song: changing the date later only affects sets imported for the
+  first time.
+- The main import may miss a song: Drive lists the main folder only in part (then any
+  song may be missing), or a song folder that was never imported cannot be read (then
+  only that song). A group that was already placed in a song that may be missing stays
+  under the same song ID (shown with only its production take until the song is listed
+  again), so its entries, shares and notes stay attached. A set of the recording day that
+  was never placed and whose song may be missing waits with a warning ("wartet auf die
+  vollständige Songliste") instead of becoming a song of its own. Sets of other numbers
+  are not held up by an unreadable song.
+- Entry IDs include the set folder, its day and number, and the song the group sits in.
+  Renaming a set to another day or number (or losing its song) makes its variants new,
+  hidden entries: the band needs a new share, and earlier feedback stays with the old
+  entries in the store. This holds while the set waits or cannot be read, too: a renamed
+  set never keeps its old group.
+- `GET` returns only `{ configured, archiveDate }`.
+- `{ "folder": null }` removes the setting. The next import then drops the group; its
+  feedback stays in the store.
+- The folder must be readable by link, like the main folder. The route checks this
+  before saving. Nothing is ever written to Drive.
+
+The import reads one level of recording sets:
+
+```
+<production folder>/
+  TT.MM – NN <title>/                          one recording set: day, song number, title
+    Hörmix – <variant> – <title> V<n>.mp3      listening copy → the entry's main file
+    Master – <variant> – <title> V<n>.wav      must exist with a size; never read or streamed
+    V<n>-Info.txt                              exactly one; method notes
+    V<n>-Aenderungsbericht.txt                 optional; change report, shown below the notes
+    Vergleich/
+      …-V<n>[-<variant>]-gleich-laut.mp3       loudness-matched copy of that variant
+      <other MP3s>                             one "Hörvergleich" entry
+    <everything else>                          ignored (premasters, settings, stems, sessions)
+```
+
+The variant part may be missing. The earlier scheme is still understood: a listening copy
+`…-V<n>[-<variant>]-Hoerkopie.mp3` next to `…-V<n>[-<variant>]-Master.wav`. A listening copy
+and a master belong together when version and variant match, whatever the scheme.
+
+**Completeness gate.** A version is imported only when all of these hold:
+
+- its listening copy (an MP3 with a size), its master (with a size) and exactly one
+  info file are present, and the info file is not empty;
+- there is at most one change report, and it is not empty;
+- no other listening copy has the same version and variant.
+
+Files are counted by name first, so an empty duplicate of `V1-Info.txt` still blocks the
+version.
+
+Anything else is skipped and counted in a warning ("unvollständige Fassung(en)
+übersprungen"), so a set that is still being written never shows up half-done. The next
+"Ordner neu einlesen" picks it up once it is complete. Set folders that don't match
+`TT.MM – NN <title>` are skipped with a warning, and so are sets with more than one
+`Vergleich` folder.
+
+Each variant becomes its own entry:
+
+- A variant keeps the name from its file: "V1 Originalorgel", "V1 ohne Orgel" or
+  "V1 neue Orgel" in the placeholder.
+- A version without a variant name is "V1". When an "ohne Orgel" variant sits next to
+  it, it is called "V1 mit Orgel".
+- The plain level-matched copy (`…-V1-gleich-laut.mp3`) belongs to the one variant with
+  the usual organ ("mit Orgel", "Originalorgel" or no variant name).
+- The "Hörvergleich" entry never carries an unfinished version. A version counts as part
+  of this set as soon as any of its files is there: listening copy, master, premaster,
+  info or change report. A level-matched copy of such a version that no entry took, and
+  any file naming a version that was skipped, has no entry yet, or has a variant with
+  only a master or premaster so far ("…-gegen-V2-…"), are held back with a warning.
+- Labels read "Produktionsmix V1 · Aufnahme TT.MM. · …". The type badge names only
+  what the file is called ("Hörmix (MP3)" or "Hörkopie (MP3)").
+
+In the song, these entries form a "Produktionsmix" take. It is preselected and sits in
+front of the earlier versions, which appear as "Bisherige Versionen". The import never
+touches earlier versions, their IDs, shares, ratings or notes. New entries stay hidden
+from the band until the admin shares each one, as everywhere else.
+
+If the production folder or one set cannot be read, or Drive lists it only in part, that
+part keeps its previous state (a set only while its day and number are unchanged) and
+nothing new is taken from it; the admin sees a warning.
+The main import is unaffected either way.
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,
@@ -421,9 +518,10 @@ curl -X POST localhost:3000/api/mixing/setup -H "Authorization: Bearer $TOKEN" \
 
 Tests:
 
-- `node --test tests/mixing-unit.test.mjs tests/mixing-stems.test.mjs` runs the unit
-  tests (Node 24). The second file covers the MP3 frame scanner, `Spuren.json`, the
-  tracks import, the tracks share binding and the loudness meter.
+- `node --test tests/mixing-unit.test.mjs tests/mixing-stems.test.mjs tests/mixing-production.test.mjs`
+  runs the unit tests (Node 24). `mixing-stems.test.mjs` covers the MP3 frame scanner,
+  `Spuren.json`, the tracks import, the tracks share binding and the loudness meter;
+  `mixing-production.test.mjs` covers the production-mix import.
 - `bash tests/mixing-local-check.sh` runs after `npm run build` and needs nothing else.
   It starts a throw-away local server with placeholder audio and runs two test files:
   - `tests/mixing-e2e.mjs`: admin, band and anonymous clients, then the same again after
@@ -458,6 +556,6 @@ Tests:
 | | |
 |---|---|
 | `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css`; `_ui/stems/` is the multitrack player (`engine.ts` audio engine, `useStems.ts`, `StemPanel.tsx`) |
-| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access}` |
-| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter) |
+| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production}` |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter) |
 | `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |

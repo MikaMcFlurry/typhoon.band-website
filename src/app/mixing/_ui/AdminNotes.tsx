@@ -32,7 +32,10 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
     for (const s of catalog?.songs ?? [])
       for (const t of s.takes)
         for (const e of t.entries)
-          m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: `${t.code && t.code !== "A/B" ? `Take ${t.code} · ` : ""}${e.code}` });
+          m.set(e.id, {
+            song: `${s.code} ${s.title || s.folderLabel}`,
+            version: `${t.kind === "production" ? "Produktionsmix · " : t.code && t.code !== "A/B" ? `Take ${t.code} · ` : ""}${e.code}`,
+          });
     return m;
   }, [catalog]);
 
