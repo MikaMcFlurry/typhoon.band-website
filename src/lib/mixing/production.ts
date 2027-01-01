@@ -1,5 +1,5 @@
 import { opaqueId } from "./crypto.ts";
-import { humanLabel, idLike, MAX_AUDIO_BYTES } from "./importer.ts";
+import { humanLabel, idLike, MAX_AUDIO_BYTES, type MainGaps } from "./importer.ts";
 import { getJSON, type Store } from "./store.ts";
 import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, SourceListing, SrcRef } from "./types.ts";
 
@@ -27,7 +27,8 @@ import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, 
 // the folder, its day and number and that song: whenever one of them changes,
 // the variants are new entries, hidden until the admin shares them again.
 // A listing that comes back incomplete counts as unreadable: that folder keeps
-// its last state, nothing new is taken from it.
+// its last state (a set only while its day and number are unchanged), nothing
+// new is taken from it.
 
 export const PRODUCTION_KEY = "config/production.json";
 export type ProductionConfig = { v: 1; folder: string; archiveDate: string | null; at: number };
@@ -123,6 +124,19 @@ function versionOf(item: SourceItem): number | null {
   return n === undefined ? null : Number(n);
 }
 
+/** A variant key, with the variants of the usual organ as one (""). */
+const plainOr = (key: string) => (PLAIN_KEYS.has(key) ? "" : key);
+
+/** Version and variant of a listening copy, master or premaster of a set, or null. */
+function variantOf(item: SourceItem): [number, string] | null {
+  if (item.folder) return null;
+  const name = item.name.normalize("NFC");
+  const named = NAMED_RE.exec(name);
+  if (named) return [Number(named[4]), plainOr(variantKey(named[2] ?? ""))];
+  const suffix = SUFFIX_RE.exec(name) ?? SUFFIX_PREMASTER_RE.exec(name);
+  return suffix ? [Number(suffix[1]), plainOr(variantKey(suffix[2] ?? ""))] : null;
+}
+
 /** A listening copy or master of one version and variant, or null. */
 function partOf(item: SourceItem): Part | null {
   if (item.folder) return null;
@@ -157,8 +171,9 @@ type ProdSet = { folder: SourceItem; day: string; code: string; title: string };
 /**
  * Add the production sets to a freshly imported catalog. Without options the
  * catalog carries no production group. A folder or set that cannot be read,
- * or is listed only in part, keeps its last imported state. `songsListed`
- * says whether the main import saw every song (see ImportResult).
+ * or is listed only in part, keeps its last imported state, as long as the
+ * set still has the same day and number. `gaps` names the songs the main
+ * import may have missed (see MainGaps).
  */
 export async function importProduction(
   source: Source,
@@ -166,7 +181,7 @@ export async function importProduction(
   idKey: string,
   prev: Catalog | null,
   catalog: Catalog,
-  songsListed = catalog.complete,
+  gaps: MainGaps = { cut: !catalog.complete, missing: [] },
 ): Promise<void> {
   // A song the main import kept from last time may still carry last time's
   // production groups: they are placed again below.
@@ -215,7 +230,7 @@ export async function importProduction(
     }
     const read = await mapLimit(sets.slice(0, MAX_SETS), 3, async (set): Promise<Placed | null> => {
       const where = `Produktion ${set.day}. · ${set.code}`;
-      const old = before.get(set.folder.id);
+      const old = keptOf(set);
       try {
         const song = homeOf(set);
         if (!song) {
@@ -233,7 +248,7 @@ export async function importProduction(
     for (const p of read) if (p) placed.push(p);
     // Sets past the limit keep what they had.
     for (const set of sets.slice(MAX_SETS)) {
-      const old = before.get(set.folder.id);
+      const old = keptOf(set);
       if (old) placed.push(old);
     }
   }
@@ -261,27 +276,45 @@ export async function importProduction(
   }
 
   /**
+   * Last time's group of a set, only while the set still has the same day and
+   * number. A set renamed to another day or number is a new group: what was
+   * shared under its old name is not carried over, not even while the set or
+   * the main folder cannot be read.
+   */
+  function keptOf(set: ProdSet): Placed | null {
+    const was = before.get(set.folder.id);
+    return was && was.take.src === `${groupOf(set)}:${was.song.id}` ? was : null;
+  }
+
+  /** May the main import have missed this song (by folder or by number)? */
+  function missed(src: string | null, code: string) {
+    const upper = code.toUpperCase();
+    return gaps.cut || gaps.missing.some((m) => m.src === src || m.code === upper);
+  }
+
+  /**
    * The song a set belongs to: where its group was last time, while the set
    * keeps its day and number and that song still exists; otherwise the song
    * with the same number from the main folder's recording day, or its own.
-   * While the main import may have missed songs, a placed group stays where
-   * it was (its entry ids, shares and notes with it), and a set of the
-   * recording day whose song is not there yet waits (null).
+   * While the main import may have missed that song, a placed group stays
+   * where it was (its entry ids, shares and notes with it), and a set of the
+   * recording day whose song is not there yet waits (null). Songs the main
+   * import did read do not hold up any other set.
    */
   function homeOf(set: ProdSet): CatSong | null {
     const id = opaqueId(idKey, "s", set.folder.id);
     const ownSong: CatSong = { id, src: set.folder.id, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [] };
-    const was = before.get(set.folder.id);
-    if (was && was.take.src === `${groupOf(set)}:${was.song.id}`) {
+    const was = keptOf(set);
+    if (was) {
       if (was.song.id === id) return ownSong;
       const main = catalog.songs.find((s) => s.id === was.song.id);
       if (main) return main;
-      if (!songsListed) return was.song;
+      if (missed(was.song.src, was.song.code)) return was.song;
     }
     if (opts?.archiveDate && set.day === opts.archiveDate) {
       const main = catalog.songs.find((s) => s.code.toUpperCase() === set.code);
       if (main) return main;
-      if (!songsListed) return null;
+      if (missed(null, set.code)) return null;
     }
     return ownSong;
   }
@@ -324,6 +357,8 @@ export async function importProduction(
     const ranks = new Map<string, number>();
     const used = new Set<string>();
     const skipped = new Set<number>();
+    // "<version>|<variant>" of every entry, the usual-organ variants as one.
+    const accepted = new Set<string>();
     let incomplete = 0;
     for (const v of versions) {
       const key = keyOf(v);
@@ -367,6 +402,7 @@ export async function importProduction(
       }
       const refs: SrcRef[] = [...info, ...report].map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
       const src = `${group}:${key}`;
+      accepted.add(`${v.num}|${plainOr(vkey)}`);
       ranks.set(src, PLAIN_KEYS.has(vkey) ? 0 : vkey === "ohne-orgel" ? 1 : 2);
       entries.push({
         id: opaqueId(idKey, "e", src),
@@ -395,11 +431,13 @@ export async function importProduction(
     // comparisons) as one comparison entry. Held back: level-matched copies of
     // a version of this set that no entry took (its variant was skipped, the
     // copy was not unique, or the version so far has only a master, premaster,
-    // info or report), and anything that names a version of this set that was
-    // skipped or has no entry.
+    // info or report), and anything that names a version of this set that is
+    // not complete in every variant it has files of: one that was skipped,
+    // has no entry, or has a variant with only a master or premaster so far.
     const nums = new Set(items.map(versionOf).filter((n): n is number => n !== null));
     const listed = new Set(entries.map((e) => e.num));
-    const held = new Set([...skipped, ...[...nums].filter((n) => !listed.has(n))]);
+    const underway = items.map(variantOf).filter((k): k is [number, string] => k !== null && !accepted.has(`${k[0]}|${k[1]}`));
+    const held = new Set([...skipped, ...[...nums].filter((n) => !listed.has(n)), ...underway.map(([n]) => n)]);
     const ownCopy = (i: SourceItem) => {
       const m = MATCHED_RE.exec(i.name.normalize("NFC"));
       return !!m && nums.has(Number(m[1]));

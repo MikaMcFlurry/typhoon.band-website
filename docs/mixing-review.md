@@ -158,17 +158,19 @@ POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
 - Set `archiveDate` once. A group stays with the song it was first placed in, because
   feedback belongs to a song: changing the date later only affects sets imported for the
   first time.
-- The main import may miss a song: Drive lists the main folder only in part, or a song
-  folder that was never imported cannot be read. Then a group that was already placed in
-  that song stays under the same song ID (shown with only its production take until the
-  song is listed again), so its entries, shares and notes stay attached. A set of the
-  recording day that was never placed and whose song is not there yet waits with a
-  warning ("wartet auf die vollständige Songliste") instead of becoming a song of its
-  own.
+- The main import may miss a song: Drive lists the main folder only in part (then any
+  song may be missing), or a song folder that was never imported cannot be read (then
+  only that song). A group that was already placed in a song that may be missing stays
+  under the same song ID (shown with only its production take until the song is listed
+  again), so its entries, shares and notes stay attached. A set of the recording day that
+  was never placed and whose song may be missing waits with a warning ("wartet auf die
+  vollständige Songliste") instead of becoming a song of its own. Sets of other numbers
+  are not held up by an unreadable song.
 - Entry IDs include the set folder, its day and number, and the song the group sits in.
   Renaming a set to another day or number (or losing its song) makes its variants new,
   hidden entries: the band needs a new share, and earlier feedback stays with the old
-  entries in the store.
+  entries in the store. This holds while the set waits or cannot be read, too: a renamed
+  set never keeps its old group.
 - `GET` returns only `{ configured, archiveDate }`.
 - `{ "folder": null }` removes the setting. The next import then drops the group; its
   feedback stays in the store.
@@ -221,8 +223,8 @@ Each variant becomes its own entry:
 - The "Hörvergleich" entry never carries an unfinished version. A version counts as part
   of this set as soon as any of its files is there: listening copy, master, premaster,
   info or change report. A level-matched copy of such a version that no entry took, and
-  any file naming a version that was skipped or has no entry yet ("…-gegen-V2-…"), are
-  held back with a warning.
+  any file naming a version that was skipped, has no entry yet, or has a variant with
+  only a master or premaster so far ("…-gegen-V2-…"), are held back with a warning.
 - Labels read "Produktionsmix V1 · Aufnahme TT.MM. · …". The type badge names only
   what the file is called ("Hörmix (MP3)" or "Hörkopie (MP3)").
 
@@ -232,7 +234,8 @@ touches earlier versions, their IDs, shares, ratings or notes. New entries stay 
 from the band until the admin shares each one, as everywhere else.
 
 If the production folder or one set cannot be read, or Drive lists it only in part, that
-part keeps its previous state and nothing new is taken from it; the admin sees a warning.
+part keeps its previous state (a set only while its day and number are unchanged) and
+nothing new is taken from it; the admin sees a warning.
 The main import is unaffected either way.
 
 ## Feedback and export

@@ -28,8 +28,8 @@ class Recording extends PlaceholderSource {
 }
 
 async function build(opts = OPTS, src = new Recording(), prev = null) {
-  const { catalog, songsListed } = await importCatalog(src, PLACEHOLDER_ROOT, ID_KEY, prev, Date.UTC(2026, 11, 31));
-  await importProduction(src, opts, ID_KEY, prev, catalog, songsListed);
+  const { catalog, gaps } = await importCatalog(src, PLACEHOLDER_ROOT, ID_KEY, prev, Date.UTC(2026, 11, 31));
+  await importProduction(src, opts, ID_KEY, prev, catalog, gaps);
   return { src, catalog };
 }
 
@@ -69,16 +69,23 @@ function treeSource(tree, partial = new Set(), listed = []) {
 }
 const emptyCatalog = () => ({ v: 1, importedAt: 0, complete: true, warnings: [], indexName: null, indexStand: null, songs: [] });
 
-/** The placeholder source, with some listings cut short or set folders renamed. */
+/**
+ * The placeholder source, with some listings cut short (their last item, or
+ * the items in `drop`), some folders unreadable or set folders renamed.
+ */
 class Shaped extends PlaceholderSource {
-  constructor({ partial = [], rename = {} } = {}) {
+  constructor({ partial = [], rename = {}, drop = [], unreadable = [] } = {}) {
     super();
     this.partial = new Set(partial);
     this.rename = rename;
+    this.drop = new Set(drop);
+    this.unreadable = new Set(unreadable);
   }
   async listFolder(id) {
+    if (this.unreadable.has(id)) throw Error("Drive listing failed (500)");
     const res = await super.listFolder(id);
     const items = res.items.map((i) => (this.rename[i.id] ? { ...i, name: this.rename[i.id] } : i));
+    if (items.some((i) => this.drop.has(i.id))) return { items: items.filter((i) => !this.drop.has(i.id)), complete: false };
     return { items: this.partial.has(id) ? items.slice(0, -1) : items, complete: !this.partial.has(id) };
   }
 }
@@ -454,6 +461,112 @@ test("production: a main folder listed in part keeps a placed group with its sha
     assert.deepEqual(prodIds(after, "29.12"), ids, how);
     assert.equal(findEntry(after, loc.entry.id)?.song.id, loc.song.id, how);
   }
+});
+
+test("production: a set renamed to another number keeps nothing of its old group, even while its new song or its folder cannot be read", async () => {
+  const store = new MemoryStore();
+  const r1 = await syncCatalog(store, new PlaceholderSource(), PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  const loc = allEntries(r1.catalog).find((x) => x.entry.code === "V1 ohne Orgel");
+  assert.equal(loc.song.code, "01");
+  await addRating(store, session("admin"), loc.song.id, loc.entry.id, 4);
+  await setShared(store, loc.entry.id, { sig: entrySig(loc.entry) });
+  const events = await loadSongEvents(store, loc.song.id);
+  const rename = { "ph-p1": "29.12 – 02 Testlied (Platzhalter)" };
+
+  // Renamed to 02 while song 02 is missing from a main listing cut short: the
+  // set waits; its old entries and their share are gone.
+  const r2 = await syncCatalog(store, new Shaped({ rename, drop: ["ph-s2"] }), PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  assert.equal(r2.catalog.complete, false);
+  assert.equal(findEntry(r2.catalog, loc.entry.id), null);
+  assert.deepEqual(prodIds(r2.catalog, "29.12"), []);
+  assert.ok(r2.catalog.warnings.includes("Produktion 29.12. · 02: wartet auf die vollständige Songliste."), r2.catalog.warnings.join(" | "));
+  const during = liveShares(r2.catalog, await shareDocs(store)).live;
+  assert.ok(!during.has(loc.entry.id));
+  assert.deepEqual(allIds(catalogView(r2.catalog, session("band"), during, {}, true)), []);
+
+  // Renamed and its folder unreadable, from the state before the rename.
+  const { catalog: unread } = await build(OPTS, new Shaped({ rename, unreadable: ["ph-p1"] }), r1.catalog);
+  assert.equal(findEntry(unread, loc.entry.id), null);
+  assert.deepEqual(prodIds(unread, "29.12"), []);
+  assert.ok(unread.warnings.includes("Produktion 29.12. · 02: nicht lesbar."), unread.warnings.join(" | "));
+  assert.ok(!liveShares(unread, await shareDocs(store)).live.has(loc.entry.id));
+
+  // Listed in full: the set joins song 02 with new, hidden entries.
+  const r3 = await syncCatalog(store, new Shaped({ rename }), PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  const moved = allEntries(r3.catalog).find((x) => x.entry.code === "V1 ohne Orgel");
+  assert.equal(moved.song.code, "02");
+  assert.notEqual(moved.entry.id, loc.entry.id);
+  assert.ok(!liveShares(r3.catalog, await shareDocs(store)).live.has(moved.entry.id), "the band needs a new share");
+  assert.deepEqual(await loadSongEvents(store, loc.song.id), events, "earlier feedback stays stored");
+});
+
+test("production: an unreadable song of the main folder holds up only sets of its own number", async () => {
+  // Song 03 cannot be read and has no earlier state.
+  const unreadable = ["ph-s3"];
+  const { catalog } = await build(OPTS, new Shaped({ unreadable, rename: { "ph-p2": "29.12 – 07 Zweites Testlied (Platzhalter)" } }));
+  assert.ok(!catalog.songs.some((s) => s.code === "03"));
+  // A finished set of a number without a song in the main folder is a song of
+  // its own right away, and set 01 joins song 01 as usual.
+  const own = catalog.songs.find((s) => s.label === "Zweites Testlied (Platzhalter) · Aufnahme 29.12.");
+  assert.ok(own && own.code === "07" && own.takes.every((t) => t.kind === "production"), JSON.stringify(catalog.songs.map((s) => s.label)));
+  assert.equal(allEntries(catalog).find((x) => x.entry.code === "V1 ohne Orgel")?.song.code, "01");
+  assert.ok(!catalog.warnings.some((w) => w.includes("wartet")), catalog.warnings.join(" | "));
+
+  // A set with the unreadable song's number waits.
+  const { catalog: waiting } = await build(OPTS, new Shaped({ unreadable, rename: { "ph-p2": "29.12 – 03 Zweites Testlied (Platzhalter)" } }));
+  assert.ok(!waiting.songs.some((s) => s.label.startsWith("Zweites Testlied")));
+  assert.ok(waiting.warnings.includes("Produktion 29.12. · 03: wartet auf die vollständige Songliste."), waiting.warnings.join(" | "));
+});
+
+test("production: comparisons hold back a version while one of its variants has only a master or premaster", async () => {
+  const tree = {
+    prodTop000004: [["setFolder008", "29.12 – 08 Teilweise", DIR], ["setFolder009", "29.12 – 09 Vorstufe", DIR]],
+    setFolder008: [
+      ["a1", "Hörmix – Originalorgel – Teilweise V1.mp3", 1000],
+      ["a2", "Master – Originalorgel – Teilweise V1.wav", 5000],
+      ["a3", "V1-Info.txt", 20],
+      // The variant without organ: only its master so far.
+      ["b2", "Master – Ohne Orgel – Teilweise V1.wav", 5000],
+      ["g1", "Vergleich", DIR],
+    ],
+    g1: [
+      ["v1", "08-1-V1-gleich-laut.mp3", 1000],
+      ["v2", "08-2-V1-ohne-Orgel-gegen-V9-im-Wechsel.mp3", 1000],
+      ["v3", "08-3-V1-ohne-Orgel-gleich-laut.mp3", 1000],
+      ["v4", "08-4-V9-gleich-laut.mp3", 1000],
+    ],
+    setFolder009: [
+      ["c1", "S-V1-Hoerkopie.mp3", 1000],
+      ["c2", "S-V1-Master.wav", 5000],
+      ["c3", "V1-Info.txt", 20],
+      // A new organ sound under way: only its premaster.
+      ["c4", "S-V1-neue-Orgel-Premaster.wav", 5000],
+      ["g2", "Vergleich", DIR],
+    ],
+    g2: [
+      ["w1", "09-1-V1-neue-Orgel-gegen-V1-im-Wechsel.mp3", 1000],
+      ["w2", "09-2-alt-gegen-neu.mp3", 1000],
+    ],
+  };
+  const cat = emptyCatalog();
+  await importProduction(treeSource(tree), { folder: "prodTop000004", archiveDate: "29.12" }, ID_KEY, null, cat);
+  assert.deepEqual(
+    cat.songs.map((s) => s.takes[0].entries.map((e) => [e.code, e.files.map((f) => f.name)])),
+    [
+      [
+        ["V1 Originalorgel", ["Hörmix – Originalorgel – Teilweise V1.mp3", "08-1-V1-gleich-laut.mp3"]],
+        ["Hörvergleich", ["08-4-V9-gleich-laut.mp3"]],
+      ],
+      [
+        ["V1", ["S-V1-Hoerkopie.mp3"]],
+        ["Hörvergleich", ["09-2-alt-gegen-neu.mp3"]],
+      ],
+    ],
+  );
+  assert.ok(cat.warnings.includes("Produktion 29.12. · 08: 2 Vergleichsdateien ohne vollständige Fassung zurückgehalten."), cat.warnings.join(" | "));
+  assert.ok(cat.warnings.includes("Produktion 29.12. · 09: 1 Vergleichsdatei ohne vollständige Fassung zurückgehalten."), cat.warnings.join(" | "));
+  const json = JSON.stringify(cat);
+  for (const s of ["08-2-", "08-3-", "09-1-"]) assert.ok(!json.includes(s), s);
 });
 
 test("production: comparisons never carry a version that so far has only a master, info, report or premaster", async () => {

@@ -109,11 +109,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 /**
- * `songsListed` is false when a song of the main folder may be missing: its
- * listing came back cut short, or a song folder could not be read and had no
- * earlier state to keep.
+ * Songs of the main folder the import may have missed: `cut` when the song
+ * list itself came back cut short (any song may be missing), `missing` for
+ * song folders that could not be read and had no earlier state to keep.
  */
-export type ImportResult = { catalog: Catalog; indexText: string | null; songsListed: boolean };
+export type MainGaps = { cut: boolean; missing: { src: string; code: string }[] };
+export type ImportResult = { catalog: Catalog; indexText: string | null; gaps: MainGaps };
 
 export async function importCatalog(
   source: Source,
@@ -140,7 +141,7 @@ export async function importCatalog(
   const mmFolder = root.items.find((i) => i.folder && MM_RE.test(i.name));
   if (!mmFolder) throw Error('Ordner "Mixing & Mastering" nicht gefunden');
   const mm: SourceListing = await list(mmFolder.id);
-  let songsListed = mm.complete;
+  const gaps: MainGaps = { cut: !mm.complete, missing: [] };
 
   const prevSongs = new Map((prev?.songs ?? []).map((s) => [s.src, s]));
   const songFolders = mm.items
@@ -281,7 +282,7 @@ export async function importCatalog(
     } catch {
       complete = false;
       const old = prevSongs.get(folder.id);
-      if (!old) songsListed = false;
+      if (!old) gaps.missing.push({ src: folder.id, code: code.toUpperCase() });
       warnings.push(`Song ${code} konnte nicht gelesen werden${old ? " (letzter Stand bleibt)" : ""}.`);
       return old ?? null;
     }
@@ -322,7 +323,7 @@ export async function importCatalog(
       songs: songs.filter((s): s is CatSong => !!s),
     },
     indexText,
-    songsListed,
+    gaps,
   };
 }
 
