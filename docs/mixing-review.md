@@ -283,10 +283,13 @@ sessions and notes, are never read.
   only with an answer within the 8 second limit. A start that is paused before its
   answer comes still owes it: the next start stops at once and asks again, and only
   a confirmed answer lets a start play on, so pausing and starting again cannot
-  stretch the limit. Answers count for the file they were asked about and only when
-  no newer answer for it came first; a yes counts from when it was asked. They count
-  also when they arrive after a pause or a forced stop: a yes lets the next start
-  play, a refusal or another release still empties the player. A catalog read without a complete
+  stretch the limit. Answers count for the file they were asked about. A yes counts
+  only when no newer answer for it came first, and from when it was asked. A refusal,
+  another release or a sign-out counts whenever it arrives, even after a newer yes:
+  the server may check requests in any order, and a file once refused never becomes
+  valid again (a new share is a new release). Answers count also when they arrive
+  after a pause or a forced stop: a yes lets the next start play, a refusal or
+  another release still empties the player. A catalog read without a complete
   answer gives up after 15 seconds (an answer cut off counts as none, the page keeps
   what it shows), so one hanging read never blocks the next ones.
 - Notes are bound to the release they were read for: a band member sees a version's

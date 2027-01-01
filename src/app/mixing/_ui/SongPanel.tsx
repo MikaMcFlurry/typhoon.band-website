@@ -212,10 +212,13 @@ export default function SongPanel({
   // a new start after that owes an answer within the time limit. A start that
   // still owes one (paused before it came) stops the next start at once; its
   // check runs on, and an answer lets the start after that play.
-  // Answers count for the source they were asked about and only when no newer
-  // answer for it came first; a yes counts from when it was asked. They count
-  // also after a pause or a forced stop: a yes then lets the next start play,
-  // a refusal or another release still empties the player.
+  // Answers count for the source they were asked about. A yes counts only when
+  // no newer answer for it came first, and from when it was asked. A refusal,
+  // another release or a sign-out counts whenever it comes, even after a newer
+  // yes: the server may check requests in any order, and a refused source never
+  // becomes valid again (a new share is a new release). Answers count also
+  // after a pause or a forced stop: a yes then lets the next start play, a
+  // refusal or another release still empties the player.
   const stereoOk = useRef<{ key: string | null; at: number; owed: boolean; seen: number }>({ key: null, at: 0, owed: false, seen: 0 });
   const stereoAsk = useRef(0);
   useEffect(() => {
@@ -250,13 +253,14 @@ export default function SongPanel({
         await res.body?.cancel().catch(() => undefined);
         const refused = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409 || res.status === 410;
         if (res.ok || refused) {
-          if (loaded.current !== held || stereoOk.current.key !== held || n < stereoOk.current.seen) return;
-          stereoOk.current.seen = n;
+          if (loaded.current !== held || stereoOk.current.key !== held) return;
           if (res.ok && res.headers.get("X-Mix-Entry-Gen") === held.slice(fileId.length + 1)) {
+            if (n < stereoOk.current.seen) return;
             stereoOk.current = { key: held, at: asked, owed: false, seen: n };
             setAudioError((e) => (e === OFFLINE_MSG ? null : e));
             return;
           }
+          stereoOk.current.seen = Math.max(stereoOk.current.seen, n);
           if (res.ok) return halt(CHANGED_MSG, true);
           if (res.status === 401) {
             halt("Abgemeldet.", true);
