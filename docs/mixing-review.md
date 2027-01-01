@@ -341,8 +341,10 @@ sessions and notes, are never read.
   changed or withdrawn version closes the player instead
   of failing again on the next try. The dock says why playback stopped, in the alert
   colour and wrapped instead of cut off (for an offline pause of the tracks in short;
-  the panel shows the full notice). A stereo stop reason stays after that catalog
-  read, until the listener starts again or picks another version. If the player
+  the panel shows the full notice). A stereo stop reason stays after the catalog
+  reads that follow it, also a late answer from before the stop, until the
+  listener starts again (play button or a note's time) or picks another
+  version. If the player
   code itself cannot be downloaded, the panel says so; the next tap tries again,
   and leaving the track view clears the message.
   If only the

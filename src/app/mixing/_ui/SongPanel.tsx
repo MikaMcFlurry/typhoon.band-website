@@ -135,6 +135,10 @@ export default function SongPanel({
   const [duration, setDuration] = useState(0);
   const [waiting, setWaiting] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
+  // A stop that emptied the player keeps its reason until the listener starts
+  // again or loads something else, whatever catalog reads come in between
+  // (also a late answer that still shows the state before the stop).
+  const stopKept = useRef(false);
 
   // ── Tracks ("Spuren"): the multitrack player of this version ───────────
   const [playback, setPlayback] = useState<Playback>("stereo");
@@ -157,7 +161,10 @@ export default function SongPanel({
   const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean; keepError?: boolean } = {}) => {
     const a = audioRef.current;
     if (!a) return;
-    if (!opts.keepError) setAudioError(null);
+    if (!opts.keepError) {
+      setAudioError(null);
+      stopKept.current = false;
+    }
     if (!fileId) {
       a.pause();
       a.removeAttribute("src");
@@ -220,7 +227,7 @@ export default function SongPanel({
     audioRef.current?.pause();
     setPlaying(false);
     // After a stop that emptied the player, its reason stays until the next start.
-    load(fileId, { keepError: loaded.current === null });
+    load(fileId, { keepError: stopKept.current });
     if (shownId && shownId !== entryId) {
       setEntryId(shownId);
       if (shownTake) setTakeId(shownTake);
@@ -257,6 +264,7 @@ export default function SongPanel({
       setPlaying(false);
       if (drop) {
         load(null);
+        stopKept.current = true;
         // The next Play needs the new state of this version, not the one held here.
         catalogStale();
       }
@@ -380,6 +388,7 @@ export default function SongPanel({
     if (!loaded.current) load(file.id);
     if (a.paused) {
       // A kept stop reason goes with the new start (the offline notice clears on the server's answer).
+      stopKept.current = false;
       setAudioError((e) => (e === OFFLINE_MSG ? e : null));
       a.play().catch(() => setAudioError("Wiedergabe nicht möglich."));
     } else a.pause();
@@ -401,7 +410,11 @@ export default function SongPanel({
       st.seek(at);
       st.play();
     } else if (n.entryId === entry?.id) {
-      seekTo(at);
+      // Like the play button: an emptied player loads again, a kept stop reason goes.
+      if (!loaded.current && file) load(file.id, { at });
+      else seekTo(at);
+      stopKept.current = false;
+      setAudioError((e) => (e === OFFLINE_MSG ? e : null));
       audioRef.current?.play().catch(() => undefined);
     } else {
       select(n.entryId, { at, autoplay: true });

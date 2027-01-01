@@ -296,7 +296,9 @@ await check("a version withdrawn while the band plays it: stops, never plays on 
 
 // The band plays V02 in stereo, the tab counts as hidden (no catalog reads),
 // then Mika changes the share: the player must stop on its own check.
-async function hiddenStereoStop(change, text) {
+// lateOld: back in view, the first catalog answer is one from before the
+// change (a read that was under way), and a second read follows it.
+async function hiddenStereoStop(change, text, { lateOld = false } = {}) {
   const panel = song(ap, "01");
   await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
   const shareBtn = panel.getByRole("button", { name: "Für Band freigeben" });
@@ -312,6 +314,7 @@ async function hiddenStereoStop(change, text) {
     if (a) a.loop = true;
     return !!a && !a.paused && a.currentTime > 0.3;
   }, null, { timeout: 15000 });
+  const oldCatalog = lateOld ? await bp.evaluate(async () => (await fetch("/api/mixing/catalog", { cache: "no-store" })).text()) : null;
   // The tab counts as hidden: the page reads no catalog any more.
   await bp.evaluate(() => Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" }));
   let catalogReads = 0;
@@ -333,11 +336,39 @@ async function hiddenStereoStop(change, text) {
   }
   // Back in view the page reads the catalog and loads what is chosen now;
   // the reason for the stop stays until the next start.
-  const reread = bp.waitForResponse((r) => new URL(r.url()).pathname === "/api/mixing/catalog", { timeout: 10000 }).catch(() => null);
-  await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  assert(await reread, "catalog read when back in view");
+  const isCatalog = (u) => u.pathname === "/api/mixing/catalog";
+  const answers = [];
+  const onRes = (r) => {
+    if (isCatalog(new URL(r.url()))) answers.push(r.status());
+  };
+  let served = 0;
+  const late = async (route) => {
+    if (++served > 1) return route.continue();
+    await sleep(600);
+    await route.fulfill({ status: 200, contentType: "application/json", body: oldCatalog });
+  };
+  bp.on("response", onRes);
+  if (oldCatalog) await bp.route(isCatalog, late);
+  try {
+    await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    // While the late answer is on its way the player asks again.
+    if (oldCatalog) {
+      await sleep(150);
+      await bp.evaluate(() => window.dispatchEvent(new Event("mix:stale")));
+    }
+    const want = oldCatalog ? 2 : 1;
+    for (let i = 0; i < 100 && answers.length < want; i++) await sleep(100);
+    assert(answers.length >= want, `catalog answers when back in view: ${answers.length} of ${want}`);
+  } finally {
+    bp.off("response", onRes);
+    if (oldCatalog) await bp.unroute(isCatalog, late);
+  }
   await sleep(500);
-  assert((await bPanel.locator(".mx-now[data-alert]", { hasText: text }).count()) === 1, "stop reason kept after the catalog read");
+  assert((await bPanel.locator(".mx-now[data-alert]", { hasText: text }).count()) === 1, "stop reason kept after the catalog read" + (oldCatalog ? "s (late old answer, then the new one)" : ""));
+  if (oldCatalog) {
+    const st = await audioState(bp);
+    assert(st && st.paused, "still stopped");
+  }
   await bp.reload();
 }
 const withdraw = async (panel) => {
@@ -355,6 +386,13 @@ if (canSkipAudio) {
       await panel.getByRole("button", { name: "Für Band freigeben" }).click();
       await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
     }, "neu freigegeben"),
+  );
+  await check("stereo stop after a re-share: a late catalog answer from before it does not clear the reason", () =>
+    hiddenStereoStop(async (panel) => {
+      await withdraw(panel);
+      await panel.getByRole("button", { name: "Für Band freigeben" }).click();
+      await panel.getByRole("button", { name: "Freigabe zurücknehmen" }).waitFor();
+    }, "neu freigegeben", { lateOld: true }),
   );
   await check("stereo in a hidden tab: a withdrawal stops it without any catalog read", () => hiddenStereoStop(withdraw, "nicht mehr freigegeben"));
 }
