@@ -74,18 +74,31 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
   // stems that are gone or changed stop here as well. A failed poll keeps
   // what is shown (a signed-out session reloads the page via api.ts). A read
   // without an answer gives up after 15 s, so one hanging request never
-  // stops the polls after it.
+  // stops the polls after it. A call while a read is under way (the player
+  // found a change just then) reads once more after it: that read may have
+  // been answered before the change.
   useEffect(() => {
     let busy = false;
+    let again = false;
+    let over = false;
     const poll = async () => {
-      if (busy || document.visibilityState !== "visible") return;
+      if (over || document.visibilityState !== "visible") return;
+      if (busy) {
+        again = true;
+        return;
+      }
       busy = true;
       try {
-        setCatalog(await getJson<ClientCatalog>("/api/mixing/catalog", { timeoutMs: 15_000 }));
+        const cat = await getJson<ClientCatalog>("/api/mixing/catalog", { timeoutMs: 15_000 });
+        if (!over) setCatalog(cat);
       } catch {
         // keep the last state
       } finally {
         busy = false;
+      }
+      if (again) {
+        again = false;
+        void poll();
       }
     };
     const id = setInterval(() => void poll(), POLL_MS);
@@ -94,6 +107,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     // The player found a version changed or gone: read again now, not in 45 s.
     window.addEventListener("mix:stale", onVisible);
     return () => {
+      over = true;
       clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("mix:stale", onVisible);

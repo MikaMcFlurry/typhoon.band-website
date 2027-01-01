@@ -129,14 +129,17 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   // A new version: drop the old engine and its data, read this one's mix.
   const stemsRef = useRef(stems);
   stemsRef.current = stems;
+  const entryRef = useRef(entryId);
+  entryRef.current = entryId;
   /** Counts engine lifetimes: a late engine import must not start an old one. */
   const life = useRef(0);
   /** The stems (`gen`) the current engine was made for. */
   const engineGen = useRef<string | null>(null);
-  /** The stems changed or were withdrawn while an engine was open. */
+  /** The stems changed or were withdrawn while an engine was open or a start waited for it. */
   const [stale, setStale] = useState(false);
-  /** What the listener asked for while the engine code was still loading. */
-  const pending = useRef<{ at: number; play: boolean } | null>(null);
+  /** What the listener asked for while the engine code was still loading,
+   *  for which version and which stems (`gen`): it starts only for those. */
+  const pending = useRef<{ at: number; play: boolean; entryId: string | undefined; gen: string | null } | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
   const drop = useCallback(() => {
     life.current++;
@@ -158,10 +161,11 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   }, [entryId, drop]);
 
   // The stems changed (new import) or are no longer shared: the open engine
-  // must not go on with what it has loaded.
+  // must not go on with what it has loaded, and a start still waiting for the
+  // engine code must not begin later (also not after a new share).
   const gen = stems?.gen ?? null;
   useEffect(() => {
-    if (!engineRef.current || engineGen.current === gen) return;
+    if (engineRef.current ? engineGen.current === gen : !pending.current || pending.current.gen === gen) return;
     drop();
     setStale(true);
     setTime(0);
@@ -191,7 +195,14 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
       const p = pending.current;
       pending.current = null;
       const s = stemsRef.current;
-      if (!p || !s || !entryId || engineRef.current) return;
+      if (!p || !entryId || engineRef.current) return;
+      // Only for the version and the stems it was asked for: after a change,
+      // a withdrawal or a new share in between it never starts.
+      if (p.entryId !== entryId || p.entryId !== entryRef.current) return;
+      if (!s || p.gen !== s.gen) {
+        setStale(true);
+        return;
+      }
       const { at, play } = p;
       const e = new m.StemEngine({
         sampleRate: s.sampleRate,
@@ -227,7 +238,9 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
       // Taps while the engine code loads add up: "Spuren laden", then Play
       // starts playing once it is there.
       const before = pending.current;
-      pending.current = { at: o.at ?? before?.at ?? startAt.current, play: !!o.play || !!before?.play };
+      const g = stemsRef.current?.gen ?? null;
+      const same = before && before.entryId === entryId && before.gen === g ? before : null;
+      pending.current = { at: o.at ?? same?.at ?? startAt.current, play: !!o.play || !!same?.play, entryId, gen: g };
       // Synchronously when the code is there: the tap still counts as a
       // gesture for the audio context (iOS).
       setCodeError(null);
@@ -248,7 +261,7 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
         },
       );
     },
-    [create],
+    [create, entryId],
   );
 
   const close = useCallback(() => {
@@ -256,6 +269,7 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
     if (!e) {
       life.current++;
       pending.current = null;
+      setCodeError(null);
       return;
     }
     // A failed engine is not kept: back in the track view it starts afresh.

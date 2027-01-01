@@ -331,6 +331,13 @@ async function hiddenStereoStop(change, text) {
     bp.off("request", onReq);
     await bp.evaluate(() => delete document.visibilityState);
   }
+  // Back in view the page reads the catalog and loads what is chosen now;
+  // the reason for the stop stays until the next start.
+  const reread = bp.waitForResponse((r) => new URL(r.url()).pathname === "/api/mixing/catalog", { timeout: 10000 }).catch(() => null);
+  await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  assert(await reread, "catalog read when back in view");
+  await sleep(500);
+  assert((await bPanel.locator(".mx-now[data-alert]", { hasText: text }).count()) === 1, "stop reason kept after the catalog read");
   await bp.reload();
 }
 const withdraw = async (panel) => {
@@ -752,16 +759,55 @@ if (stemsState === "ready") await check("stems: master loading shows progress an
 
   // (c) A track fails: a clear message, and leaving for stereo starts afresh.
   const gone = (route) => route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"x"}' });
-  // A failed load reads the catalog again at once, and the dock says why.
-  const reread = sp.waitForRequest((r) => r.url().includes("/api/mixing/catalog"), { timeout: 45000 }).catch(() => null);
-  await sp.route(isStem, gone);
+  // A failed load reads the catalog again at once (one read, answered; no
+  // loop), the unchanged answer keeps the failed player, and the dock says
+  // why. A fresh page load starts the 45 s catalog poll anew, so no regular
+  // read falls into these steps (their duration is checked below).
+  const t0 = Date.now();
+  await sp.reload();
+  await sPanel.waitFor({ timeout: 15000 });
+  if (!(await sPanel.getAttribute("data-open"))) await sPanel.locator(".mx-song-head").click();
+  await sp.evaluate(() => {
+    window.__staleSeen = 0;
+    window.addEventListener("mix:stale", () => window.__staleSeen++);
+  });
+  const reads = [];
+  const onRead = (r) => {
+    if (new URL(r.url()).pathname === "/api/mixing/catalog") reads.push({ at: Date.now(), req: r });
+  };
+  sp.on("request", onRead);
+  const served = [];
+  const goneTimed = async (route) => {
+    served.push(Date.now());
+    await gone(route);
+  };
+  await sp.route(isStem, goneTimed);
   await reopen({ loadAll: false });
+  await sp.waitForFunction(() => !!window.__tymixStems, null, { timeout: 30000 });
+  await sp.evaluate(() => {
+    window.__tymixStems.__tag = "c";
+  });
   await sPanel.locator(".mx-stems [role=alert]").waitFor({ timeout: 30000 });
-  assert(await reread, "catalog read again after the failed load");
+  assert(served.length > 0, "the failing track was asked for");
+  const since = () => reads.filter((x) => x.at >= served[0]);
+  for (let i = 0; i < 40 && since().length === 0; i++) await sleep(100);
+  const first = since()[0];
+  assert(first, "catalog read again after the failed load");
+  const lastGone = Math.max(...served.filter((t) => t <= first.at));
+  assert(first.at - lastGone < 1500, "read at once: " + (first.at - lastGone) + " ms after the refusal");
+  const answer = await first.req.response();
+  assert(answer && answer.status() === 200, "read answered: " + (answer ? answer.status() : "none"));
+  await sleep(2000);
+  sp.off("request", onRead);
+  assert(since().length === 1, "exactly one read after the refusal: " + since().length);
+  assert((await sp.evaluate(() => window.__staleSeen)) === 1, "one stale signal");
+  const kept = await sp.evaluate(() => ({ tag: window.__tymixStems?.__tag ?? null, phase: window.__tymixStems?.snapshot().phase ?? null }));
+  assert(kept.tag === "c" && kept.phase === "error", "the unchanged answer kept the failed player: " + JSON.stringify(kept));
+  assert(Date.now() - t0 < 40000, "steps ran inside one poll interval: " + (Date.now() - t0) + " ms");
   const why = (await snapOf())?.error ?? "";
   const dockSays = ((await sPanel.locator(".mx-now[data-alert]").textContent()) ?? "").trim();
   assert(why && dockSays === why, "dock names the failure: " + JSON.stringify({ why, dockSays }));
-  await sp.unroute(isStem, gone);
+  await sp.unroute(isStem, goneTimed);
   await sPanel.getByRole("button", { name: "Zurück zu Stereo" }).click();
   const focused = await sp.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
   assert(focused === "Stereo", "focus on the Stereo button, got " + focused);
@@ -868,6 +914,94 @@ await check("stems withdrawn while the band has them open: gone without a reload
   assert(status === 404, "stem audio refused: " + status);
   await noOverflow(bp, "band 390 stems withdrawn");
   await shot(bp, "band-stems-withdrawn-390");
+  await sPanel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
+});
+
+// Play on the tracks while the player code still downloads; meanwhile the
+// stems are withdrawn (back to stereo, which the band member plays) and shared
+// again. The late code must not start that old request on the new release.
+if (stemsState === "ready") await check("stems: a start waiting for the player code never begins after a withdrawal and a new share", async () => {
+  await sPanel.getByRole("button", { name: "Für Band freigeben" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).click();
+  await sPanel.getByText(/Spuren für die Band freigegeben seit/).waitFor();
+  // A new page of the band member: the player code is not loaded there yet.
+  const p = await phone.newPage();
+  const held = [];
+  let hold = true;
+  const isScript = (u) => u.pathname.startsWith("/_next/static/chunks/");
+  const park = (route) => {
+    if (hold) held.push(route);
+    else return route.continue();
+  };
+  const release = async () => {
+    hold = false;
+    for (const r of held.splice(0)) await r.continue().catch(() => undefined);
+  };
+  try {
+    await p.goto(BASE + "/mixing");
+    const panel = song(p, "01");
+    await panel.waitFor({ timeout: 15000 });
+    if (!(await panel.getAttribute("data-open"))) await panel.locator(".mx-song-head").click();
+    await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "T3-B", exact: true }).click();
+    const playback = panel.getByRole("group", { name: "Wiedergabe" });
+    await playback.getByRole("button", { name: "Spuren · 4" }).waitFor();
+    const reread = async () => {
+      const got = p.waitForResponse((r) => new URL(r.url()).pathname === "/api/mixing/catalog", { timeout: 10000 });
+      await p.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      assert((await got).status() === 200, "catalog read");
+      await sleep(300);
+    };
+    // From here on every script download waits: the next taps ask for the player code.
+    await p.route(isScript, park);
+    await playback.getByRole("button", { name: "Spuren · 4" }).click();
+    await panel.getByRole("button", { name: "Abspielen", exact: true }).click();
+    await sleep(500);
+    assert(held.length > 0, "player code held back");
+    assert(await p.evaluate(() => window.__tymixStems === undefined), "no player while its code loads");
+    // Mika withdraws the stems; the page learns it with the next catalog read.
+    await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
+    await sPanel.getByRole("button", { name: "Spuren freigeben" }).waitFor();
+    await reread();
+    await panel.getByTestId("stems-stale").waitFor({ timeout: 5000 });
+    assert((await playback.count()) === 0, "back to stereo, no Spuren option");
+    // The band member plays the stereo file meanwhile.
+    await panel.getByRole("button", { name: "Abspielen", exact: true }).click();
+    // Mika shares the stems again (a new release); the page reads it.
+    await sPanel.getByRole("button", { name: "Spuren freigeben" }).click();
+    await sPanel.getByText(/Spuren für die Band freigegeben seit/).waitFor();
+    await reread();
+    await playback.getByRole("button", { name: "Spuren · 4" }).waitFor({ timeout: 5000 });
+    // Now the player code arrives.
+    await release();
+    await sleep(2500);
+    assert(await p.evaluate(() => window.__tymixStems === undefined), "the old start did not begin");
+    assert((await playback.getByRole("button", { name: "Stereo", exact: true }).getAttribute("aria-pressed")) === "true", "still on stereo");
+    if (!canSkipAudio) {
+      const a = await p.evaluate(() => {
+        const el = document.querySelector(".mx-song[data-open] audio");
+        return { paused: el ? el.paused : true, t: el ? el.currentTime : 0 };
+      });
+      assert(!a.paused && a.t > 0.5, "stereo plays alone: " + JSON.stringify(a));
+    }
+    // A new tap on the tracks opens the new release as usual, at once: the
+    // code had arrived (so the old start was really dropped, not still waiting).
+    await playback.getByRole("button", { name: "Spuren · 4" }).click();
+    const tap = await p.evaluate(() => {
+      const before = !!window.__tymixStems;
+      const btn = [...document.querySelectorAll(".mx-song[data-open] .mx-stems button")].find((b) => /^Spuren laden/.test((b.textContent ?? "").trim()));
+      btn?.click();
+      return { before, found: !!btn, after: !!window.__tymixStems };
+    });
+    assert(tap.found && !tap.before && tap.after, "new player on the tap, from code already there: " + JSON.stringify(tap));
+    assert((await panel.getByTestId("stems-stale").count()) === 0, "no old notice on the new player");
+    await noOverflow(p, "band 390 after the late player code");
+  } finally {
+    await release();
+    await p.close();
+  }
+  await sPanel.getByRole("button", { name: "Spuren-Freigabe zurücknehmen" }).click();
+  await sPanel.getByRole("button", { name: "Spuren freigeben" }).waitFor();
   await sPanel.getByRole("button", { name: "Freigabe zurücknehmen" }).click();
   await sPanel.getByRole("button", { name: "Für Band freigeben" }).waitFor();
 });

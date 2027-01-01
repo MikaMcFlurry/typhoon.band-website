@@ -251,8 +251,11 @@ sessions and notes, are never read.
 - An open page asks for the catalog again every 45 seconds while it is visible, and
   when it comes back into view. If the tracks were withdrawn or changed, or the version
   or its tracks were hidden and shared again in between, the player stops, drops what
-  it loaded and says so. If the version that plays in stereo is withdrawn, it stops and
-  the next shared version is loaded without playing.
+  it loaded and says so. A start that still waits for the player code belongs to the
+  version and tracks it was asked for: if they change or are withdrawn meanwhile, it
+  is dropped with the same notice and never begins later, also not after a new share.
+  If the version that plays in stereo is withdrawn, it stops and the next shared
+  version is loaded without playing.
 - The multitrack player also asks the server itself, independent of the page and also
   in a hidden tab: playback (play, resume, a jump) starts only with a yes from the last
   15 seconds, and while it plays it asks again every 12 seconds. Only an answer for a
@@ -334,10 +337,14 @@ sessions and notes, are never read.
   Stereo". Leaving the track view after such an error and coming back also starts
   fresh. Every such error, and a stereo stop because a version changed or is no
   longer shared, makes the page read the catalog again at once (not only at the
-  next 45-second poll), so a changed or withdrawn version closes the player instead
-  of failing again on the next try. The dock repeats why playback stopped, in full
-  and in the alert colour, also for an offline pause of the tracks. If the player
-  code itself cannot be downloaded, the panel says so and the next tap tries again.
+  next 45-second poll; if a read is already under way, once more after it), so a
+  changed or withdrawn version closes the player instead
+  of failing again on the next try. The dock says why playback stopped, in the alert
+  colour and wrapped instead of cut off (for an offline pause of the tracks in short;
+  the panel shows the full notice). A stereo stop reason stays after that catalog
+  read, until the listener starts again or picks another version. If the player
+  code itself cannot be downloaded, the panel says so; the next tap tries again,
+  and leaving the track view clears the message.
   If only the
   master fails (gone, replaced, unexpected answer, network, a decode or alignment
   error), A/B is switched off with the reason and the tracks keep playing; a missing or

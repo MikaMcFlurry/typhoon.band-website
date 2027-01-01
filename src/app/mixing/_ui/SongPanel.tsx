@@ -154,10 +154,10 @@ export default function SongPanel({
   }, [stemsFailed]);
 
   /** Load a file; keeps the position and the play state (A/B switching). */
-  const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean } = {}) => {
+  const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean; keepError?: boolean } = {}) => {
     const a = audioRef.current;
     if (!a) return;
-    setAudioError(null);
+    if (!opts.keepError) setAudioError(null);
     if (!fileId) {
       a.pause();
       a.removeAttribute("src");
@@ -219,7 +219,8 @@ export default function SongPanel({
     if (loaded.current === wantKey) return;
     audioRef.current?.pause();
     setPlaying(false);
-    load(fileId);
+    // After a stop that emptied the player, its reason stays until the next start.
+    load(fileId, { keepError: loaded.current === null });
     if (shownId && shownId !== entryId) {
       setEntryId(shownId);
       if (shownTake) setTakeId(shownTake);
@@ -377,8 +378,11 @@ export default function SongPanel({
     const a = audioRef.current;
     if (!a || !file) return;
     if (!loaded.current) load(file.id);
-    if (a.paused) a.play().catch(() => setAudioError("Wiedergabe nicht möglich."));
-    else a.pause();
+    if (a.paused) {
+      // A kept stop reason goes with the new start (the offline notice clears on the server's answer).
+      setAudioError((e) => (e === OFFLINE_MSG ? e : null));
+      a.play().catch(() => setAudioError("Wiedergabe nicht möglich."));
+    } else a.pause();
   }
 
   function seekTo(t: number) {
