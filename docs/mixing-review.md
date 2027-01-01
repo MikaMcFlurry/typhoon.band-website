@@ -72,6 +72,9 @@ expired and outdated ones are pruned first, and Mika can end all band sessions.
   are removed after each admin sync, within a 20-second budget; what is left goes on the
   next sync. Store reads use a
   fresh cache nonce, so a revoked share or ended session is never served from a cache.
+  Each server instance keeps the catalog for up to 30 seconds, for band sessions only:
+  admin requests always read the stored catalog, so versions from a sync on another
+  instance show at once, also right after "Einlesen".
 - **Passwords.** Changing either password requires the current admin password. A new
   band password ends all band sessions; a new admin password ends all admin sessions.
 - **Setup.** Setup is create-once. `POST /api/mixing/setup` only works with the private

@@ -36,7 +36,7 @@ export async function POST(req: Request) {
     } else {
       await setShared(ctx.store, body.entryId, null);
     }
-    const { live, changed } = liveShares(await loadCatalog(ctx.store), await shareDocs(ctx.store));
+    const { live, changed } = liveShares(await loadCatalog(ctx.store, 0), await shareDocs(ctx.store));
     return json({ ok: true, shared: Object.fromEntries(live), changed: [...changed] });
   } catch {
     return fail(503, "Speichern gerade nicht möglich.");
