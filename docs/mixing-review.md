@@ -160,7 +160,9 @@ POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
   first time.
 - The main import may miss a song: Drive lists the main folder only in part (then any
   song may be missing), or a song folder that was never imported cannot be read (then
-  only that song). A group that was already placed in a song that may be missing stays
+  only that song). A song folder that cannot be read and now carries another number
+  than its kept state counts as missing under its new number, and its kept state is not
+  matched by its old number. A group that was already placed in a song that may be missing stays
   under the same song ID (shown with only its production take until the song is listed
   again), so its entries, shares and notes stay attached. A set of the recording day that
   was never placed and whose song may be missing waits with a warning ("wartet auf die
@@ -169,8 +171,8 @@ POST /api/mixing/admin/production    admin session, same origin, header x-mix: 1
 - Entry IDs include the set folder, its day and number, and the song the group sits in.
   Renaming a set to another day or number (or losing its song) makes its variants new,
   hidden entries: the band needs a new share, and earlier feedback stays with the old
-  entries in the store. This holds while the set waits or cannot be read, too: a renamed
-  set never keeps its old group.
+  entries in the store. This holds while the set waits or cannot be read, and while the
+  production folder is listed only in part, too: a renamed set never keeps its old group.
 - `GET` returns only `{ configured, archiveDate }`.
 - `{ "folder": null }` removes the setting. The next import then drops the group; its
   feedback stays in the store.
@@ -225,6 +227,8 @@ Each variant becomes its own entry:
   info or change report. A level-matched copy of such a version that no entry took, and
   any file naming a version that was skipped, has no entry yet, or has a variant with
   only a master or premaster so far ("…-gegen-V2-…"), are held back with a warning.
+  Variants are told apart exactly as for the entries: "Originalorgel" and a version
+  without a variant name are two variants here as well.
 - Labels read "Produktionsmix V1 · Aufnahme TT.MM. · …". The type badge names only
   what the file is called ("Hörmix (MP3)" or "Hörkopie (MP3)").
 
@@ -234,8 +238,9 @@ touches earlier versions, their IDs, shares, ratings or notes. New entries stay 
 from the band until the admin shares each one, as everywhere else.
 
 If the production folder or one set cannot be read, or Drive lists it only in part, that
-part keeps its previous state (a set only while its day and number are unchanged) and
-nothing new is taken from it; the admin sees a warning.
+part keeps its previous state (a set only while its day and number are unchanged, also
+when the part of the listing that did arrive shows it renamed) and nothing new is taken
+from it; the admin sees a warning.
 The main import is unaffected either way.
 
 ## Feedback and export
