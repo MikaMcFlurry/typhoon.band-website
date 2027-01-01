@@ -15,7 +15,7 @@ export async function GET(req: Request) {
   if (g instanceof Response) return g;
   const { ctx, session } = g;
   try {
-    const catalog = await loadCatalog(ctx.store);
+    const catalog = await loadCatalog(ctx.store, 0);
     const perSong = await Promise.all((catalog?.songs ?? []).map((song) => loadSongEvents(ctx.store, song.id)));
     const notes: ClientNote[] = perSong.flatMap((events) => viewNotes(events, session, () => true));
     return json({ notes: notes.sort((a, b) => b.at - a.at) });

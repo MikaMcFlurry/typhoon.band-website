@@ -1,4 +1,4 @@
-import { entryInfo, findEntry, isShared, loadCatalog } from "@/lib/mixing/catalog";
+import { catalogFor, entryInfo, findEntry, isShared } from "@/lib/mixing/catalog";
 import { fail, json } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
 
@@ -14,7 +14,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ entryId:
   const { ctx, session } = g;
   const { entryId } = await params;
   try {
-    const catalog = await loadCatalog(ctx.store);
+    const catalog = await catalogFor(ctx.store, session.role);
     const loc = catalog ? findEntry(catalog, entryId) : null;
     if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry)))) return fail(404, "Nicht gefunden.");
     return json(await entryInfo(ctx.store, ctx.source, loc.entry));

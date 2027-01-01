@@ -16,7 +16,7 @@ export async function GET(req: Request) {
   const { ctx } = g;
   const format = new URL(req.url).searchParams.get("format") === "csv" ? "csv" : "md";
   try {
-    const [catalog, titles] = await Promise.all([loadCatalog(ctx.store), loadTitles(ctx.store)]);
+    const [catalog, titles] = await Promise.all([loadCatalog(ctx.store, 0), loadTitles(ctx.store)]);
     if (!catalog) return fail(404, "Noch kein Katalog.");
     const bySong = new Map<string, FeedbackEvent[]>();
     await Promise.all(catalog.songs.map(async (s) => bySong.set(s.id, await loadSongEvents(ctx.store, s.id))));

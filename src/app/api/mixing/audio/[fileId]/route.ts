@@ -26,8 +26,9 @@ export async function GET(req: Request, { params }: { params: Promise<{ fileId: 
     const catalog = await loadCatalog(ctx.store);
     loc = catalog ? findFile(catalog, fileId) : null;
     if (!loc) {
-      // A sync on another instance may have added the file just now.
-      const fresh = await loadCatalog(ctx.store, 5000);
+      // A sync on another instance may have added the file just now: the
+      // admin reads the stored catalog, a band session at most every 5 s.
+      const fresh = await loadCatalog(ctx.store, session.role === "admin" ? 0 : 5000);
       loc = fresh ? findFile(fresh, fileId) : null;
     }
     if (loc && session.role !== "admin" && !(await isShared(ctx.store, loc.entry))) loc = null;
