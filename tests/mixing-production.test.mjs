@@ -500,6 +500,79 @@ test("production: a set renamed to another number keeps nothing of its old group
   assert.deepEqual(await loadSongEvents(store, loc.song.id), events, "earlier feedback stays stored");
 });
 
+test("production: a production folder listed in part drops the old group of a set it already shows renamed", async () => {
+  const store = new MemoryStore();
+  const r1 = await syncCatalog(store, new PlaceholderSource(), PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  const loc = allEntries(r1.catalog).find((x) => x.entry.code === "V1 ohne Orgel");
+  assert.equal(loc.song.code, "01");
+  await setShared(store, loc.entry.id, { sig: entrySig(loc.entry) });
+  const other = prodIds(r1.catalog, "30.12");
+  assert.ok(other.length);
+
+  // A part that does not show set 01 keeps its group and share.
+  const { catalog: hidden } = await build(OPTS, new Shaped({ drop: ["ph-p1"] }), r1.catalog);
+  assert.equal(hidden.complete, false);
+  assert.deepEqual(prodIds(hidden, "29.12"), prodIds(r1.catalog, "29.12"));
+  assert.deepEqual(prodIds(hidden, "30.12"), other);
+  assert.ok(liveShares(hidden, await shareDocs(store)).live.has(loc.entry.id));
+
+  // The part lists set 01 as 02: its old group and share are gone; the set of
+  // the 30.12, listed unchanged, keeps its state.
+  const rename = { "ph-p1": "29.12 – 02 Testlied (Platzhalter)" };
+  const r2 = await syncCatalog(store, new Shaped({ partial: [PLACEHOLDER_PRODUCTION], rename }), PLACEHOLDER_ROOT, ID_KEY, OPTS);
+  assert.equal(r2.catalog.complete, false);
+  assert.equal(findEntry(r2.catalog, loc.entry.id), null);
+  assert.deepEqual(prodIds(r2.catalog, "29.12"), []);
+  assert.deepEqual(prodIds(r2.catalog, "30.12"), other);
+  assert.ok(r2.catalog.warnings.includes("Produktionsordner nur teilweise gelistet (letzter Stand bleibt für 1 von 2 Sätzen)."), r2.catalog.warnings.join(" | "));
+  const live = liveShares(r2.catalog, await shareDocs(store)).live;
+  assert.ok(!live.has(loc.entry.id));
+  assert.deepEqual(allIds(catalogView(r2.catalog, session("band"), live, {}, true)), []);
+
+  // A part that lists set 01 under a name that is no set any more drops it too.
+  const { catalog: gone } = await build(OPTS, new Shaped({ partial: [PLACEHOLDER_PRODUCTION], rename: { "ph-p1": "Alt – Testlied" } }), r1.catalog);
+  assert.deepEqual(prodIds(gone, "29.12"), []);
+  assert.deepEqual(prodIds(gone, "30.12"), other);
+
+  // Was set 01 the only group so far, the warning promises no last state.
+  const { catalog: only } = await build(OPTS, new Shaped({ unreadable: ["ph-p2"] }));
+  assert.ok(prodIds(only, "29.12").length);
+  assert.deepEqual(prodIds(only, "30.12"), []);
+  const { catalog: none } = await build(OPTS, new Shaped({ partial: [PLACEHOLDER_PRODUCTION], rename }), only);
+  assert.deepEqual(prodIds(none, "29.12"), []);
+  assert.deepEqual(prodIds(none, "30.12"), []);
+  assert.ok(none.warnings.includes("Produktionsordner nur teilweise gelistet."), none.warnings.join(" | "));
+});
+
+test("production: a song of the main folder renumbered while it cannot be read holds up sets of its new number only", async () => {
+  // Main import only: song 01 is known, no production yet.
+  const { catalog: r0 } = await build(null);
+  assert.ok(r0.songs.some((s) => s.src === "ph-s1" && s.code === "01"));
+  const main = { "ph-s1": "07 – Testblock (Platzhalter, kein echtes Audio)" };
+  const renumbered = { ...main, "ph-p1": "29.12 – 07 Testlied (Platzhalter)" };
+
+  // Song 01 is 07 now and cannot be read; the main import keeps its state
+  // under 01. A set 07 imported for the first time waits.
+  const { catalog: waiting } = await build(OPTS, new Shaped({ rename: renumbered, unreadable: ["ph-s1"] }), r0);
+  const kept = waiting.songs.find((s) => s.src === "ph-s1");
+  assert.equal(kept?.code, "01", "the main import keeps its last state");
+  assert.ok(waiting.warnings.includes("Produktion 29.12. · 07: wartet auf die vollständige Songliste."), waiting.warnings.join(" | "));
+  assert.deepEqual(prodIds(waiting, "29.12"), []);
+  assert.ok(!waiting.songs.some((s) => s.label.startsWith("Testlied")));
+
+  // Nor does set 01 join the song kept under 01: that folder is 07 now.
+  const { catalog: other } = await build(OPTS, new Shaped({ rename: main, unreadable: ["ph-s1"] }), r0);
+  const set01 = allEntries(other).find((x) => x.entry.code === "V1 ohne Orgel");
+  assert.notEqual(set01.song.id, kept.id);
+  assert.equal(set01.song.label, "Testlied (Platzhalter) · Aufnahme 29.12.");
+
+  // Readable again: set 07 joins song 07.
+  const { catalog: after } = await build(OPTS, new Shaped({ rename: renumbered }), waiting);
+  const joined = allEntries(after).find((x) => x.entry.code === "V1 ohne Orgel");
+  assert.equal(joined.song.id, kept.id);
+  assert.equal(joined.song.code, "07");
+});
+
 test("production: an unreadable song of the main folder holds up only sets of its own number", async () => {
   // Song 03 cannot be read and has no earlier state.
   const unreadable = ["ph-s3"];
@@ -567,6 +640,49 @@ test("production: comparisons hold back a version while one of its variants has 
   assert.ok(cat.warnings.includes("Produktion 29.12. · 09: 1 Vergleichsdatei ohne vollständige Fassung zurückgehalten."), cat.warnings.join(" | "));
   const json = JSON.stringify(cat);
   for (const s of ["08-2-", "08-3-", "09-1-"]) assert.ok(!json.includes(s), s);
+});
+
+test("production: comparisons tell a version without a variant name from its named variants", async () => {
+  const set = [
+    ["a1", "Hörmix – Vorab V1.mp3", 1000],
+    ["a2", "Master – Vorab V1.wav", 5000],
+    ["a3", "V1-Info.txt", 20],
+    // A named variant of the usual organ: only its master so far.
+    ["b2", "Master – Originalorgel – Vorab V1.wav", 5000],
+    ["g1", "Vergleich", DIR],
+  ];
+  const tree = {
+    prodTop000005: [["setFolder010", "29.12 – 10 Vorab", DIR]],
+    setFolder010: set,
+    g1: [
+      ["v1", "10-1-V1-gleich-laut.mp3", 1000],
+      ["v2", "10-2-V1-Originalorgel-gegen-V9-im-Wechsel.mp3", 1000],
+      ["v3", "10-3-V9-gleich-laut.mp3", 1000],
+    ],
+  };
+  const shape = (cat) => cat.songs.map((s) => s.takes[0].entries.map((e) => [e.code, e.files.map((f) => f.name)]));
+  const cat = emptyCatalog();
+  await importProduction(treeSource(tree), { folder: "prodTop000005", archiveDate: "29.12" }, ID_KEY, null, cat);
+  assert.deepEqual(shape(cat), [
+    [
+      ["V1", ["Hörmix – Vorab V1.mp3", "10-1-V1-gleich-laut.mp3"]],
+      ["Hörvergleich", ["10-3-V9-gleich-laut.mp3"]],
+    ],
+  ]);
+  assert.ok(cat.warnings.includes("Produktion 29.12. · 10: 1 Vergleichsdatei ohne vollständige Fassung zurückgehalten."), cat.warnings.join(" | "));
+  assert.ok(!JSON.stringify(cat).includes("10-2-"));
+
+  // Its listening copy arrives: a variant of its own, and the comparison is in.
+  tree.setFolder010 = [...set, ["b1", "Hörmix – Originalorgel – Vorab V1.mp3", 1000]];
+  const done = emptyCatalog();
+  await importProduction(treeSource(tree), { folder: "prodTop000005", archiveDate: "29.12" }, ID_KEY, null, done);
+  assert.deepEqual(shape(done), [
+    [
+      ["V1", ["Hörmix – Vorab V1.mp3", "10-1-V1-gleich-laut.mp3"]],
+      ["V1 Originalorgel", ["Hörmix – Originalorgel – Vorab V1.mp3"]],
+      ["Hörvergleich", ["10-2-V1-Originalorgel-gegen-V9-im-Wechsel.mp3", "10-3-V9-gleich-laut.mp3"]],
+    ],
+  ]);
 });
 
 test("production: comparisons never carry a version that so far has only a master, info, report or premaster", async () => {

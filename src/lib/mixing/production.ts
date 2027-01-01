@@ -27,7 +27,8 @@ import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, 
 // the folder, its day and number and that song: whenever one of them changes,
 // the variants are new entries, hidden until the admin shares them again.
 // A listing that comes back incomplete counts as unreadable: that folder keeps
-// its last state (a set only while its day and number are unchanged), nothing
+// its last state (a set only while its day and number are unchanged, also when
+// a part of the production folder's listing already shows it renamed), nothing
 // new is taken from it.
 
 export const PRODUCTION_KEY = "config/production.json";
@@ -124,17 +125,18 @@ function versionOf(item: SourceItem): number | null {
   return n === undefined ? null : Number(n);
 }
 
-/** A variant key, with the variants of the usual organ as one (""). */
-const plainOr = (key: string) => (PLAIN_KEYS.has(key) ? "" : key);
-
-/** Version and variant of a listening copy, master or premaster of a set, or null. */
+/**
+ * Version and variant key of a listening copy, master or premaster of a set,
+ * or null. The keys are the ones the entries are built with: "Originalorgel"
+ * and a version without a variant name are two variants here as well.
+ */
 function variantOf(item: SourceItem): [number, string] | null {
   if (item.folder) return null;
   const name = item.name.normalize("NFC");
   const named = NAMED_RE.exec(name);
-  if (named) return [Number(named[4]), plainOr(variantKey(named[2] ?? ""))];
+  if (named) return [Number(named[4]), variantKey((named[2] ?? "").trim())];
   const suffix = SUFFIX_RE.exec(name) ?? SUFFIX_PREMASTER_RE.exec(name);
-  return suffix ? [Number(suffix[1]), plainOr(variantKey(suffix[2] ?? ""))] : null;
+  return suffix ? [Number(suffix[1]), variantKey((suffix[2] ?? "").replace(/-/g, " "))] : null;
 }
 
 /** A listening copy or master of one version and variant, or null. */
@@ -167,6 +169,14 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 type ProdSet = { folder: SourceItem; day: string; code: string; title: string };
+
+/** A set folder of the production ("29.12 – 01 Title"), or null. */
+function setFrom(item: SourceItem): ProdSet | null {
+  if (!item.folder) return null;
+  const m = DIR_RE.exec(item.name.normalize("NFC"));
+  const day = m ? dayOf(m[1], m[2]) : null;
+  return m && day ? { folder: item, day, code: m[3].toUpperCase(), title: m[4].trim() } : null;
+}
 
 /**
  * Add the production sets to a freshly imported catalog. Without options the
@@ -204,10 +214,25 @@ export async function importProduction(
   const placed: Placed[] = [];
   let top: SourceListing | null = null;
   try {
-    top = await list(opts.folder);
-  } catch (e) {
+    const res = await source.listFolder(opts.folder);
+    if (res.complete) top = res;
+    else {
+      catalog.complete = false;
+      // What the part shows still counts: a set it lists under another day or
+      // number, or no longer as a set, loses its old group.
+      for (const [folderId, was] of before) {
+        const item = res.items.find((i) => i.id === folderId);
+        const set = item ? setFrom(item) : null;
+        if (!item || (set && keptOf(set))) placed.push(was);
+      }
+      // The warning names what actually stays.
+      const kept =
+        !placed.length ? "" : placed.length === before.size ? " (letzter Stand bleibt)" : ` (letzter Stand bleibt für ${placed.length} von ${before.size} Sätzen)`;
+      warnings.push(`Produktionsordner nur teilweise gelistet${kept}.`);
+    }
+  } catch {
     catalog.complete = false;
-    warnings.push(`Produktionsordner ${failure(e)}${before.size ? " (letzter Stand bleibt)" : ""}.`);
+    warnings.push(`Produktionsordner nicht lesbar${before.size ? " (letzter Stand bleibt)" : ""}.`);
     placed.push(...before.values());
   }
 
@@ -216,10 +241,9 @@ export async function importProduction(
     let unknown = 0;
     for (const item of top.items) {
       if (!item.folder) continue;
-      const m = DIR_RE.exec(item.name.normalize("NFC"));
-      const day = m ? dayOf(m[1], m[2]) : null;
-      if (!m || !day) unknown++;
-      else sets.push({ folder: item, day, code: m[3].toUpperCase(), title: m[4].trim() });
+      const set = setFrom(item);
+      if (set) sets.push(set);
+      else unknown++;
     }
     if (unknown) warnings.push(`Produktion: ${unknown} Ordner ohne „TT.MM – Nr Titel“ übersprungen.`);
     const monthDay = (d: string) => d.slice(3) + d.slice(0, 2);
@@ -292,10 +316,16 @@ export async function importProduction(
     return gaps.cut || gaps.missing.some((m) => m.src === src || m.code === upper);
   }
 
+  /** A song the main import kept from last time under a number its folder no longer has. */
+  function stale(song: CatSong) {
+    return gaps.missing.some((m) => m.src === song.src);
+  }
+
   /**
    * The song a set belongs to: where its group was last time, while the set
    * keeps its day and number and that song still exists; otherwise the song
-   * with the same number from the main folder's recording day, or its own.
+   * with the same number from the main folder's recording day (not one kept
+   * from last time under a number its folder no longer has), or its own.
    * While the main import may have missed that song, a placed group stays
    * where it was (its entry ids, shares and notes with it), and a set of the
    * recording day whose song is not there yet waits (null). Songs the main
@@ -312,7 +342,7 @@ export async function importProduction(
       if (missed(was.song.src, was.song.code)) return was.song;
     }
     if (opts?.archiveDate && set.day === opts.archiveDate) {
-      const main = catalog.songs.find((s) => s.code.toUpperCase() === set.code);
+      const main = catalog.songs.find((s) => s.code.toUpperCase() === set.code && !stale(s));
       if (main) return main;
       if (missed(null, set.code)) return null;
     }
@@ -357,7 +387,7 @@ export async function importProduction(
     const ranks = new Map<string, number>();
     const used = new Set<string>();
     const skipped = new Set<number>();
-    // "<version>|<variant>" of every entry, the usual-organ variants as one.
+    // "<version>|<variant key>" of every entry (the keys of variantOf).
     const accepted = new Set<string>();
     let incomplete = 0;
     for (const v of versions) {
@@ -402,7 +432,7 @@ export async function importProduction(
       }
       const refs: SrcRef[] = [...info, ...report].map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
       const src = `${group}:${key}`;
-      accepted.add(`${v.num}|${plainOr(vkey)}`);
+      accepted.add(key);
       ranks.set(src, PLAIN_KEYS.has(vkey) ? 0 : vkey === "ohne-orgel" ? 1 : 2);
       entries.push({
         id: opaqueId(idKey, "e", src),

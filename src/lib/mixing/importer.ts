@@ -123,7 +123,8 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 /**
  * Songs of the main folder the import may have missed: `cut` when the song
  * list itself came back cut short (any song may be missing), `missing` for
- * song folders that could not be read and had no earlier state to keep.
+ * song folders that could not be read and had no earlier state to keep, or
+ * whose kept state carries another number than the folder has now.
  */
 export type MainGaps = { cut: boolean; missing: { src: string; code: string }[] };
 export type ImportResult = { catalog: Catalog; indexText: string | null; gaps: MainGaps };
@@ -387,7 +388,9 @@ export async function importCatalog(
     } catch {
       complete = false;
       const old = prevSongs.get(folder.id);
-      if (!old) gaps.missing.push({ src: folder.id, code: code.toUpperCase() });
+      // The folder's number as read now is missing too when the kept state
+      // carries another one (the song was renumbered meanwhile).
+      if (!old || old.code.toUpperCase() !== code.toUpperCase()) gaps.missing.push({ src: folder.id, code: code.toUpperCase() });
       warnings.push(`Song ${code} konnte nicht gelesen werden${old ? " (letzter Stand bleibt)" : ""}.`);
       return old ?? null;
     }

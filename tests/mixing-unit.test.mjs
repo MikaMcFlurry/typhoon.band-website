@@ -13,7 +13,7 @@ import { decodeListing, unescapeJsString } from "../src/lib/mixing/drive.ts";
 import { PlaceholderSource, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
 import { MemoryStore, FileStore, putJSON, getJSON } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
-import { allEntries, entryInfo, entrySig, findFile, isShared, liveShares, setShared, shareDocs, revokeAll } from "../src/lib/mixing/catalog.ts";
+import { allEntries, catalogFor, entryInfo, entrySig, findFile, forgetCatalogCache, isShared, liveShares, loadCatalog, setShared, shareDocs, revokeAll } from "../src/lib/mixing/catalog.ts";
 import { parseRange, capRange, mutationProblem, readBody } from "../src/lib/mixing/http.ts";
 import {
   initAccess,
@@ -850,4 +850,20 @@ test("Hörindex parsing marks the listed version per song and take", () => {
   assert.ok(stand);
   assert.ok([...current].some((k) => k.includes("09") && k.includes("V37")));
   assert.ok([...current].some((k) => k.includes("08") && k.includes("B") && k.includes("V31")));
+});
+
+test("the admin always reads the stored catalog; a band session may get the cached copy", async () => {
+  forgetCatalogCache();
+  try {
+    const store = new MemoryStore();
+    await putJSON(store, "catalog.json", { songs: [], importedAt: 1 });
+    assert.equal((await loadCatalog(store)).importedAt, 1);
+    // A sync on another server instance stores a newer catalog.
+    await putJSON(store, "catalog.json", { songs: [], importedAt: 2 });
+    assert.equal((await catalogFor(store, "band")).importedAt, 1, "band: cached copy");
+    assert.equal((await catalogFor(store, "admin")).importedAt, 2, "admin: the stored state right after the sync");
+    assert.equal((await catalogFor(store, "band")).importedAt, 2, "the fresh read renews the cache");
+  } finally {
+    forgetCatalogCache();
+  }
 });

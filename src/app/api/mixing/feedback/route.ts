@@ -1,4 +1,4 @@
-import { findEntry, isShared, isStemsShared, liveShares, loadCatalog, shareDocs, stemsSig } from "@/lib/mixing/catalog";
+import { catalogFor, findEntry, isShared, isStemsShared, liveShares, shareDocs, stemsSig } from "@/lib/mixing/catalog";
 import { isOpaqueId } from "@/lib/mixing/crypto";
 import { addNote, addRating, cleanNoteInput, loadSongEvents, viewNotes, viewRatings } from "@/lib/mixing/feedback";
 import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
@@ -17,7 +17,7 @@ export async function GET(req: Request) {
   const songId = new URL(req.url).searchParams.get("song") ?? "";
   if (!isOpaqueId(songId)) return fail(400, "Ungültige Anfrage.");
   try {
-    const catalog = await loadCatalog(ctx.store);
+    const catalog = await catalogFor(ctx.store, session.role);
     const song = catalog?.songs.find((s) => s.id === songId);
     if (!song) return fail(404, "Nicht gefunden.");
     const byId = new Map(song.takes.flatMap((t) => t.entries.map((e) => [e.id, e] as const)));
@@ -49,7 +49,7 @@ export async function POST(req: Request) {
   if (!body || typeof body.entryId !== "string") return fail(400, "Ungültige Anfrage.");
   try {
     if (!(await feedbackWriteAllowed(ctx.store, session.hash, clientIp(req)))) return fail(429, "Bitte kurz warten.", { "Retry-After": "60" });
-    const catalog = await loadCatalog(ctx.store);
+    const catalog = await catalogFor(ctx.store, session.role);
     const loc = catalog ? findEntry(catalog, body.entryId) : null;
     if (!loc || (session.role !== "admin" && !(await isShared(ctx.store, loc.entry)))) return fail(404, "Nicht gefunden.");
     if (body.kind === "note") {

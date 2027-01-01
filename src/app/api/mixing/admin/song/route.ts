@@ -17,7 +17,7 @@ export async function POST(req: Request) {
   const raw = typeof body.title === "string" ? body.title.normalize("NFC").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim() : "";
   if (raw.length > 80) return fail(400, "Höchstens 80 Zeichen.");
   try {
-    const catalog = await loadCatalog(ctx.store);
+    const catalog = await loadCatalog(ctx.store, 0);
     if (!catalog?.songs.some((s) => s.id === body.songId)) return fail(404, "Nicht gefunden.");
     await setTitle(ctx.store, body.songId, raw || null);
     return json({ ok: true, title: raw });

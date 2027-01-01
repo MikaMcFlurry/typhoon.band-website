@@ -22,6 +22,16 @@ export async function loadCatalog(store: Store, maxAgeMs = 30_000): Promise<Cata
   return data;
 }
 
+/**
+ * The catalog for a session. The admin always gets the stored state: a sync
+ * that ran on another server instance shows at once, also right after
+ * "Einlesen". A band session may get a copy up to 30 s old (shares are read
+ * fresh on every request anyway).
+ */
+export function catalogFor(store: Store, role: string) {
+  return loadCatalog(store, role === "admin" ? 0 : 30_000);
+}
+
 export function forgetCatalogCache() {
   cache = null;
 }

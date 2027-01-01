@@ -70,7 +70,7 @@ export async function POST(req: Request) {
     } else {
       return fail(400, "Ungültige Anfrage.");
     }
-    const { live, changed, stems, stemsChanged } = liveShares(await loadCatalog(ctx.store), await shareDocs(ctx.store));
+    const { live, changed, stems, stemsChanged } = liveShares(await loadCatalog(ctx.store, 0), await shareDocs(ctx.store));
     return json({ ok: true, shared: Object.fromEntries(live), changed: [...changed], stems: Object.fromEntries(stems), stemsChanged: [...stemsChanged] });
   } catch {
     return fail(503, "Speichern gerade nicht möglich.");
