@@ -282,8 +282,11 @@ sessions and notes, are never read.
   any answer for 90 seconds it pauses and says why, and a start after that plays on
   only with an answer within the 8 second limit. A start that is paused before its
   answer comes still owes it: the next start stops at once and asks again, and only
-  a confirmed answer (it counts even after a pause) lets a start play on, so pausing
-  and starting again cannot stretch the limit. A catalog read without a complete
+  a confirmed answer lets a start play on, so pausing and starting again cannot
+  stretch the limit. Answers count for the file they were asked about and only when
+  no newer answer for it came first; a yes counts from when it was asked. They count
+  also when they arrive after a pause or a forced stop: a yes lets the next start
+  play, a refusal or another release still empties the player. A catalog read without a complete
   answer gives up after 15 seconds (an answer cut off counts as none, the page keeps
   what it shows), so one hanging read never blocks the next ones.
 - Notes are bound to the release they were read for: a band member sees a version's
@@ -302,7 +305,8 @@ sessions and notes, are never read.
   | Stereo player (band), file fully buffered, playing | at its next own check, at most about 12 s + answer time, also in a hidden tab |
   | Stereo player (band), paused | at the next start (it asks at once), or at the next catalog read while the page is visible (at most 45 s) |
   | Notes and markers of a withdrawn or re-released version | with the next catalog read, also if reading the notes fails |
-  | No connection to the server | multitrack and stereo (band) pause after 90 s; a new start then needs an answer within 8 s, and a start paused before its answer makes the next one stop at once |
+  | No connection to the server, multitrack player | pauses after 90 s; a new start needs a yes at most 15 s old, otherwise it asks (up to three tries) and stops without one |
+  | No connection to the server, stereo player (band) | pauses after 90 s; a new start then needs an answer within 8 s, and a start paused before its answer makes the next one stop at once |
 
   A hidden tab may be woken less often by the browser (about once a minute). Audio that
   has already reached a browser cannot be taken back from it: someone who saved the bytes

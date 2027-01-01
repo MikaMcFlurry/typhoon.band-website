@@ -212,7 +212,12 @@ export default function SongPanel({
   // a new start after that owes an answer within the time limit. A start that
   // still owes one (paused before it came) stops the next start at once; its
   // check runs on, and an answer lets the start after that play.
-  const stereoOk = useRef<{ key: string | null; at: number; owed: boolean }>({ key: null, at: 0, owed: false });
+  // Answers count for the source they were asked about and only when no newer
+  // answer for it came first; a yes counts from when it was asked. They count
+  // also after a pause or a forced stop: a yes then lets the next start play,
+  // a refusal or another release still empties the player.
+  const stereoOk = useRef<{ key: string | null; at: number; owed: boolean; seen: number }>({ key: null, at: 0, owed: false, seen: 0 });
+  const stereoAsk = useRef(0);
   useEffect(() => {
     if (admin || stemsOn || !playing || !fileId) return;
     let over = false;
@@ -227,12 +232,14 @@ export default function SongPanel({
     const check = async (start: boolean) => {
       const held = loaded.current;
       if (busy || over || !held || !held.startsWith(`${fileId}#`)) return;
-      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now(), owed: false };
+      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now(), owed: false, seen: 0 };
       if (start && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) {
         if (stereoOk.current.owed) halt(OFFLINE_MSG, false);
         stereoOk.current.owed = true;
       }
       busy = true;
+      const n = ++stereoAsk.current;
+      const asked = Date.now();
       try {
         const res = await fetch(`/api/mixing/audio/${fileId}`, {
           headers: { Range: "bytes=0-0" },
@@ -241,21 +248,21 @@ export default function SongPanel({
           signal: timeoutSignal(CHECK_TIMEOUT_MS),
         });
         await res.body?.cancel().catch(() => undefined);
-        if (loaded.current !== held) return;
-        // A confirmed answer counts even after a pause, so the next start may play.
-        if (res.ok && res.headers.get("X-Mix-Entry-Gen") === held.slice(fileId.length + 1)) {
-          stereoOk.current = { key: held, at: Date.now(), owed: false };
-          setAudioError((e) => (e === OFFLINE_MSG ? null : e));
-          return;
-        }
-        if (over) return;
-        if (res.ok) {
-          return halt(CHANGED_MSG, true);
-        } else if (res.status === 401) {
-          halt("Abgemeldet.", true);
-          window.dispatchEvent(new Event("mix:signed-out"));
-          return;
-        } else if (res.status === 404 || res.status === 403 || res.status === 409 || res.status === 410) {
+        const refused = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409 || res.status === 410;
+        if (res.ok || refused) {
+          if (loaded.current !== held || stereoOk.current.key !== held || n < stereoOk.current.seen) return;
+          stereoOk.current.seen = n;
+          if (res.ok && res.headers.get("X-Mix-Entry-Gen") === held.slice(fileId.length + 1)) {
+            stereoOk.current = { key: held, at: asked, owed: false, seen: n };
+            setAudioError((e) => (e === OFFLINE_MSG ? null : e));
+            return;
+          }
+          if (res.ok) return halt(CHANGED_MSG, true);
+          if (res.status === 401) {
+            halt("Abgemeldet.", true);
+            window.dispatchEvent(new Event("mix:signed-out"));
+            return;
+          }
           return halt(GONE_MSG, true);
         }
       } catch {
