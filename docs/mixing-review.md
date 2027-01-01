@@ -332,7 +332,13 @@ sessions and notes, are never read.
 - **Failures.** If a track cannot be loaded or checked, the player shows why and
   offers "Erneut versuchen" (a fresh start at the same position) and "Zurück zu
   Stereo". Leaving the track view after such an error and coming back also starts
-  fresh. If only the
+  fresh. Every such error, and a stereo stop because a version changed or is no
+  longer shared, makes the page read the catalog again at once (not only at the
+  next 45-second poll), so a changed or withdrawn version closes the player instead
+  of failing again on the next try. The dock repeats why playback stopped, in full
+  and in the alert colour, also for an offline pause of the tracks. If the player
+  code itself cannot be downloaded, the panel says so and the next tap tries again.
+  If only the
   master fails (gone, replaced, unexpected answer, network, a decode or alignment
   error), A/B is switched off with the reason and the tracks keep playing; a missing or
   replaced master also makes the player ask the server about the tracks at once, so a

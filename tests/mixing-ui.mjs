@@ -752,9 +752,15 @@ if (stemsState === "ready") await check("stems: master loading shows progress an
 
   // (c) A track fails: a clear message, and leaving for stereo starts afresh.
   const gone = (route) => route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"x"}' });
+  // A failed load reads the catalog again at once, and the dock says why.
+  const reread = sp.waitForRequest((r) => r.url().includes("/api/mixing/catalog"), { timeout: 45000 }).catch(() => null);
   await sp.route(isStem, gone);
   await reopen({ loadAll: false });
   await sPanel.locator(".mx-stems [role=alert]").waitFor({ timeout: 30000 });
+  assert(await reread, "catalog read again after the failed load");
+  const why = (await snapOf())?.error ?? "";
+  const dockSays = ((await sPanel.locator(".mx-now[data-alert]").textContent()) ?? "").trim();
+  assert(why && dockSays === why, "dock names the failure: " + JSON.stringify({ why, dockSays }));
   await sp.unroute(isStem, gone);
   await sPanel.getByRole("button", { name: "Zurück zu Stereo" }).click();
   const focused = await sp.evaluate(() => document.activeElement?.textContent?.trim() ?? "");

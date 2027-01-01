@@ -20,6 +20,8 @@ const STEREO_OFFLINE_MS = 90_000;
 const OFFLINE_MSG = "Keine Verbindung – Wiedergabe angehalten.";
 const GONE_MSG = "Diese Fassung ist nicht mehr freigegeben.";
 const CHANGED_MSG = "Diese Fassung wurde geändert oder neu freigegeben – Wiedergabe angehalten.";
+/** Asks MixApp to read the catalog again now (a version changed or is gone). */
+const catalogStale = () => window.dispatchEvent(new Event("mix:stale"));
 
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
@@ -143,6 +145,13 @@ export default function SongPanel({
   useEffect(() => {
     if (!hasStems && playback === "stems") setPlayback("stereo");
   }, [hasStems, playback]);
+  // A failed track view may rest on an old state of the version: read the
+  // catalog again now, so a changed or withdrawn version closes the player
+  // (see useStems) instead of failing again on "Erneut versuchen".
+  const stemsFailed = st.snap?.phase === "error";
+  useEffect(() => {
+    if (stemsFailed) catalogStale();
+  }, [stemsFailed]);
 
   /** Load a file; keeps the position and the play state (A/B switching). */
   const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean } = {}) => {
@@ -245,7 +254,11 @@ export default function SongPanel({
       over = true;
       audioRef.current?.pause();
       setPlaying(false);
-      if (drop) load(null);
+      if (drop) {
+        load(null);
+        // The next Play needs the new state of this version, not the one held here.
+        catalogStale();
+      }
       setAudioError(msg);
     };
     const check = async (start: boolean) => {
@@ -326,7 +339,7 @@ export default function SongPanel({
       const was = !!a && !a.paused && !a.ended;
       a?.pause();
       setPlayback("stems");
-      void preloadEngine();
+      void preloadEngine().catch(() => undefined);
       if (st.engine) st.load({ at, play: was });
       else st.seek(at);
     } else {
@@ -650,6 +663,10 @@ export default function SongPanel({
   const masterPending = !!st.snap?.wantMaster && stemView !== "master";
   const masterPct = st.snap?.master.total ? Math.floor((st.snap.master.loaded / st.snap.master.total) * 100) : 0;
   const canPlay = stemsOn ? st.snap?.phase !== "error" : !!file;
+  // Why playback stopped or cannot start, also in the dock while the panel is
+  // scrolled away. The tracks' only notice is their offline pause; the dock
+  // gives it in short, the panel in full.
+  const nowAlert = stemsOn ? (st.snap?.error ?? (st.snap?.notice ? OFFLINE_MSG : null) ?? st.codeError) : audioError;
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
 
@@ -804,7 +821,7 @@ export default function SongPanel({
               <button type="button" ref={stereoBtn} aria-pressed={!stemsOn} onClick={() => choosePlayback("stereo")}>
                 Stereo
               </button>
-              <button type="button" aria-pressed={stemsOn} onClick={() => choosePlayback("stems")} onPointerEnter={() => void preloadEngine()}>
+              <button type="button" aria-pressed={stemsOn} onClick={() => choosePlayback("stems")} onPointerEnter={() => void preloadEngine().catch(() => undefined)}>
                 Spuren · {entry.stems.tracks.length}
               </button>
             </div>
@@ -953,15 +970,19 @@ export default function SongPanel({
                   {fmtClock(curDuration || null)}
                 </span>
               </div>
-              <p className="mx-hint mx-now" aria-live="polite">
-                {stemsOn
-                  ? (st.snap?.error ??
-                    (curWaiting
+              <p className="mx-hint mx-now" aria-live="polite" data-alert={nowAlert ? "yes" : undefined}>
+                {nowAlert ??
+                  (stemsOn
+                    ? curWaiting
                       ? "Lädt …"
                       : masterPending
                         ? "Stereo-Master lädt …"
-                        : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`))
-                  : (audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}` : "Keine Hördatei"))}
+                        : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`
+                    : waiting
+                      ? "Lädt …"
+                      : file
+                        ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}`
+                        : "Keine Hördatei")}
               </p>
             </div>
           </div>

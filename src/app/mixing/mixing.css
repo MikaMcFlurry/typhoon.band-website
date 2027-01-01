@@ -395,6 +395,14 @@
   text-overflow: ellipsis;
   font-size: 0.75rem;
 }
+/* Why playback stopped: read in full (up to three lines), in the alert colour. */
+.mx-now[data-alert] {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--alert);
+}
 .mx-transport-row {
   display: flex;
   align-items: center;

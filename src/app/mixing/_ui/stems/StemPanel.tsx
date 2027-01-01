@@ -114,6 +114,11 @@ export default function StemPanel({
           <button type="button" className="btn-tape btn-sm mt-3" onClick={() => st.load()}>
             Spuren laden ({fmtMb(total)})
           </button>
+          {st.codeError && (
+            <p className="st-field-error mt-2" role="alert">
+              {st.codeError}
+            </p>
+          )}
           <p className="mx-hint mt-2">Lädt nach und nach in kleinen Teilen. Im Mobilfunknetz zählt das zum Datenvolumen.</p>
         </div>
       )}

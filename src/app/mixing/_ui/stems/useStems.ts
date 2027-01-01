@@ -23,9 +23,18 @@ let modPromise: Promise<EngineModule> | null = null;
 
 /** Load the engine code ahead (when the listener picks the track view). */
 export function preloadEngine(): Promise<EngineModule> {
-  modPromise ??= import("./engine").then((m) => (mod = m));
+  modPromise ??= import("./engine").then(
+    (m) => (mod = m),
+    (e: unknown) => {
+      // A failed download is not kept: the next tap tries again.
+      modPromise = null;
+      throw e;
+    },
+  );
   return modPromise;
 }
+
+const CODE_ERROR = "Der Mehrspur-Player ließ sich nicht laden. Bitte noch einmal tippen.";
 
 const storeKey = (entryId: string) => `tymix-stems:${entryId}`;
 
@@ -83,6 +92,8 @@ export type Stems = {
   mix: StemMix;
   /** An open player was closed because the stems changed or were withdrawn. */
   stale: boolean;
+  /** The player code could not be downloaded; the next tap tries again. */
+  codeError: string | null;
   /** Create the engine and start loading (call from a tap). */
   load: (opts?: { at?: number; play?: boolean }) => void;
   /** Leaving the track view: pause, forget a pending start, drop a failed engine. */
@@ -126,9 +137,11 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   const [stale, setStale] = useState(false);
   /** What the listener asked for while the engine code was still loading. */
   const pending = useRef<{ at: number; play: boolean } | null>(null);
+  const [codeError, setCodeError] = useState<string | null>(null);
   const drop = useCallback(() => {
     life.current++;
     pending.current = null;
+    setCodeError(null);
     engineRef.current?.destroy();
     engineRef.current = null;
     engineGen.current = null;
@@ -217,14 +230,23 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
       pending.current = { at: o.at ?? before?.at ?? startAt.current, play: !!o.play || !!before?.play };
       // Synchronously when the code is there: the tap still counts as a
       // gesture for the audio context (iOS).
+      setCodeError(null);
       if (mod) return create(mod);
       if (before) return;
       // Leaving the track view, another version or closing the song
       // (a new lifetime) cancels the start.
       const lifetime = life.current;
-      void preloadEngine().then((m) => {
-        if (lifetime === life.current) create(m);
-      });
+      preloadEngine().then(
+        (m) => {
+          if (lifetime === life.current) create(m);
+        },
+        () => {
+          // Without the code nothing starts: say so, and let the next tap try again.
+          if (lifetime !== life.current) return;
+          pending.current = null;
+          setCodeError(CODE_ERROR);
+        },
+      );
     },
     [create],
   );
@@ -299,5 +321,5 @@ export function useStems(entryId: string | undefined, stems: ClientStems | null 
   const setVolume = useCallback((db: number) => commit({ ...mixRef.current, volumeDb: db }), [commit]);
   const reset = useCallback(() => commit(EMPTY), [commit]);
 
-  return { engine, snap, time, mix, stale, load, close, retry, toggle, play, pause, seek, now, setView, setLeveled, setTrack, setVolume, reset };
+  return { engine, snap, time, mix, stale, codeError, load, close, retry, toggle, play, pause, seek, now, setView, setLeveled, setTrack, setVolume, reset };
 }

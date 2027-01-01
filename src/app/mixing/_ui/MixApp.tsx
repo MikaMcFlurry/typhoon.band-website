@@ -91,9 +91,12 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     const id = setInterval(() => void poll(), POLL_MS);
     const onVisible = () => void poll();
     document.addEventListener("visibilitychange", onVisible);
+    // The player found a version changed or gone: read again now, not in 45 s.
+    window.addEventListener("mix:stale", onVisible);
     return () => {
       clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("mix:stale", onVisible);
     };
   }, []);
 
