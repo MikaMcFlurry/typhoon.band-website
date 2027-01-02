@@ -94,10 +94,17 @@ export const ticketKey = (id: string) => `${HM_TICKET_PREFIX}/${id}.json`;
 export const HM_USED_PREFIX = "hoermix/tu";
 export const usedKey = (id: string) => `${HM_USED_PREFIX}/${id}.json`;
 
-/** Held (create-only) while a publish reads, merges and writes the list. */
-export const HM_LIST_LOCK = "hoermix/list-lock.json";
-/** "hoermix/lt/<hash of a dead lock>.json": who took that lock over (create-only). */
-export const HM_LOCK_TAKEN_PREFIX = "hoermix/lt";
+/**
+ * The list lock, one generation per holder: "hoermix/lk/<n>.json", created
+ * (create-only) by the request that holds it and marked done by it after.
+ */
+export const HM_LOCK_PREFIX = "hoermix/lk";
+export const lockKey = (n: number) => `${HM_LOCK_PREFIX}/${n}.json`;
+/** The generation of a lock file name, or null. */
+export const lockGen = (name: string) => {
+  const m = /^(0|[1-9]\d{0,14})\.json$/.exec(name);
+  return m ? Number(m[1]) : null;
+};
 
 /** Verified files from a listing of HM_OK_PREFIX (the newest check of a file wins). */
 export function verifiedFrom(names: string[]): Verified {

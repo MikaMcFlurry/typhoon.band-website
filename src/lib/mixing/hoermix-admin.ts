@@ -1,9 +1,8 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 
 import { assertPrivate, type AudioStore } from "./audio-store.ts";
 import {
-  HM_LIST_LOCK,
-  HM_LOCK_TAKEN_PREFIX,
+  HM_LOCK_PREFIX,
   HM_MANIFEST_KEY,
   HM_MAX_BYTES,
   HM_OK_PREFIX,
@@ -11,6 +10,8 @@ import {
   HM_USED_PREFIX,
   importHoermix,
   LIST_INVALID,
+  lockGen,
+  lockKey,
   mergeManifest,
   okKey,
   parseManifest,
@@ -68,8 +69,8 @@ export const STALE_MS = 10 * 60 * 1000;
 export const CHECK_MS = 10 * 60 * 1000;
 /** A list lock this old is left from a request that died. */
 export const LOCK_MS = 2 * 60 * 1000;
-/** A takeover mark of a dead list lock is kept this long. */
-export const MARK_MS = 60 * 60 * 1000;
+/** A list lock generation this old is deleted by a later holder (no request still acts on it). */
+export const OLD_LOCK_MS = 60 * 60 * 1000;
 
 const ok = (body: Record<string, unknown> = {}): AdminResult => ({ status: 200, body: { ok: true, ...body } });
 const refuse = (reason: "ticket" | "missing" | "size" | "hash"): AdminResult => ({ status: 422, body: { ok: false, reason } });
@@ -270,7 +271,7 @@ async function listAction(d: AdminDeps, given: HoermixManifest, replace: boolean
   return ok({ saved: save, sets: manifest.sets.length, placements, warnings: copy.warnings, catalog: !!prev });
 }
 
-type LockDoc = { owner: string; at: number };
+type LockDoc = { owner: string; at: number; done?: boolean };
 
 const BUSY = "Eine andere Veröffentlichung oder Löschung läuft gerade. Gleich noch einmal.";
 
@@ -285,64 +286,83 @@ async function locked(d: AdminDeps, fn: () => Promise<AdminResult>): Promise<Adm
   }
 }
 
-/** Takeovers of one dead lock tried at most (each one after the last died). */
-const TAKEOVERS = 8;
+/** The lock generations in the store, lowest first. */
+async function lockGens(store: Store) {
+  const gens: number[] = [];
+  for (const e of await store.list(HM_LOCK_PREFIX)) {
+    const n = e.dir ? null : lockGen(e.name);
+    if (n !== null) gens.push(n);
+  }
+  return gens.sort((x, y) => x - y);
+}
+
+function parseLock(raw: Uint8Array): Partial<LockDoc> | null {
+  try {
+    const v = JSON.parse(new TextDecoder().decode(raw)) as unknown;
+    return v && typeof v === "object" ? (v as Partial<LockDoc>) : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * The list lock (create-only record), held by a publish and by everything
- * that deletes a check or a file. A lock older than LOCK_MS (or not readable)
- * is left from a request that died (the route ends every request after 60 s)
- * and is taken over. Nothing deletes a lock it has not read as dead: of
- * several requests that find the same dead lock, only the one that creates
- * its takeover mark (create-only, named by the lock's bytes and a running
- * number) removes it. A mark as old as a dead lock is from a takeover that
- * died before it finished: the next number is tried, so a takeover that
- * failed halfway blocks for LOCK_MS only.
+ * The list lock, held by a publish and by everything that deletes a check or
+ * a file. One generation per holder, "hoermix/lk/<n>.json" (create-only): a
+ * request reads the highest generation and creates the next one only when
+ * that one is released ("done"), left from a request that died (older than
+ * LOCK_MS; the route ends every request after 60 s) or not readable. Of all
+ * requests that read the same generation, only the one that creates the next
+ * holds the lock. A released generation stays (marked done), so the numbers
+ * only grow and none is ever created twice; a later holder deletes
+ * generations below its own an hour on, when no request still acts on them.
+ * Nothing deletes a lock another request may hold, and a request that died
+ * blocks the next for LOCK_MS only, however often it happens.
  */
 async function listLock(d: AdminDeps): Promise<{ release: () => Promise<void> } | null> {
   const now = d.now ?? Date.now;
   const owner = randomBytes(12).toString("hex");
-  const take = () => putJSON(d.store, HM_LIST_LOCK, { owner, at: now() } satisfies LockDoc, { ifAbsent: true });
-  let got = await take();
-  if (!got) {
-    const raw = await d.store.get(HM_LIST_LOCK);
-    if (!raw) {
-      // Released meanwhile.
-      got = await take();
-    } else {
-      let cur: Partial<LockDoc> | null = null;
-      try {
-        cur = JSON.parse(new TextDecoder().decode(raw)) as Partial<LockDoc> | null;
-      } catch {
-        cur = null;
-      }
-      if (typeof cur?.at !== "number" || now() - cur.at > LOCK_MS) {
-        const id = createHash("sha256").update(raw).digest("hex").slice(0, 32);
-        for (let n = 0; n < TAKEOVERS; n++) {
-          const mark = `${HM_LOCK_TAKEN_PREFIX}/${id}-${n}.json`;
-          if (await putJSON(d.store, mark, { at: now() }, { ifAbsent: true })) {
-            await d.store.del([HM_LIST_LOCK]);
-            got = await take();
-            break;
-          }
-          // Another request is taking it over right now: leave it to that one.
-          const m = await getJSON<{ at?: unknown }>(d.store, mark);
-          if (typeof m?.at === "number" && now() - m.at <= LOCK_MS) break;
-        }
-      }
+  for (let tries = 0; tries < 3; tries++) {
+    const gens = await lockGens(d.store);
+    const top = gens.length ? gens[gens.length - 1] : -1;
+    if (top >= 0) {
+      const raw = await d.store.get(lockKey(top));
+      // Deleted meanwhile (only an old one is, by the holder of a newer one): look again.
+      if (!raw) continue;
+      const cur = parseLock(raw);
+      if (cur && !cur.done && typeof cur.at === "number" && now() - cur.at <= LOCK_MS) return null;
     }
+    const gen = top + 1;
+    const doc: LockDoc = { owner, at: now() };
+    if (!(await putJSON(d.store, lockKey(gen), doc, { ifAbsent: true }))) return null;
+    await dropOldLocks(d.store, gens, doc.at).catch(() => undefined);
+    return {
+      async release() {
+        // Only its own generation, which no one else writes.
+        await putJSON(d.store, lockKey(gen), { ...doc, done: true } satisfies LockDoc).catch(() => undefined);
+      },
+    };
   }
-  if (!got) return null;
-  return {
-    async release() {
-      // Only its own lock (a taken-over one belongs to someone else now).
-      const cur = await getJSON<LockDoc>(d.store, HM_LIST_LOCK).catch(() => null);
-      if (cur?.owner === owner) await d.store.del([HM_LIST_LOCK]).catch(() => undefined);
-    },
-  };
+  return null;
 }
 
-/** Expired ticket records and check markers, old lock takeover marks, and staging objects without a live ticket. */
+/**
+ * Deletes lock generations (all below the caller's own) created more than
+ * OLD_LOCK_MS ago. Generations are created in order (each by a request that
+ * read the one before), so below an old one all are old, readable or not.
+ */
+async function dropOldLocks(store: Store, below: number[], at: number) {
+  let upto = -1;
+  for (const n of below.slice(0, 50)) {
+    const cur = await getJSON<Partial<LockDoc>>(store, lockKey(n));
+    if (typeof cur?.at !== "number") continue;
+    if (at - cur.at > OLD_LOCK_MS) upto = n;
+    else break;
+  }
+  const old = below.filter((n) => n <= upto);
+  if (old.length) await store.del(old.map(lockKey));
+}
+
+/** Expired ticket records and check markers, and staging objects without a live ticket. */
 async function sweep(d: AdminDeps, at: number) {
   const live = new Set<string>();
   const dead: string[] = [];
@@ -358,14 +378,6 @@ async function sweep(d: AdminDeps, at: number) {
     if (e.dir) continue;
     const t = e.name.endsWith(".json") ? parseTicketId(e.name.slice(0, -5)) : null;
     if (!t || t.exp < at) dead.push(`${HM_USED_PREFIX}/${e.name}`);
-  }
-  // Takeover marks of dead list locks (rare): after an hour no request still
-  // acts on a lock it read back then.
-  for (const e of await d.store.list(HM_LOCK_TAKEN_PREFIX)) {
-    if (e.dir) continue;
-    const key = `${HM_LOCK_TAKEN_PREFIX}/${e.name}`;
-    const m = await getJSON<{ at?: unknown }>(d.store, key);
-    if (typeof m?.at !== "number" || at - m.at > MARK_MS) dead.push(key);
   }
   if (dead.length) await d.store.del(dead);
   const stale = (await d.audio.listStaged()).filter((s) => !live.has(s.tid) && at - s.at > STALE_MS).map((s) => s.tid);

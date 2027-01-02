@@ -15,13 +15,14 @@ import { getJSON, MemoryStore, putJSON } from "../src/lib/mixing/store.ts";
 import { allEntries, entrySig, findFile, liveShares, setShared, shareDocs, syncCatalog } from "../src/lib/mixing/catalog.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
 import {
-  HM_LIST_LOCK,
-  HM_LOCK_TAKEN_PREFIX,
+  HM_LOCK_PREFIX,
   HM_MANIFEST_KEY,
   HM_MAX_BYTES,
   importHoermix,
   isHoermixSrc,
   LIST_INVALID,
+  lockGen,
+  lockKey,
   okKey,
   parseManifest,
   parseOkName,
@@ -34,7 +35,7 @@ import {
   verifiedFrom,
 } from "../src/lib/mixing/hoermix.ts";
 import { assertPrivate, DirAudioStore, HoermixSource, rangeMatches, stagePath } from "../src/lib/mixing/audio-store.ts";
-import { CHECK_MS, hoermixAdmin, LOCK_MS, MARK_MS, STALE_MS, TICKET_MS } from "../src/lib/mixing/hoermix-admin.ts";
+import { CHECK_MS, hoermixAdmin, LOCK_MS, OLD_LOCK_MS, STALE_MS, TICKET_MS } from "../src/lib/mixing/hoermix-admin.ts";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
 const OPTS = { folder: PLACEHOLDER_PRODUCTION, archiveDate: "29.12" };
@@ -174,6 +175,7 @@ function adminOf(audio = new FakeAudio(), store = new MemoryStore()) {
     store,
     audio,
     call: (body) => hoermixAdmin(body, deps),
+    now: () => clock,
     tick: (ms) => {
       clock += ms;
     },
@@ -816,7 +818,7 @@ test("admin: publishing changes only the sets given; a broken stored list takes 
   assert.equal(r6.status, 200);
   assert.deepEqual(await saved(), ["01|"]);
   assert.equal((await a.call({ action: "status" })).body.problem, null);
-  assert.equal(await a.store.get(HM_LIST_LOCK), null, "the list lock is released");
+  assert.deepEqual(await heldLocks(a.store), [], "the list lock is released");
 });
 
 test("admin: of checks of one ticket at the same time exactly one runs; nothing else touches its staging object meanwhile", async () => {
@@ -886,20 +888,34 @@ test("admin: publish saves only files the server has checked and that are in the
   assert.equal((await readManifest(a.store)).sets.length, 1);
 });
 
-test("admin: one publish at a time; a lock left by a dead request is taken over", async () => {
+/** The lock generations in the store, lowest first. */
+async function lockGens(store) {
+  return (await store.list(HM_LOCK_PREFIX)).map((e) => lockGen(e.name)).sort((x, y) => x - y);
+}
+
+/** Lock generations not marked done (held, or left by a request that died). */
+async function heldLocks(store) {
+  const out = [];
+  for (const n of await lockGens(store)) if (!(await getJSON(store, lockKey(n)))?.done) out.push(n);
+  return out;
+}
+
+test("admin: one publish at a time; a lock left by a dead request blocks for LOCK_MS only", async () => {
   const a = adminOf();
   const m = sample();
   await checkedAll(a, m.sets);
   // Held by another publish right now.
-  await putJSON(a.store, HM_LIST_LOCK, { owner: "other", at: AT });
+  await putJSON(a.store, lockKey(0), { owner: "other", at: AT });
   const busy = await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
   assert.equal(busy.status, 409);
   assert.match(busy.body.error, /läuft gerade/);
   assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
-  // Left behind: taken over after LOCK_MS, and released.
+  // Left behind: after LOCK_MS the next generation is taken, and released.
   a.tick(LOCK_MS + 1);
   assert.equal((await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } })).status, 200);
-  assert.equal(await a.store.get(HM_LIST_LOCK), null);
+  assert.deepEqual(await lockGens(a.store), [0, 1]);
+  assert.equal((await getJSON(a.store, lockKey(0))).owner, "other", "the dead lock is left as it is");
+  assert.deepEqual(await heldLocks(a.store), [0]);
   // Several at the same time: each either lands in the list or is told to try again; none is lost.
   const results = await Promise.all([1, 2, 3].map((i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } })));
   const list = (await readManifest(a.store)).sets.map((s) => `${s.code}|${s.take ?? ""}`);
@@ -910,90 +926,139 @@ test("admin: one publish at a time; a lock left by a dead request is taken over"
   }
   assert.ok(results.some((r) => r.status === 200));
   assert.ok(list.includes("01|"), "the earlier set stays");
-  assert.equal(await a.store.get(HM_LIST_LOCK), null);
+  assert.deepEqual(await heldLocks(a.store), [0]);
 });
 
 /**
- * A store whose next read of a key can run something first, whose next read
- * of the list lock can answer with old bytes, and whose next delete of the
- * list lock can fail.
+ * A store whose next read or create of a key can run something first, whose
+ * next listing of the locks can be an old one, and whose lock releases can fail.
  */
 class LockStore extends MemoryStore {
   beforeGet = new Map();
-  lagged = null;
-  failLockDel = false;
+  beforePut = new Map();
+  lockList = null;
+  failRelease = false;
+  async hook(map, key) {
+    const fn = map.get(key);
+    if (fn) {
+      map.delete(key);
+      await fn();
+    }
+  }
   async get(key) {
-    const hook = this.beforeGet.get(key);
-    if (hook) {
-      this.beforeGet.delete(key);
-      await hook();
-    }
-    if (key === HM_LIST_LOCK && this.lagged) {
-      const old = this.lagged;
-      this.lagged = null;
-      return old;
-    }
+    await this.hook(this.beforeGet, key);
     return super.get(key);
   }
-  async del(keys) {
-    if (this.failLockDel && keys.includes(HM_LIST_LOCK)) {
-      this.failLockDel = false;
-      throw Error("store unavailable");
+  async put(key, data, opts) {
+    await this.hook(this.beforePut, key);
+    if (this.failRelease && !opts?.ifAbsent && key.startsWith(HM_LOCK_PREFIX + "/")) throw Error("store unavailable");
+    return super.put(key, data, opts);
+  }
+  async list(prefix, opts) {
+    if (prefix === HM_LOCK_PREFIX && this.lockList) {
+      const old = this.lockList;
+      this.lockList = null;
+      return old.map((n) => ({ name: `${n}.json`, dir: false }));
     }
-    return super.del(keys);
+    return super.list(prefix, opts);
   }
 }
 
-test("admin: a dead list lock is taken over once; a lock taken meanwhile is never deleted", async () => {
+test("admin: a request that saw an old state of the lock never holds it beside another", async () => {
   const store = new LockStore();
   const a = adminOf(new FakeAudio(), store);
   const m = sample();
   await checkedAll(a, m.sets);
   const publish = (i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } });
-  await putJSON(store, HM_LIST_LOCK, { owner: "dead", at: AT });
+  await putJSON(store, lockKey(0), { owner: "dead", at: AT });
   a.tick(LOCK_MS + 1);
-  const dead = await store.get(HM_LIST_LOCK);
-  assert.equal((await publish(0)).status, 200, "taken over");
-  // Another publish holds the lock now; a request that read the dead lock
-  // before acts only now: it must leave the live lock alone.
-  await putJSON(store, HM_LIST_LOCK, { owner: "live", at: AT + LOCK_MS + 1 });
-  store.lagged = dead;
-  const late = await publish(1);
+  const live = { owner: "live", at: a.now() };
+  await putJSON(store, lockKey(1), live);
+  // It still lists only the dead generation: the next one is taken, so 409.
+  store.lockList = [0];
+  const late = await publish(0);
   assert.equal(late.status, 409);
   assert.match(late.body.error, /läuft gerade/);
-  assert.equal((await getJSON(store, HM_LIST_LOCK))?.owner, "live");
-  // Released between the failed take and the read: simply taken.
-  store.beforeGet.set(HM_LIST_LOCK, () => store.del([HM_LIST_LOCK]));
-  assert.equal((await publish(1)).status, 200);
-  assert.equal(await store.get(HM_LIST_LOCK), null, "and released");
-  assert.deepEqual((await readManifest(store)).sets.map((s) => s.code).sort(), ["01", "03"]);
-  // Takeover marks are swept after an hour.
-  assert.equal((await store.list(HM_LOCK_TAKEN_PREFIX)).length, 1);
-  a.tick(MARK_MS + 1);
-  await a.call({ action: "ticket", sha256: sha("z"), size: 10 });
-  assert.equal((await store.list(HM_LOCK_TAKEN_PREFIX)).length, 0);
+  assert.deepEqual(await getJSON(store, lockKey(1)), live, "the live lock is untouched");
+  assert.equal(await store.get(HM_MANIFEST_KEY), null);
+  // It read the dead generation; before it creates the next, that one is
+  // taken, used and released, and another request holds the one after: 409.
+  await putJSON(store, lockKey(1), { ...live, done: true });
+  a.tick(OLD_LOCK_MS);
+  store.beforePut.set(lockKey(2), async () => {
+    assert.equal((await publish(1)).status, 200);
+    await putJSON(store, lockKey(3), { owner: "live2", at: a.now() });
+  });
+  store.lockList = [1];
+  assert.equal((await publish(0)).status, 409);
+  assert.deepEqual(await heldLocks(store), [3], "only the other holder");
+  assert.deepEqual((await readManifest(store)).sets.map((s) => s.code), ["03"]);
 });
 
-test("admin: a takeover that fails halfway blocks publishing for LOCK_MS only", async () => {
+test("admin: a lock generation deleted between listing and reading is looked up again; an unreadable one is free", async () => {
+  const store = new LockStore();
+  const a = adminOf(new FakeAudio(), store);
+  const m = sample();
+  await checkedAll(a, m.sets);
+  const publish = (i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } });
+  await putJSON(store, lockKey(4), { owner: "old", at: AT, done: true });
+  // A newer holder deletes it (old) right before it is read, and still holds its own.
+  store.beforeGet.set(lockKey(4), async () => {
+    await putJSON(store, lockKey(5), { owner: "newer", at: a.now() });
+    await store.del([lockKey(4)]);
+  });
+  assert.equal((await publish(0)).status, 409);
+  assert.deepEqual(await heldLocks(store), [5]);
+  // Released: the next one is taken.
+  await putJSON(store, lockKey(5), { owner: "newer", at: a.now(), done: true });
+  assert.equal((await publish(0)).status, 200);
+  assert.deepEqual(await lockGens(store), [5, 6]);
+  // Not readable (never written by this code): counts as free, not as a lock forever.
+  await store.put(lockKey(7), "{");
+  assert.equal((await publish(1)).status, 200);
+  assert.deepEqual(await lockGens(store), [5, 6, 7, 8]);
+  assert.deepEqual(await heldLocks(store), [7]);
+});
+
+test("admin: lock generations below the holder's own go an hour on", async () => {
+  const store = new LockStore();
+  const a = adminOf(new FakeAudio(), store);
+  const m = sample();
+  await checkedAll(a, m.sets);
+  const publish = (i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } });
+  await store.put(lockKey(0), "not json");
+  await putJSON(store, lockKey(1), { owner: "x", at: AT, done: true });
+  assert.equal((await publish(0)).status, 200);
+  assert.deepEqual(await lockGens(store), [0, 1, 2], "nothing old yet");
+  a.tick(OLD_LOCK_MS + 1);
+  await putJSON(store, lockKey(3), { owner: "y", at: a.now(), done: true });
+  assert.equal((await publish(1)).status, 200);
+  // 0 (unreadable, created before 1), 1 and 2 are over an hour old; 3 is not.
+  assert.deepEqual(await lockGens(store), [3, 4]);
+  assert.deepEqual(await heldLocks(store), []);
+});
+
+test("admin: requests that die holding the lock block the next for LOCK_MS each, however often", async () => {
   const store = new LockStore();
   const a = adminOf(new FakeAudio(), store);
   const m = sample();
   await checkedAll(a, m.sets);
   const publish = () => a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
-  await putJSON(store, HM_LIST_LOCK, { owner: "dead", at: AT });
-  a.tick(LOCK_MS + 1);
-  // The mark is made, then the store fails before the dead lock is gone.
-  store.failLockDel = true;
-  await assert.rejects(publish(), /store unavailable/);
-  assert.equal((await getJSON(store, HM_LIST_LOCK))?.owner, "dead");
-  // Right after: that takeover might still be running.
-  assert.equal((await publish()).status, 409);
-  // Later: taken over under the next mark, without a new ticket or sweep.
-  a.tick(LOCK_MS + 1);
-  const r = await publish();
-  assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.equal(await store.get(HM_LIST_LOCK), null);
-  assert.equal((await readManifest(store)).sets.length, 1);
+  // A release that never comes (the request died after its work).
+  store.failRelease = true;
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await publish()).status, 200, `round ${i}`);
+    assert.equal((await publish()).status, 409, `round ${i}: still held`);
+    a.tick(LOCK_MS + 1);
+  }
+  store.failRelease = false;
+  assert.equal((await publish()).status, 200);
+  assert.equal((await lockGens(store)).length, 13);
+  assert.equal((await heldLocks(store)).length, 12);
+  a.tick(OLD_LOCK_MS + 1);
+  assert.equal((await publish()).status, 200);
+  assert.deepEqual(await lockGens(store), [13], "the dead ones go an hour on");
+  assert.deepEqual(await heldLocks(store), []);
 });
 
 test("admin: no check or file is deleted while a publish runs", async () => {
@@ -1015,7 +1080,8 @@ test("admin: no check or file is deleted while a publish runs", async () => {
   assert.ok(a.audio.files.has(v.sha256), "the file stays");
   assert.equal((await readVerified(store)).get(v.sha256)?.size, v.size, "and its check");
   // A void check is not deleted meanwhile either (the ticket waits: 409).
-  await putJSON(store, HM_LIST_LOCK, { owner: "live", at: AT });
+  const gen = (await lockGens(store)).at(-1) + 1;
+  await putJSON(store, lockKey(gen), { owner: "live", at: AT });
   a.audio.files.delete(v.sha256);
   const t = await a.call({ action: "ticket", sha256: v.sha256, size: v.size });
   assert.equal(t.status, 409);
@@ -1023,7 +1089,7 @@ test("admin: no check or file is deleted while a publish runs", async () => {
   assert.equal((await a.call({ action: "verify", sha256: v.sha256, size: v.size })).status, 409);
   assert.equal((await remove()).status, 409);
   // Once the publish is done: removed.
-  await store.del([HM_LIST_LOCK]);
+  await putJSON(store, lockKey(gen), { owner: "live", at: AT, done: true });
   assert.equal((await remove()).status, 200);
   assert.equal((await readVerified(store)).get(v.sha256), undefined);
 });

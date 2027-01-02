@@ -537,14 +537,18 @@ Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin sessio
    replaced, every other stored set stays (`--replace`: the given sets become the whole
    list). The server saves it only when every given file has its check and is in its
    place with that size (else 409, nothing saved; the tool refuses before that already).
-   One publish at a time: it holds the list lock `hoermix/list-lock.json` (create-only)
-   while it checks the files and reads, merges and writes the list. Everything that
-   deletes a check or a file (`remove`, a void check at `ticket` or `verify`) holds the
-   same lock, so nothing a publish relies on goes meanwhile. A second request meanwhile
-   gets 409 and tries again. A lock older than 2 min (requests end after 60 s) is from
-   a request that died and is taken over by exactly one request (create-only takeover
-   mark `hoermix/lt/<lock hash>-<n>.json`); a takeover that itself died halfway blocks
-   for 2 min only, then the next mark is tried. Marks are swept after an hour.
+   One publish at a time: it holds the list lock while it checks the files and reads,
+   merges and writes the list. Everything that deletes a check or a file (`remove`, a
+   void check at `ticket` or `verify`) holds the same lock, so nothing a publish relies
+   on goes meanwhile. A second request meanwhile gets 409 and tries again.
+   The lock has one generation per holder, `hoermix/lk/<n>.json` (create-only). A
+   request reads the highest one and creates the next only when that one is marked
+   done, older than 2 min (left by a request that died; requests end after 60 s) or
+   not readable; of all requests that read the same one, only the one that creates the
+   next holds the lock. The holder marks its own generation done; it stays, so the
+   numbers only grow and none is created twice. Nothing deletes a lock another request
+   may hold: a later holder deletes generations below its own an hour on. A request
+   that died blocks the next for 2 min only, however often it happens.
    Then the catalog is read in again. Only verified files are imported.
 
 A stored list that is not valid (broken JSON or a field) stops the sync before
