@@ -438,6 +438,19 @@ await check("song order: admin only; checked, saved and cleared; same versions, 
   const s = await tool("order", "--order", ORDER);
   assert.equal(s.code, 0, s.out);
   assert.match(s.out, /order: 200 saved=true/);
+  // Unclear actions are refused before anything changes: a check never
+  // stores or clears (the order is still there below).
+  for (const body of [{ check: true, clear: true }, { clear: true, songs: [] }, { check: "ja", songs: [] }, { clear: "ja" }]) {
+    const r = await admin.req(L, { method: "POST", body });
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.match((await r.json()).error, /Aktion ungültig/);
+  }
+  const mixed = await admin.req(L, {
+    method: "POST",
+    body: { check: true, songs: [{ nr: "01", title: "X", recordings: [{ day: "29.12", sources: ["prod:29.12:01", "hm:30.12:01"] }] }] },
+  });
+  assert.equal(mixed.status, 400);
+  assert.match((await mixed.json()).error, /Tag passt nicht zu hm:30\.12:01/);
   const g = await tool("order");
   assert.equal(g.code, 0, g.out);
   assert.match(g.out, /  01 · 29\.12\.: main/);

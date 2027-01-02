@@ -304,8 +304,29 @@ async function probeBucket(probe, sha) {
 }
 
 const SOURCE_KEY_RE = /^(main|prod|hm):[0-9A-Z.:+/]{1,20}$/;
-// A recording's day and its take or part ("29.12. · Teil B (Schluss)"): never a title.
-const REC_LABEL_RE = /^(?:\d{2}\.\d{2}\.(?: · (?:Take|Teil|Schnitt|Schluss)[A-Za-z0-9 +/()-]{0,36})?|ohne Datum)$/;
+const SOURCE_KEY = String.raw`(?:main|prod|hm):[0-9A-Z.:+/]{1,20}`;
+// The words a take or part may be shown with ("Teil B (Schluss)", "Take A
+// und B im Vergleich"): anything else could be a title and is not printed.
+const PART_WORDS = new Set(["Take", "Teil", "Schnitt", "Schluss", "Anfang", "Ende", "und", "aus", "im", "Vergleich", "+"]);
+const partShown = (part) =>
+  part.length <= 40 && part.split(" ").every((w) => PART_WORDS.has(w.replace(/^\(|\)$/g, "")) || /^\(?[A-Z0-9]{1,3}\)?$/.test(w));
+/** A recording's day and its take or part ("29.12. · Teil B (Schluss)"), or null: never a title. */
+export function recLabelShown(label) {
+  if (typeof label !== "string" || !label) return null;
+  if (label === "ohne Datum") return label;
+  // "29.12.", "29.12. · Take A", or only the part when the day is not known.
+  const m = /^(?:(\d{2}\.\d{2}\.)(?: · (.+))?|(.+))$/.exec(label);
+  const day = m[1];
+  const part = m[2] ?? m[3];
+  if (part === undefined) return label;
+  return partShown(part) ? label : [day, "(part)"].filter(Boolean).join(" · ");
+}
+// The order's refusals as the server words them (numbers and source keys
+// only); any other text is not printed.
+const ORDER_ERROR_RE = new RegExp(
+  String.raw`^(?:Ungültige Anfrage\.|Speichern gerade nicht möglich\.|Liedordnung gerade nicht lesbar\.|Liedordnung: (?:Aktion ungültig|songs fehlt|1–\d{1,2} Lieder|(?:Lied \d{1,2}(?:, Aufnahme \d{1,2})?: )(?:ungültig|Nummer ungültig oder doppelt|Titel ungültig|1–\d{1,2} (?:Aufnahmen|Quellen)|Tag ungültig|Teil ungültig|Quelle ungültig|Quelle ${SOURCE_KEY} doppelt|Tag fehlt für ${SOURCE_KEY}|Tag passt nicht zu ${SOURCE_KEY})))$`,
+);
+export const orderErrorShown = (e) => (typeof e !== "string" ? "" : ORDER_ERROR_RE.test(e) ? e : "(text not shown)");
 
 /**
  * Where the stored takes go under a song order: per song its number, per
@@ -323,7 +344,7 @@ export function orderLines(report) {
   for (const s of Array.isArray(report.songs) ? report.songs : []) {
     const nr = typeof s?.nr === "string" && /^\d{2}$/.test(s.nr) ? s.nr : "??";
     for (const [i, r] of (Array.isArray(s?.recordings) ? s.recordings : []).entries()) {
-      const label = typeof r?.label === "string" && REC_LABEL_RE.test(r.label) ? r.label : `recording ${i + 1}`;
+      const label = recLabelShown(r?.label) ?? `recording ${i + 1}`;
       out.push(`  ${nr} · ${label}: ${takes(r?.takes)}`);
     }
   }
@@ -397,7 +418,7 @@ async function main() {
         r = await session.req("/api/mixing/admin/lieder", { method: "POST", body: { songs: doc?.songs, ...(a.check ? { check: true } : {}) } });
       }
       const d = await r.json().catch(() => ({}));
-      log(`order: ${r.status} saved=${d.saved === true}${typeof d.error === "string" ? " " + d.error : ""}`);
+      log(`order: ${r.status} saved=${d.saved === true}${typeof d.error === "string" ? " " + orderErrorShown(d.error) : ""}`);
       for (const line of orderLines(d.report)) log(line);
       if (r.status !== 200) process.exitCode = 1;
       return;

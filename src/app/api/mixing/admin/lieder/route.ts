@@ -31,16 +31,23 @@ export async function POST(req: Request) {
   const { ctx } = g;
   const body = await readBody(req, 32 * 1024);
   if (!body) return fail(400, "Ungültige Anfrage.");
+  // Exactly one action, decided before anything is read or changed: a check
+  // never stores or clears, and only a plain { clear: true } clears.
+  const flag = (v: unknown) => v === undefined || typeof v === "boolean";
+  if (!flag(body.check) || !flag(body.clear)) return fail(400, "Liedordnung: Aktion ungültig");
+  const clear = body.clear === true;
+  const check = body.check === true;
+  if (clear && (check || body.songs !== undefined)) return fail(400, "Liedordnung: Aktion ungültig");
   try {
     const catalog = await loadCatalog(ctx.store, 0);
-    if (body.clear === true) {
+    if (clear) {
       await saveOrder(ctx.store, null);
       return json({ ok: true, saved: true, order: null, report: orderReport(catalog, null) });
     }
     const parsed = parseOrder(body);
     if ("error" in parsed) return fail(400, `Liedordnung: ${parsed.error}`);
     const report = orderReport(catalog, parsed.order);
-    if (body.check === true) return json({ ok: true, saved: false, order: parsed.order, report });
+    if (check) return json({ ok: true, saved: false, order: parsed.order, report });
     await saveOrder(ctx.store, parsed.order);
     return json({ ok: true, saved: true, order: parsed.order, report });
   } catch {

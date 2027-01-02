@@ -604,7 +604,13 @@ The order only changes what the view shows. The stored catalog, entry ids, share
 ratings and notes are not touched, nothing is moved or migrated: notes stay per stored
 song (`fb/<songId>/…`), every take of the view names the stored song it belongs to,
 and the feedback of a song of the order is read from all of its stored songs
-(`GET /api/mixing/feedback?song=<id>,<id>`, at most 16). With an order the list shows
+(`GET /api/mixing/feedback?song=<id>,<id>`, at most 16 per request: the page asks in
+groups; the server reads at most 4 logs at a time, for a band member only those with a
+version shared right now). A panel shows only the notes of its own versions, also to
+the admin (a stored song's log may hold notes on a take shown under another song).
+A production group or Hörmix source belongs to the recording of its own day: a
+recording without a day, or of another day, refuses it; days must be real calendar
+days. With an order the list shows
 the ordered songs by number, under each its recordings by day (earlier versions, then
 the production mix, then the Hörmixe, the newest last). A newest Hörmix marks the
 other versions of **its recording** as earlier ones, not those of another day. A take
@@ -616,9 +622,13 @@ with them, under the order's title. The export names song and recording the same
 
 `node tools/mixing-hoermix/hoermix.mjs order` shows where every take goes;
 `--order <file> --check` checks a list without saving it, `--order <file>` saves it
-(`POST /api/mixing/admin/lieder`, `{ songs }`; `{ clear: true }` removes it). The tool
-prints numbers, recording days and parts, counts and the sources no take has yet,
-never titles.
+(`POST /api/mixing/admin/lieder`, `{ songs }`; `{ check: true, songs }` only reports;
+`{ clear: true }` alone removes it; any other combination, or a `check`/`clear` that is
+not a boolean, is refused before anything is read or changed). The tool prints numbers,
+recording days, counts and the sources no take has yet, never titles: a take or part
+only when it is made of fixed words (Take, Teil, Schluss, … and short letters or
+numbers), else `(part)`, and the server's refusals only in their fixed wording. Without
+a stored order every stored take is reported as not yet in a song.
 
 ## Feedback and export
 

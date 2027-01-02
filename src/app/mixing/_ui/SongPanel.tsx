@@ -18,6 +18,8 @@ export type PlayerFocus = { songId: string; entryId: string; pos: number | null 
 const STEREO_CHECK_MS = 12_000;
 const CHECK_TIMEOUT_MS = 8_000;
 const STEREO_OFFLINE_MS = 90_000;
+/** Stored songs per feedback request (the server's limit). */
+const FEEDBACK_SONGS = 16;
 const OFFLINE_MSG = "Keine Verbindung – Wiedergabe angehalten.";
 const GONE_MSG = "Diese Fassung ist nicht mehr freigegeben.";
 const CHANGED_MSG = "Diese Fassung wurde geändert oder neu freigegeben – Wiedergabe angehalten.";
@@ -472,11 +474,18 @@ export default function SongPanel({
     const ticket = ++fbTicket.current;
     const asked = releaseRef.current;
     try {
-      const data = await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${songIds}`);
+      // The server takes at most 16 stored songs per request (a song of the
+      // song order may gather more): asked in groups, answers joined in order.
+      const ids = songIds.split(",");
+      const groups: string[][] = [];
+      for (let i = 0; i < ids.length; i += FEEDBACK_SONGS) groups.push(ids.slice(i, i + FEEDBACK_SONGS));
+      const parts = await Promise.all(
+        groups.map((g) => getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${g.join(",")}`)),
+      );
       if (ticket !== fbTicket.current) return;
-      setNotes(data.notes);
+      setNotes(parts.flatMap((p) => p.notes).sort((a, b) => b.at - a.at));
       setNotesFor(asked);
-      setRatings(data.ratings);
+      setRatings(Object.assign({}, ...parts.map((p) => p.ratings)));
       if (!keepError) setFbError(null);
     } catch (e) {
       if (ticket !== fbTicket.current) return;
@@ -494,8 +503,10 @@ export default function SongPanel({
   // tracks are there. The server filters the same way; this also holds until
   // it answers and when reading the notes again fails.
   const withStems = useMemo(() => new Set(all.filter((x) => x.entry.stems).map((x) => x.entry.id)), [all]);
+  // The admin too sees only the notes of this panel's versions: a stored
+  // song's log may hold notes on takes the song order shows under another song.
   const seenNotes = admin
-    ? notes
+    ? notes.filter((n) => releaseOf.has(n.entryId))
     : notes.filter((n) => releaseOf.has(n.entryId) && notesFor.get(n.entryId) === releaseOf.get(n.entryId) && (n.mode !== "stems" || withStems.has(n.entryId)));
 
   const rating = entry ? ratings[entry.id] : undefined;

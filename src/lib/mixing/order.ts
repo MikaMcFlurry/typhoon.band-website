@@ -42,15 +42,21 @@ function text(raw: unknown, max: number): string | null {
   return s && s.length <= max && TEXT_RE.test(s) ? s : null;
 }
 
+// Days per month; the year is not known, so 29.02 is a day.
+const MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
 /** "29.12" / "29.12." → "29.12" (a real day of a month), else null. */
-function dayOf(raw: unknown): string | null {
+export function dayOf(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const m = /^(\d{2})\.(\d{2})\.?$/.exec(raw.trim());
   if (!m) return null;
   const d = Number(m[1]);
   const mo = Number(m[2]);
-  return d >= 1 && d <= 31 && mo >= 1 && mo <= 12 ? `${m[1]}.${m[2]}` : null;
+  return mo >= 1 && mo <= 12 && d >= 1 && d <= MONTH_DAYS[mo - 1] ? `${m[1]}.${m[2]}` : null;
 }
+
+/** The day a production or Hörmix source names ("prod:29.12:04A" → "29.12"); null for the main folder. */
+const sourceDay = (key: string) => /^(?:prod|hm):(\d{2}\.\d{2}):/.exec(key)?.[1] ?? null;
 
 /** An order from the admin, checked field by field; or the first problem. */
 export function parseOrder(raw: unknown, now = Date.now()): { order: SongOrder } | { error: string } {
@@ -83,9 +89,14 @@ export function parseOrder(raw: unknown, now = Date.now()): { order: SongOrder }
       const sources: string[] = [];
       for (const src of rec.sources as unknown[]) {
         const key = typeof src === "string" ? src.trim().toUpperCase().replace(/^(MAIN|PROD|HM):/, (p) => p.toLowerCase()) : "";
-        if (!SOURCE_RE.test(key)) return { error: `${rw}: Quelle ungültig` };
+        const sd = sourceDay(key);
+        if (!SOURCE_RE.test(key) || (sd !== null && dayOf(sd) === null)) return { error: `${rw}: Quelle ungültig` };
         // One place per source: a recording is never shown under two songs.
         if (seen.has(key)) return { error: `${rw}: Quelle ${key} doppelt` };
+        // A production group or Hörmix is of one day: the recording's. Else
+        // a newer Hörmix of another day would mark this day's versions as earlier.
+        if (sd !== null && day === null) return { error: `${rw}: Tag fehlt für ${key}` };
+        if (sd !== null && sd !== day) return { error: `${rw}: Tag passt nicht zu ${key}` };
         seen.add(key);
         sources.push(key);
       }
@@ -242,7 +253,8 @@ export function orderReport(catalog: Catalog | null, order: SongOrder | null) {
           takes: s.takes.filter((t) => t.rec!.key === key).map(line),
         })),
       })),
-    unassigned: songs.filter((s) => s.unassigned).map((s) => ({ code: s.code, label: s.label, takes: s.takes.map(line) })),
+    // Without an order no stored take is in a song of the order yet.
+    unassigned: songs.filter((s) => s.unassigned || !order).map((s) => ({ code: s.code, label: s.label, takes: s.takes.map(line) })),
     // Sources of the order that no stored take has (yet).
     unused: order ? order.songs.flatMap((s) => s.recordings.flatMap((r) => r.sources)).filter((k) => !used.has(k)) : [],
   };

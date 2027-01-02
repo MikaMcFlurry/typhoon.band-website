@@ -14,6 +14,7 @@ import { catalogView } from "../src/lib/mixing/view.ts";
 import { importHoermix, parseManifest } from "../src/lib/mixing/hoermix.ts";
 import { acceptedRows, addNote, addStatus, cleanNoteInput, loadSongEvents } from "../src/lib/mixing/feedback.ts";
 import { arrange, loadOrder, ORDER_KEY, orderedSongId, orderReport, parseOrder, saveOrder, takeSources } from "../src/lib/mixing/order.ts";
+import { orderErrorShown, recLabelShown } from "../tools/mixing-hoermix/hoermix.mjs";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
 const AT = Date.UTC(2027, 0, 2, 10);
@@ -108,6 +109,67 @@ test("order: checked field by field", () => {
   assert.match(bad((r) => (r.songs[1].recordings[0].sources = ["main:../x"])), /Quelle ungültig/);
   assert.match(bad((r) => r.songs[1].recordings[0].sources.push("hm:30.12:03")), /Quelle hm:30\.12:03 doppelt/, "one place per source");
   assert.match(bad((r) => r.songs[1].recordings[0].sources.push("main:01")), /doppelt/);
+  // Real days only, and a production group or Hörmix under its own day.
+  assert.match(bad((r) => (r.songs[1].recordings[0].day = "31.02")), /Tag ungültig/);
+  assert.match(bad((r) => (r.songs[1].recordings[0].day = "31.04")), /Tag ungültig/);
+  assert.ok("order" in parseOrder({ songs: [{ nr: "01", title: "X", recordings: [{ day: "29.02", sources: ["main:01"] }] }] }), "29.02 is a day");
+  assert.match(bad((r) => (r.songs[1].recordings[0].sources = ["prod:29.12:01", "hm:30.12:01"])), /Tag passt nicht zu hm:30\.12:01/);
+  assert.match(bad((r) => (r.songs[1].recordings[0].sources = ["hm:99.99:01"])), /Quelle ungültig/);
+  assert.match(bad((r) => (r.songs[1].recordings[0].sources = ["prod:31.02:01"])), /Quelle ungültig/);
+  assert.match(bad((r) => (r.songs[1].recordings[0].day = null)), /Tag fehlt für prod:29\.12:01/);
+  assert.ok("order" in parseOrder({ songs: [{ nr: "01", title: "X", recordings: [{ day: null, sources: ["main:01"] }] }] }), "main folder sources need no day");
+});
+
+test("order tool: prints fixed part words and the server's fixed refusals only", () => {
+  assert.equal(recLabelShown("29.12."), "29.12.");
+  assert.equal(recLabelShown("ohne Datum"), "ohne Datum");
+  for (const ok of ["29.12. · Take A", "29.12. · Teil B (Schluss)", "29.12. · Take A und B im Vergleich", "29.12. · Schnitt aus Teil A + B", "30.12. · Take 1", "Take 2"])
+    assert.equal(recLabelShown(ok), ok);
+  assert.equal(recLabelShown("29.12. · Take Five"), "29.12. · (part)");
+  assert.equal(recLabelShown("29.12. · Teil Geheimtitel"), "29.12. · (part)");
+  assert.equal(recLabelShown("Geheimtitel"), "(part)");
+  assert.equal(recLabelShown(""), null);
+  assert.equal(recLabelShown(7), null);
+
+  // Every refusal of parseOrder passes as it is; any other text is not shown.
+  const refusals = [];
+  const mutations = [
+    (r) => (r.songs[1].nr = "02"),
+    (r) => (r.songs[1].title = "<b>"),
+    (r) => (r.songs[1].recordings = []),
+    (r) => (r.songs[1].recordings[0].day = "31.02"),
+    (r) => (r.songs[1].recordings[0].part = "https://x.y/?a=b"),
+    (r) => (r.songs[1].recordings[0].sources = []),
+    (r) => (r.songs[1].recordings[0].sources = ["drive:x"]),
+    (r) => r.songs[1].recordings[0].sources.push("hm:30.12:03"),
+    (r) => (r.songs[1].recordings[0].sources = ["hm:30.12:01"]),
+    (r) => (r.songs[1].recordings[0].day = null),
+    (r) => (r.songs[1] = 5),
+  ];
+  for (const m of mutations) {
+    const raw = structuredClone(ORDER);
+    m(raw);
+    const r = parseOrder(raw);
+    assert.ok("error" in r, m.toString());
+    refusals.push(`Liedordnung: ${r.error}`);
+  }
+  refusals.push(`Liedordnung: ${parseOrder(null).error}`, `Liedordnung: ${parseOrder({ songs: [] }).error}`, "Liedordnung: Aktion ungültig", "Ungültige Anfrage.");
+  for (const e of refusals) assert.equal(orderErrorShown(e), e, e);
+  assert.equal(orderErrorShown("Liedordnung: Geheimtitel ungültig"), "(text not shown)");
+  assert.equal(orderErrorShown("Lied 1: Titel Geheimtitel"), "(text not shown)");
+  assert.equal(orderErrorShown(undefined), "");
+});
+
+test("order report without an order: every stored take counts as not in a song", async () => {
+  const cat = await build();
+  const r = orderReport(cat, null);
+  assert.deepEqual(r.songs, []);
+  assert.equal(r.unassigned.length, cat.songs.length);
+  assert.equal(
+    r.unassigned.reduce((n, s) => n + s.takes.length, 0),
+    cat.songs.reduce((n, s) => n + s.takes.length, 0),
+  );
+  assert.deepEqual(r.unused, []);
 });
 
 test("order: stored, loaded, cleared; a broken stored order counts as none", async () => {
