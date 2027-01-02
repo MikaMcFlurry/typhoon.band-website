@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, NoteStatus } from "@/lib/mixing/types";
+import AdminHandoff from "./AdminHandoff";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
 const STATUSES: NoteStatus[] = ["offen", "akzeptiert", "abgelehnt", "erledigt"];
@@ -94,6 +95,8 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
         {/* eslint-enable @next/next/no-html-link-for-pages */}
         <p className="mx-hint mt-2">{counts.akzeptiert} akzeptiert · wird nirgendwohin gesendet.</p>
       </div>
+
+      <AdminHandoff catalog={catalog} notes={notes} />
 
       <h2 className="mx-h2 mt-8">Alle Notizen</h2>
       <div className="mx-row mt-3" role="group" aria-label="Filter">

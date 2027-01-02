@@ -1,5 +1,6 @@
 import { initAccess, startAttemptSafe } from "@/lib/mixing/access";
 import { safeEqual, sha256 } from "@/lib/mixing/crypto";
+import { DIR_ROOT_ID } from "@/lib/mixing/dirsource";
 import { clientIp, fail, json, readBody } from "@/lib/mixing/http";
 import { PLACEHOLDER_ROOT } from "@/lib/mixing/placeholder";
 import { mixContext } from "@/lib/mixing/runtime";
@@ -30,7 +31,7 @@ export async function POST(req: Request) {
 
   const body = await readBody(req, 4096);
   if (!body) return fail(400, "Ungültige Anfrage.");
-  let root = PLACEHOLDER_ROOT;
+  let root = ctx.source.kind === "dir" ? DIR_ROOT_ID : PLACEHOLDER_ROOT;
   if (ctx.source.kind === "drive") {
     if (typeof body.root !== "string" || !/^[\w-]{10,100}$/.test(body.root)) return fail(400, "Ordner fehlt.");
     root = body.root;

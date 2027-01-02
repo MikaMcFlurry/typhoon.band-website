@@ -5,13 +5,15 @@
 #   e2e  two sessions + anonymous client, then again after a server restart
 #   ui   headless browser (phone, iPad, desktop widths, A/B switching,
 #        multitrack player on the synthetic stems of tests/fixtures/mixing-stems)
-# Usage: bash tests/mixing-local-check.sh [e2e] [ui]      (default: both)
+#   handoff  change packages: HTTP run with the real pick-up script on a
+#        throw-away "_test" queue, then the admin panel in a headless browser
+# Usage: bash tests/mixing-local-check.sh [e2e] [ui] [handoff]   (default: all)
 # Env: MIXING_CHECK_DIR (work dir, default mktemp), MIXING_CHECK_PORT (3197),
 #      PW_DIR (dir for playwright-core, default $MIXING_CHECK_DIR/pw),
 #      PW_EXE (optional browser executable), PW_ENGINES ("chromium" or "chromium webkit").
 set -u
 cd "$(dirname "$0")/.." || exit 2
-STAGES="${*:-e2e ui}"
+STAGES="${*:-e2e ui handoff}"
 PORT="${MIXING_CHECK_PORT:-3197}"
 BASE="http://localhost:$PORT"
 WORK="${MIXING_CHECK_DIR:-$(mktemp -d)}"
@@ -71,14 +73,21 @@ if has e2e; then
   grep -iE "error|warn" "$WORK"/server-p*.log | head -20
 fi
 
+PW_DIR="${PW_DIR:-$WORK/pw}"
+need_pw() {
+  if [ ! -d "$PW_DIR/node_modules/playwright-core" ]; then
+    mkdir -p "$PW_DIR" && (cd "$PW_DIR" && npm init -y > /dev/null && npm install --no-audit --no-fund playwright-core@1 > /dev/null) || return 1
+  fi
+}
+need_browser() { # <engine>
+  [ -n "${PW_EXE:-}" ] || (cd "$PW_DIR" && npx --no-install playwright-core install "$1" > /dev/null)
+}
+
 if has ui; then
   step ui
-  PW_DIR="${PW_DIR:-$WORK/pw}"
-  if [ ! -d "$PW_DIR/node_modules/playwright-core" ]; then
-    mkdir -p "$PW_DIR" && (cd "$PW_DIR" && npm init -y > /dev/null && npm install --no-audit --no-fund playwright-core@1 > /dev/null) || exit 30
-  fi
+  need_pw || exit 30
   for engine in ${PW_ENGINES:-chromium}; do
-    if [ -z "${PW_EXE:-}" ]; then (cd "$PW_DIR" && npx --no-install playwright-core install "$engine" > /dev/null) || { echo "browser $engine not installable"; rc=31; continue; }; fi
+    need_browser "$engine" || { echo "browser $engine not installable"; rc=31; continue; }
     rm -rf "$WORK/ui-store"; mkdir -p "$WORK/ui-store"
     start_server "$WORK/ui-store" "ui-$engine" || exit 32
     setup
@@ -86,6 +95,20 @@ if has ui; then
     stop_server
   done
   echo "screenshots: $WORK/shots"
+fi
+
+if has handoff; then
+  step handoff
+  rm -rf "$WORK/hf-store" "$WORK/hf-queue"; mkdir -p "$WORK/hf-store" "$WORK/hf-queue/_test"
+  start_server "$WORK/hf-store" handoff || exit 40
+  MIXING_E2E_BASE=$BASE MIXING_E2E_TOKEN=$TOKEN MIXING_E2E_QUEUE=$WORK/hf-queue/_test node tests/mixing-handoff-e2e.mjs || rc=41
+  if need_pw && need_browser chromium; then
+    node tests/mixing-handoff-ui.mjs "$BASE" "$ADMIN_PW" "$WORK/shots" "$PW_DIR" || rc=42
+  else
+    echo "browser not available"; rc=43
+  fi
+  stop_server
+  grep -iE "error|warn" "$WORK/server-handoff.log" | head -20
 fi
 echo; echo "=== done rc=$rc"
 exit $rc

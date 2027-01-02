@@ -1,5 +1,6 @@
 import { housekeeping, readAccess, readSourceConfig } from "@/lib/mixing/access";
 import { liveShares, shareDocs, syncCatalog } from "@/lib/mixing/catalog";
+import { proofContext } from "@/lib/mixing/handoff";
 import { fail, json } from "@/lib/mixing/http";
 import { readProductionConfig } from "@/lib/mixing/production";
 import { guard } from "@/lib/mixing/runtime";
@@ -22,7 +23,9 @@ export async function POST(req: Request) {
       readProductionConfig(ctx.store),
     ]);
     if (!access || !source) return fail(503, "Nicht eingerichtet.");
-    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production);
+    // Mixes without master count only with their delivery receipt (handoff.ts).
+    const proof = production ? await proofContext(ctx.store, ctx.source, access.idKey) : null;
+    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production && { ...production, proof });
   } catch (error) {
     // Logs and the admin see only a fixed cause, never ids or file names.
     const cause = syncFailure(error);

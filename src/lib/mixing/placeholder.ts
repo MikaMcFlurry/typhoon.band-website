@@ -194,6 +194,25 @@ folder("ph-p3", "29.12 – 02 Unfertig (Platzhalter)", ["ph-p3-h", "ph-p3-i"]);
 mp3("ph-p3-h", "PH-02-Unfertig-V1-Hoerkopie.mp3", SEC, 0.5);
 txt("ph-p3-i", "V1-Info.txt", info("Produktionsmix V1"));
 
+// A second production folder for the handoff tests (handoff.ts): a mastered
+// V1 and, delivered as mixes without master, V2 of two variants and V3 of
+// one. A mix counts only once its delivery receipt is stored and the served
+// bytes match it. The song is called "TEST": the only name the test queue takes.
+export const PLACEHOLDER_PRODUCTION_PILOT = "ph-produktion-pilot";
+folder(PLACEHOLDER_PRODUCTION_PILOT, "Produktion Pilot (Platzhalter)", ["ph-q1"]);
+folder("ph-q1", "29.12 – 01 TEST (Pilot)", ["ph-q1-h", "ph-q1-m", "ph-q1-i", "ph-q1-h2", "ph-q1-x2", "ph-q1-oh2", "ph-q1-ox2", "ph-q1-i2", "ph-q1-h3", "ph-q1-x3", "ph-q1-i3"]);
+mp3("ph-q1-h", "Hörmix – Originalorgel – TEST V1.mp3", SEC, 0.5);
+wav("ph-q1-m", "Master – Originalorgel – TEST V1.wav");
+txt("ph-q1-i", "V1-Info.txt", info("Produktionsmix V1"));
+mp3("ph-q1-h2", "Hörmix – Originalorgel – TEST V2.mp3", SEC, 0.45);
+wav("ph-q1-x2", "Mix – Originalorgel – TEST V2.wav");
+mp3("ph-q1-oh2", "Hörmix – Ohne Orgel – TEST V2.mp3", SEC, 0.4);
+wav("ph-q1-ox2", "Mix – Ohne Orgel – TEST V2.wav");
+txt("ph-q1-i2", "V2-Info.txt", "TYPHOON | PLATZHALTER | V2\nTyp: Mix (kein Master)\nSynthetischer Sinuston für Tests.\n");
+mp3("ph-q1-h3", "Hörmix – Originalorgel – TEST V3.mp3", SEC, 0.42);
+wav("ph-q1-x3", "Mix – Originalorgel – TEST V3.wav");
+txt("ph-q1-i3", "V3-Info.txt", "TYPHOON | PLATZHALTER | V3\nTyp: Mix (kein Master)\nSynthetischer Sinuston für Tests.\n");
+
 const RATE = 16000;
 const wavCache = new Map<string, Uint8Array>();
 
