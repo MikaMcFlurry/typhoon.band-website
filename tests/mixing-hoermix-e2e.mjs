@@ -127,6 +127,46 @@ const PLAN2 = join(WORK, "hoermix-plan2.json");
   await writeFile(PLAN2, JSON.stringify(p));
 }
 
+// A new version to compare and a comparison of the same recording, published
+// after the song order: two passages, each several versions one after another.
+const NEW = silentMp3(1500, 0x0909);
+const CMP_A = silentMp3(1400, 0x0a0a); // about 36 s
+const CMP_B = silentMp3(1000, 0x0b0b);
+await writeFile(join(DIR, "Testlied-09.mp3"), NEW);
+await writeFile(join(DIR, "Testlied-Vergleich-Strophe.mp3"), CMP_A);
+await writeFile(join(DIR, "Testlied-Vergleich-Blaeser.mp3"), CMP_B);
+const PLAN3 = join(WORK, "hoermix-plan3.json");
+{
+  const p = JSON.parse(await (await import("node:fs/promises")).readFile(PLAN, "utf8"));
+  const base = { day: "29.12", code: "01", title: "Testlied", song: "testlied", join: null, take: null };
+  p.sets.push(
+    { ...base, key: "01-09", version: "09", newest: false, candidate: true, note: "neuer Raum", variants: [{ key: "raum", label: "mit Raum", file: "Testlied-09.mp3" }] },
+    {
+      ...base,
+      key: "01-vgl09",
+      kind: "vergleich",
+      version: "Vergleich-09",
+      newest: false,
+      note: "Reihenfolge: V1, 08b, 09, Assistenten",
+      variants: [
+        {
+          key: "strophe",
+          label: "ab 0:16 Strophe",
+          file: "Testlied-Vergleich-Strophe.mp3",
+          marks: [
+            { at: 0, label: "V1" },
+            { at: 9, label: "08b" },
+            { at: 18, label: "09" },
+            { at: 27, label: "Assistenten" },
+          ],
+        },
+        { key: "blaeser", label: "ab 1:27 Bläser", file: "Testlied-Vergleich-Blaeser.mp3", marks: [{ at: 0, label: "V1" }, { at: 13, label: "09" }] },
+      ],
+    },
+  );
+  await writeFile(PLAN3, JSON.stringify(p));
+}
+
 async function loginAs(c, role, password, name) {
   const res = await c.req("/api/mixing/session", { method: "POST", body: { role, password, name } });
   assert.equal(res.status, 200, `${role} login`);
@@ -510,6 +550,56 @@ await check("song order: admin only; checked, saved and cleared; same versions, 
   const bad = await tool("order", "--order", join(WORK, "Geheimordner", "lieder.json"));
   assert.equal(bad.code, 1);
   assert.match(bad.out, /hoermix: order file unreadable or not valid JSON/);
+});
+
+await check("a new version to compare and a comparison: after the current Hörmix, with jump marks; shares and notes as they were", async () => {
+  const only = ["--only", "01-09,01-vgl09"];
+  const u = await tool("upload", "--plan", PLAN3, ...only);
+  assert.equal(u.code, 0, u.out);
+  assert.match(u.out, / 3\/3 S3\/V2 +\d+ B +verified\b/);
+  const p = await tool("publish", "--plan", PLAN3, ...only);
+  assert.equal(p.code, 0, p.out);
+  assert.match(p.out, /publish: 200 saved=true sets=3/);
+  const cat = await catalogOf(admin);
+  const s01 = cat.songs[0];
+  assert.deepEqual(
+    s01.takes.map((t) => t.kind ?? "main"),
+    ["main", "production", "hoermix", "hoermix", "hoermix"],
+  );
+  const [cur, neu, vgl] = s01.takes.filter((t) => t.kind === "hoermix");
+  assert.ok(cur.entries.some((e) => e.id === big.id && e.newest === true), "the current Hörmix stays the current one");
+  assert.ok(neu.entries.length === 1 && neu.entries.every((e) => e.candidate === true && !e.newest && !e.superseded));
+  assert.deepEqual(
+    vgl.entries.map((e) => [e.kind, e.code, e.marks.map((m) => m.at).join("/")]),
+    [
+      ["comparison", "ab 0:16 Strophe", "0/9/18/27"],
+      ["comparison", "ab 1:27 Bläser", "0/13"],
+    ],
+  );
+  const cmp = vgl.entries[0];
+  assert.equal(cmp.mix, "MP3 · gleich laut · nicht gemastert");
+  assert.equal(cmp.main.sha256, sha(CMP_A));
+  assert.equal(cmp.superseded, undefined);
+  // The band: still exactly the shared one.
+  const bcat = await catalogOf(band);
+  assert.deepEqual(hoermixOf(bcat).map((x) => x.entry.id), [big.id]);
+  assert.ok(!entriesOf(bcat).some((x) => x.entry.id === cmp.id || x.entry.id === neu.entries[0].id));
+  assert.equal((await band.req(`/api/mixing/audio/${cmp.main.id}`, { headers: { range: "bytes=0-1" } })).status, 404);
+  // A note on the comparison; accepted, the export says which version was playing.
+  const r = await admin.req("/api/mixing/feedback", { method: "POST", body: { entryId: cmp.id, kind: "note", text: "Raum zu groß", pos: 19.5 } });
+  assert.equal(r.status, 201, await r.clone().text());
+  const nid = (await r.json()).id;
+  const st = await admin.req("/api/mixing/admin/notes", { method: "POST", body: { songId, noteId: nid, status: "akzeptiert" } });
+  assert.equal(st.status, 200, await st.clone().text());
+  const csv = await (await admin.req("/api/mixing/admin/export?format=csv")).text();
+  assert.match(csv, /"0:19 · 09"/);
+  // The old note is still on the current Hörmix.
+  const fb = await (await admin.req(`/api/mixing/feedback?song=${songId}`)).json();
+  assert.ok(fb.notes.some((x) => x.id === noteId && x.entryId === big.id));
+  // Download, seek and anonymous access for the new files too.
+  const c = await tool("check", "--plan", PLAN3, ...only);
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /check: 3 ok, 0 failed, 0 planned file\(s\) not in the catalog/);
 });
 
 await check("tool errors name no path or file: missing file, bad plan, wrong key", async () => {

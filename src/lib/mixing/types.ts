@@ -85,7 +85,14 @@ export type CatEntry = {
   stems?: CatStems | null;
   /** Hörmix: the newest listening version of its recording. */
   newest?: boolean;
+  /** Hörmix: a new version to compare with the newest, not (yet) the current one. */
+  candidate?: boolean;
+  /** Hörmix comparison: where each version starts in the file. */
+  marks?: TimeMark[];
 };
+
+/** A version inside a comparison file, from `at` seconds ("08b" from 13.3). */
+export type TimeMark = { at: number; label: string };
 
 // ── Stems (multitrack) ────────────────────────────────────────────────────
 export const STEM_GROUPS = ["Gesang", "Backing", "Bläser", "Bass", "Gitarre", "Keys", "Drums", "Percussion", "Sonstiges"] as const;
@@ -231,6 +238,10 @@ export type ClientEntry = {
   stems?: ClientStems | null;
   /** Hörmix: the newest listening version of its recording. */
   newest?: boolean;
+  /** Hörmix: a new version to compare with the newest, not (yet) the current one. */
+  candidate?: boolean;
+  /** Hörmix comparison: where each version starts in the file. */
+  marks?: TimeMark[];
   /** An earlier version of a song that has a newest Hörmix. */
   superseded?: boolean;
   // Admin only:

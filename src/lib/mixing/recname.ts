@@ -28,6 +28,9 @@ const isMain = (t: NamedTake) => t.kind !== "production" && t.kind !== "hoermix"
  */
 export function recTake(t: NamedTake, recLabel: string, inRec: readonly NamedTake[]): { kind: string; sub: string | null } {
   if (t.kind === "production") return { kind: "Produktionsmix", sub: null };
+  // A Hörvergleich holds passages of several versions, not a Hörmix of its own.
+  if (t.kind === "hoermix" && t.entries.length > 0 && t.entries.every((e) => e.kind === "comparison"))
+    return { kind: "Hörvergleich", sub: ownParts(t.label, recLabel).filter((p) => p !== "Hörvergleich").join(" · ") || null };
   if (t.kind === "hoermix") return { kind: "Hörmix", sub: ownParts(t.label, recLabel).join(" · ") || null };
   if (t.code === "A/B") return { kind: "A/B-Vergleich", sub: null };
   if (!isMain(t)) return { kind: "Lose Dateien", sub: null };

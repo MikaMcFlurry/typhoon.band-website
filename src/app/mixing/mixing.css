@@ -574,6 +574,18 @@
   background: var(--gaffer);
   pointer-events: none;
 }
+/* Where a version of a comparison starts: a line across the track, apart
+   from the notes (short, above it). */
+.mx-tick-mark {
+  top: 12px;
+  height: 20px;
+  background: var(--chalk-2);
+}
+/* The version of a comparison playing now. */
+.mx-chip-mark[aria-current="true"] {
+  border-color: var(--chalk);
+  box-shadow: inset 0 -3px 0 var(--chalk);
+}
 
 .mx-details > summary {
   min-height: 44px;

@@ -30,6 +30,10 @@
 //     "sets": [ { "key": "01-08b", "day": "29.12", "code": "01", "title": "Örnek Şarkı", "song": "ornek-sarki",
 //                 "join": null, "take": null, "version": "08b", "newest": true, "note": null,
 //                 "variants": [ { "key": "mit-orgel", "label": "mit Orgel", "file": "Lied-08b.mp3" }, … ] } ] }
+// Optional per set: "candidate": true (a new version to compare; the newest stays
+// the current one) or "kind": "vergleich" (level-matched comparison passages, not a
+// version; each variant one passage with "marks": [ { "at": 0, "label": "V1" }, … ],
+// 2–8 version starts in seconds, the first at 0).
 //
 // Output names a file only by its place in the plan ("S3/V2": set 3, variant 2),
 // and otherwise prints running numbers, sizes, checked day and number fields
@@ -238,7 +242,15 @@ export async function manifestOf(session, files) {
     }
     const { key: _k, variants: _v, ...rest } = f.set;
     const entry = bySet.get(f.set) ?? { ...rest, variants: [] };
-    entry.variants.push({ key: f.variant.key, label: f.variant.label, sha256: h.sha256, size: h.size, name: f.name });
+    entry.variants.push({
+      key: f.variant.key,
+      label: f.variant.label,
+      sha256: h.sha256,
+      size: h.size,
+      name: f.name,
+      // Jump marks of a comparison; the server checks them.
+      ...(f.variant.marks !== undefined ? { marks: f.variant.marks } : {}),
+    });
     bySet.set(f.set, entry);
   }
   return { manifest: { sets: [...bySet.values()] }, missing };
@@ -485,7 +497,8 @@ async function main() {
       for (const song of cat.songs ?? [])
         for (const take of song.takes ?? [])
           for (const e of take.entries ?? []) {
-            if (e.kind !== "hoermix" || !e.main?.sha256 || !want.has(e.main.sha256) || seen.has(e.main.sha256)) continue;
+            // Hörmixe and their comparisons.
+            if ((e.kind !== "hoermix" && e.kind !== "comparison") || !e.main?.sha256 || !want.has(e.main.sha256) || seen.has(e.main.sha256)) continue;
             seen.add(e.main.sha256);
             const f = want.get(e.main.sha256);
             try {

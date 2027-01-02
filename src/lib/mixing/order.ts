@@ -174,12 +174,16 @@ export const orderedSongId = (nr: string) => sha256(`lied|${nr}`).slice(0, 22);
 
 const monthDay = (d: string | null) => (d ? d.slice(3) + d.slice(0, 2) : "9999");
 const kindRank = (t: CatTake) => (t.kind === "hoermix" ? 2 : t.kind === "production" ? 1 : 0);
+/** Hörmixe of a recording in time: earlier ones, the newest, a new one to compare, then the comparisons. */
+const hmRank = (t: CatTake) =>
+  t.entries.some((e) => e.kind === "comparison") ? 3 : t.entries.some((e) => e.candidate) ? 2 : t.entries.some((e) => e.newest) ? 1 : 0;
 
 /**
  * The songs as the view shows them. Without an order: the stored songs as
  * they are. With one: the ordered songs (by number), each with its
  * recordings by day, every recording oldest first (earlier versions, then
- * the production mix, then the Hörmixe, the newest last); after them the
+ * the production mix, then the Hörmixe: the newest, a new one to compare and
+ * the comparisons last); after them the
  * stored songs with the takes no source names.
  */
 export function arrange(catalog: Catalog | null, order: SongOrder | null): ArrangedSong[] {
@@ -224,8 +228,7 @@ export function arrange(catalog: Catalog | null, order: SongOrder | null): Arran
       const list = buckets[si][ri].sort(
         (a, b) =>
           kindRank(a.take) - kindRank(b.take) ||
-          // Hörmixe: the newest of the recording last.
-          Number(a.take.entries.some((e) => e.newest)) - Number(b.take.entries.some((e) => e.newest)) ||
+          (a.take.kind === "hoermix" && b.take.kind === "hoermix" ? hmRank(a.take) - hmRank(b.take) : 0) ||
           a.at - b.at,
       );
       for (const x of list) takes.push({ take: x.take, songId: x.songId, rec: { key, label } });

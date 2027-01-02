@@ -38,8 +38,25 @@ const VARIANT_KEY_RE = /^[a-z][a-z-]{0,23}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,115}\.mp3$/;
 const TEXT_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,:;'’&()/+–—-]*$/u;
 
-export type HoermixVariant = { key: string; label: string; sha256: string; size: number; name: string };
+/** Where one version starts in a comparison file ("08b" from 13.3 s). */
+export type HoermixMark = { at: number; label: string };
+export type HoermixVariant = {
+  key: string;
+  label: string;
+  sha256: string;
+  size: number;
+  name: string;
+  /** Comparison only: the versions in the file, in order, each from its start. */
+  marks?: HoermixMark[];
+};
 export type HoermixSet = {
+  /**
+   * "vergleich": level-matched excerpts that play several versions one after
+   * another (a listening comparison, not a version of its own). Else a Hörmix.
+   */
+  kind?: "vergleich";
+  /** A new version to compare with the newest one, not (yet) the current one. */
+  candidate?: true;
   /** "29.12" */
   day: string;
   /** Number of the recording ("02", "03M", "04A"). */
@@ -129,6 +146,25 @@ function optionalText(raw: unknown, max: number): string | null | undefined {
   return text(raw, max) ?? undefined;
 }
 
+const MAX_MARKS = 8;
+const MAX_MARK_AT = 3600;
+
+/** 2–8 marks, each a time (to 0.1 s, later than the one before) and a short name; else null. */
+function parseMarks(raw: unknown): HoermixMark[] | null {
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > MAX_MARKS) return null;
+  const out: HoermixMark[] = [];
+  for (const r of raw as unknown[]) {
+    const m = r as Record<string, unknown> | null;
+    if (!m || typeof m !== "object" || typeof m.at !== "number" || !Number.isFinite(m.at) || m.at < 0 || m.at > MAX_MARK_AT) return null;
+    const at = Math.round(m.at * 10) / 10;
+    const label = text(m.label, 24);
+    // The first version starts the passage; each next one later.
+    if (!label || (out.length ? at <= out[out.length - 1].at : at !== 0)) return null;
+    out.push({ at, label });
+  }
+  return out;
+}
+
 /** A manifest from the admin, checked field by field; or the first problem. */
 export function parseManifest(raw: unknown, now = Date.now()): { manifest: HoermixManifest } | { error: string } {
   const doc = raw as { sets?: unknown } | null;
@@ -158,6 +194,13 @@ export function parseManifest(raw: unknown, now = Date.now()): { manifest: Hoerm
     if (!version) return { error: `${where}: Version ungültig` };
     if (note === undefined) return { error: `${where}: Hinweis ungültig` };
     if (typeof s.newest !== "boolean") return { error: `${where}: newest fehlt` };
+    // Optional (a list without them reads as before): a comparison, or a new version to compare.
+    const kind = s.kind === undefined || s.kind === null || s.kind === "hoermix" ? null : s.kind === "vergleich" ? "vergleich" : undefined;
+    if (kind === undefined) return { error: `${where}: Art ungültig` };
+    if (s.candidate !== undefined && s.candidate !== null && typeof s.candidate !== "boolean") return { error: `${where}: candidate ungültig` };
+    const candidate = s.candidate === true;
+    if (candidate && s.newest) return { error: `${where}: neu zum Vergleich und neueste zugleich` };
+    if (kind === "vergleich" && (s.newest || candidate)) return { error: `${where}: ein Hörvergleich ist keine Fassung` };
     const setKey = `${day}|${code}|${take ?? ""}|${version}`;
     if (seenSets.has(setKey)) return { error: `${where}: doppelt` };
     seenSets.add(setKey);
@@ -178,11 +221,30 @@ export function parseManifest(raw: unknown, now = Date.now()): { manifest: Hoerm
       if (!sha || seenFiles.has(sha)) return { error: `${vw}: sha256 ungültig oder doppelt` };
       if (!size) return { error: `${vw}: Größe ungültig` };
       if (!name) return { error: `${vw}: Dateiname ungültig` };
+      let marks: HoermixMark[] | null = null;
+      if (v.marks !== undefined && v.marks !== null) {
+        if (kind !== "vergleich") return { error: `${vw}: Sprungmarken nur im Hörvergleich` };
+        marks = parseMarks(v.marks);
+        if (!marks) return { error: `${vw}: Sprungmarken ungültig` };
+      }
       keys.add(key);
       seenFiles.add(sha);
-      variants.push({ key, label, sha256: sha, size, name });
+      variants.push({ key, label, sha256: sha, size, name, ...(marks ? { marks } : {}) });
     }
-    sets.push({ day, code, title, song, join, take, version, newest: s.newest, note, variants });
+    sets.push({
+      ...(kind ? { kind } : {}),
+      ...(candidate ? { candidate: true as const } : {}),
+      day,
+      code,
+      title,
+      song,
+      join,
+      take,
+      version,
+      newest: s.newest,
+      note,
+      variants,
+    });
   }
   return { manifest: { v: 1, at: now, sets } };
 }
@@ -273,13 +335,15 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
   const front = new Map<string, CatTake[]>();
   const own = new Map<string, CatSong>();
   const monthDay = (d: string) => d.slice(3) + d.slice(0, 2);
+  // Within one recording: the newest version first, then a new one to
+  // compare, then the comparisons, then the earlier versions.
+  const rank = (s: HoermixSet) => (s.newest ? 0 : s.candidate ? 1 : s.kind === "vergleich" ? 2 : 3);
   const sets = [...manifest.sets].sort(
     (a, b) =>
       monthDay(a.day).localeCompare(monthDay(b.day)) ||
       a.code.localeCompare(b.code, "de", { numeric: true }) ||
       (a.take ?? "").localeCompare(b.take ?? "", "de", { numeric: true }) ||
-      // Newest version first within one recording.
-      Number(b.newest) - Number(a.newest) ||
+      rank(a) - rank(b) ||
       b.version.localeCompare(a.version, "de", { numeric: true }),
   );
 
@@ -295,26 +359,32 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
     const home = homeOf(set, before.get(takeId));
     placements.push({ day: set.day, code: set.code, take: set.take, version: set.version, songCode: home.song.code, how: home.how, ready: ready.length, of: set.variants.length });
     if (!ready.length) continue;
+    // A comparison: each file is one passage ("ab 1:27 Posaune") with the
+    // versions one after another, level-matched; it is no version of its own.
+    const cmp = set.kind === "vergleich";
     const entries: CatEntry[] = ready.map((v) => {
       const ok = verified.get(v.sha256)!;
-      const code = `${set.version} ${v.label}`;
+      const code = cmp ? v.label : `${set.version} ${v.label}`;
       const file: CatFile = {
         id: opaqueId(idKey, "f", hoermixSrc(v.sha256)),
         src: hoermixSrc(v.sha256),
         name: v.name,
-        label: `${code} · Hörmix`,
+        label: cmp ? `${code} · Hörvergleich` : `${code} · Hörmix`,
         size: v.size,
         modified: ok.at,
-        role: "hoerkopie",
+        role: cmp ? "compare" : "hoerkopie",
       };
       const src = `${group}|${v.key}`;
+      const label = cmp
+        ? ["Hörvergleich", `Aufnahme ${set.day}.`, set.take, v.label, "gleich laut", "nicht gemastert", set.note]
+        : [`Hörmix ${set.version}`, `Aufnahme ${set.day}.`, set.take, v.label, set.candidate ? "neu zum Vergleich" : null, "nicht gemastert", set.note];
       return {
         id: opaqueId(idKey, "e", src),
         src,
-        kind: "hoermix",
+        kind: cmp ? "comparison" : "hoermix",
         code,
         num: null,
-        label: [`Hörmix ${set.version}`, `Aufnahme ${set.day}.`, set.take, v.label, "nicht gemastert", set.note].filter(Boolean).join(" · "),
+        label: label.filter(Boolean).join(" · "),
         files: [file],
         main: file.id,
         compare: null,
@@ -323,6 +393,8 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
         modified: ok.at,
         current: false,
         newest: set.newest,
+        ...(set.candidate ? { candidate: true } : {}),
+        ...(v.marks ? { marks: v.marks.map((m) => ({ at: m.at, label: m.label })) } : {}),
       };
     });
     const take: CatTake = {
@@ -331,7 +403,7 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
       kind: "hoermix",
       // The take or part of the recording ("Take 1", "Teil A"), if any.
       code: set.take ?? "",
-      label: [`${set.version} · Aufnahme ${set.day}.`, set.take].filter(Boolean).join(" · "),
+      label: [cmp ? `Hörvergleich · Aufnahme ${set.day}.` : `${set.version} · Aufnahme ${set.day}.`, set.take].filter(Boolean).join(" · "),
       entries,
     };
     if (home.standalone) {

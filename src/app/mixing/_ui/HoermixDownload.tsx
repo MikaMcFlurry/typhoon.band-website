@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ClientFile } from "@/lib/mixing/types";
 
-// Admin only: download a whole Hörmix through the same auth-checked audio
+// Admin only: download a whole Hörmix (or Hörvergleich) through the same auth-checked audio
 // route the player uses (it sends at most 3 MiB per answer). The parts must
 // be one file (same X-Mix-File on every part, no gaps) and the result must
 // have exactly the size and sha256 that the server recorded after the upload;
@@ -18,14 +18,16 @@ type State = { phase: "idle" } | { phase: "busy"; pct: number } | { phase: "done
 /** A message for the admin; never a browser's own (English) error text. */
 class Shown extends Error {}
 
-function fileName(raw: string) {
+type What = "Hörmix" | "Hörvergleich";
+
+function fileName(raw: string, what: What) {
   const clean = raw
     .normalize("NFC")
     .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 100);
-  return `${clean || "Hörmix"} (Hörmix, nicht gemastert).mp3`;
+  return `${clean || what} (${what}, nicht gemastert).mp3`;
 }
 
 async function sha256Hex(data: ArrayBuffer) {
@@ -42,7 +44,7 @@ function statusText(status: number) {
   return `Der Server antwortet gerade nicht (Fehler ${status}). Bitte gleich noch einmal.`;
 }
 
-export default function HoermixDownload({ file, name }: { file: ClientFile; name: string }) {
+export default function HoermixDownload({ file, name, what = "Hörmix" }: { file: ClientFile; name: string; what?: What }) {
   const [state, setState] = useState<State>({ phase: "idle" });
   const abort = useRef<AbortController | null>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -108,7 +110,7 @@ export default function HoermixDownload({ file, name }: { file: ClientFile; name
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = fileName(name);
+      a.download = fileName(name, what);
       document.body.appendChild(a);
       a.click();
       a.remove();

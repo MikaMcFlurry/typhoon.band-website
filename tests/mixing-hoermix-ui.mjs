@@ -13,6 +13,7 @@ mkdirSync(OUT, { recursive: true });
 const pw = createRequire(path.join(PW_DIR, "x.js"))("playwright-core");
 const browser = await pw.chromium.launch({ headless: true, executablePath: process.env.PW_EXE || undefined, args: ["--autoplay-policy=no-user-gesture-required", "--mute-audio"] });
 const BIG = readFileSync(path.join(WORK, "hoermix-export", "Testlied-08b.mp3"));
+const CMP_A = readFileSync(path.join(WORK, "hoermix-export", "Testlied-Vergleich-Strophe.mp3"));
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
 const results = [];
@@ -97,15 +98,19 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
     await two.locator(".mx-song-head").click();
   });
   const panel = await openSong(page, "01");
-  await check("admin: the new Hörmix opens first, marked newest and not mastered", async () => {
+  await check("admin: the current Hörmix opens first, marked current and not mastered", async () => {
     const takes = recOf(panel);
     const chips = await takes.getByRole("button").allInnerTexts();
-    assert(chips.map((c) => c.split("\n")[0]).join("|") === "Bisherige Versionen|Produktionsmix|Neuer Hörmix", "takes: " + chips.join("|"));
-    assert((await takes.getByRole("button", { name: /Neuer Hörmix/ }).getAttribute("aria-pressed")) === "true", "Hörmix take not selected");
+    assert(
+      chips.map((c) => c.split("\n")[0]).join("|") === "Bisherige Versionen|Produktionsmix|Aktueller Hörmix|Neu zum Vergleich|Hörvergleich",
+      "takes: " + chips.join("|"),
+    );
+    assert(chips.at(-1).split("\n")[1] === "2 Stellen", "comparison chip: " + chips.at(-1));
+    assert((await takes.getByRole("button", { name: /Aktueller Hörmix/ }).getAttribute("aria-pressed")) === "true", "Hörmix take not selected");
     const versions = panel.getByRole("group", { name: "Versionen" });
     assert((await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).getAttribute("aria-pressed")) === "true", "08b mit Orgel not selected");
     await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).waitFor();
-    await panel.getByText("Neueste Hörfassung", { exact: true }).waitFor();
+    await panel.getByText("Aktuelle Hörfassung", { exact: true }).waitFor();
     await panel.getByText("MP3 · nicht gemastert", { exact: true }).waitFor();
     await panel.getByText(/Vor dem Mastering, nicht pegelgleich/).waitFor();
     await shot(page, "admin-desktop");
@@ -140,6 +145,44 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
     await recOf(panel).getByRole("button", { name: /Produktionsmix/ }).click();
     await panel.getByText("Frühere Fassung", { exact: true }).first().waitFor();
     await shot(page, "admin-earlier");
+  });
+  await check("admin: the new version to compare is marked new, not better, and not yet ready", async () => {
+    await recOf(panel).getByRole("button", { name: /Neu zum Vergleich/ }).click();
+    await panel.locator(".mx-badge", { hasText: /^Neu zum Vergleich$/ }).waitFor();
+    await panel.locator(".mx-badge", { hasText: /^Noch nicht bewerbungsfertig$/ }).waitFor();
+    assert((await panel.locator(".mx-badge", { hasText: /^(Frühere Fassung|Aktuelle Hörfassung)$/ }).count()) === 0, "marked earlier or current");
+    await shot(page, "admin-neu-zum-vergleich");
+  });
+  await check("admin: a comparison jumps to each version, shows which one plays, and pins notes to it", async () => {
+    await recOf(panel).getByRole("button", { name: /Hörvergleich/ }).click();
+    const versions = panel.getByRole("group", { name: "Versionen" });
+    assert((await versions.getByRole("button", { name: "ab 0:16 Strophe", exact: true }).getAttribute("aria-pressed")) === "true", "first passage not selected");
+    await panel.locator(".mx-badge", { hasText: /^Noch nicht bewerbungsfertig$/ }).waitFor();
+    await panel.getByText("MP3 · gleich laut · nicht gemastert", { exact: true }).waitFor();
+    await panel.getByText(/4 Fassungen nacheinander, gleich laut und nicht gemastert: V1, 08b, 09, Assistenten\./).waitFor();
+    const marks = panel.getByRole("group", { name: "Fassungen in diesem Ausschnitt" });
+    assert((await marks.getByRole("button").count()) === 4, "four versions");
+    await marks.getByRole("button", { name: "09 ab 0:18 abspielen" }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && !a.paused && a.currentTime >= 18 && a.currentTime < 27;
+    }, null, { timeout: 20000 });
+    await page.waitForFunction(() => document.querySelector(".mx-song[data-open] .mx-chip-mark[aria-current='true']")?.textContent?.startsWith("09"), null, { timeout: 10000 });
+    await panel.locator(".mx-now", { hasText: "jetzt 09" }).waitFor();
+    assert((await panel.locator(".mx-tick-mark").count()) === 3, "three version starts on the seek bar");
+    await panel.getByRole("heading", { name: "Hörvergleich bewerten" }).waitFor();
+    assert((await panel.getByRole("group", { name: "Bewertung 1 bis 5" }).count()) === 0, "no stars for a passage of several versions");
+    // The note of the e2e, with the version that was playing.
+    await panel.getByRole("button", { name: /0:19 · 09 abspielen$/ }).waitFor();
+    await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
+    await shot(page, "admin-hoervergleich");
+  });
+  await check("admin: a comparison downloads whole and checked", async () => {
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), panel.getByRole("button", { name: "Herunterladen" }).click()]);
+    assert(dl.suggestedFilename() === `01 ${TITLE} ab 0.16 Strophe Aufnahme 29.12. (Hörvergleich, nicht gemastert).mp3`, "file name " + dl.suggestedFilename());
+    const file = path.join(OUT, "download-vergleich.mp3");
+    await dl.saveAs(file);
+    assert(sha(readFileSync(file)) === sha(CMP_A), "downloaded bytes differ");
   });
   await ctx.close();
 }
@@ -177,7 +220,7 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
     await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).waitFor();
     assert((await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).count()) === 0, "unshared variant visible");
     assert((await panel.getByRole("button", { name: "Herunterladen" }).count()) === 0, "download offered to the band");
-    await panel.getByText("Neueste Hörfassung", { exact: true }).waitFor();
+    await panel.getByText("Aktuelle Hörfassung", { exact: true }).waitFor();
     const o = await overflow(page);
     assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w}`);
     await shot(page, "band-phone");

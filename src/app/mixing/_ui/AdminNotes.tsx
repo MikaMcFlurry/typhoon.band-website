@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ClientCatalog, ClientNote, NoteStatus } from "@/lib/mixing/types";
+import type { ClientCatalog, ClientNote, NoteStatus, TimeMark } from "@/lib/mixing/types";
+import { markAt } from "@/lib/mixing/marks";
 import { recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
@@ -29,7 +30,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
   }, []);
 
   const where = useMemo(() => {
-    const m = new Map<string, { song: string; version: string }>();
+    const m = new Map<string, { song: string; version: string; marks?: TimeMark[] }>();
     for (const s of catalog?.songs ?? [])
       for (const t of s.takes) {
         // Under a recording: the recording once, then what the take holds (as the panel and the export say it).
@@ -60,7 +61,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
                   : "";
         };
         for (const e of t.entries)
-          m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [takeOf(e.code), e.code].filter(Boolean).join(" · ") });
+          m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [takeOf(e.code), e.code].filter(Boolean).join(" · "), marks: e.marks });
       }
     return m;
   }, [catalog]);
@@ -137,12 +138,15 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
       <ul className="mx-notes mt-4">
         {shown.map((n) => {
           const w = where.get(n.entryId);
+          // In a comparison the time also says which version was playing ("0:31 · 09").
+          const mark = markAt(w?.marks, n.pos);
+          const at = n.pos !== null ? `${fmtClock(n.pos)}${mark ? ` · ${mark.label}` : ""}` : null;
           return (
             <li key={n.id} className="mx-note" data-status={n.status}>
               <div className="mx-note-meta mono">
                 <span>{w?.song ?? "Unbekannter Song"}</span>
                 <span>{w?.version ?? "?"}</span>
-                <span>{n.pos !== null ? fmtClock(n.pos) : "Allgemein"}</span>
+                <span>{at ?? "Allgemein"}</span>
                 {n.cat && <span>{n.cat}</span>}
                 <span>{n.by}</span>
                 <span>{fmtDate(n.at)}</span>
@@ -161,7 +165,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
                   type="button"
                   className="mx-linkbtn"
                   onClick={() => onOpen(n)}
-                  aria-label={`${w.version}${n.pos !== null ? ` ab ${fmtClock(n.pos)}` : ""} im Player öffnen`}
+                  aria-label={`${w.version}${at ? ` ab ${at}` : ""} im Player öffnen`}
                 >
                   Im Player öffnen
                 </button>

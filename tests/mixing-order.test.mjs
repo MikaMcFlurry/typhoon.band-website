@@ -16,6 +16,7 @@ import { acceptedRows, addNote, addStatus, cleanNoteInput, loadSongEvents } from
 import { arrange, loadOrder, ORDER_KEY, orderedSongId, orderReport, parseOrder, saveOrder, takeSources } from "../src/lib/mixing/order.ts";
 import { ownParts, recTake } from "../src/lib/mixing/recname.ts";
 import { orderErrorShown, recLabelShown } from "../tools/mixing-hoermix/hoermix.mjs";
+import { markAt } from "../src/lib/mixing/marks.ts";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
 const AT = Date.UTC(2027, 0, 2, 10);
@@ -406,4 +407,169 @@ test("export with an order: accepted notes under the song and recording, kept pe
   const plain = acceptedRows(cat, {}, events);
   assert.equal(plain.length, 2);
   assert.ok(plain.every((r) => !r.take.startsWith("Aufnahme 29.12. ·") && !r.song.includes("Zweites Lied")));
+});
+
+// A new version to compare (not the current one) and a listening comparison:
+// level-matched passages that play several versions one after another.
+const CMP_SETS = () => [
+  set({ day: "29.12", code: "01", title: "Testlied", song: "testlied", version: "09", newest: false, candidate: true, note: "neuer Raum", variants: [variant("raum", "mit Raum", "g.mp3")] }),
+  set({
+    day: "29.12",
+    code: "01",
+    title: "Testlied",
+    song: "testlied",
+    version: "Vergleich-09",
+    newest: false,
+    kind: "vergleich",
+    note: "Reihenfolge: A, B, C",
+    variants: [
+      { ...variant("strophe", "ab 0:16 Strophe", "h.mp3"), marks: [{ at: 0, label: "V1" }, { at: 13.33, label: "08b" }, { at: 26.6, label: "09" }] },
+      { ...variant("refrain", "ab 1:48 Refrain", "i.mp3"), marks: [{ at: 0, label: "V1" }, { at: 14.8, label: "08b" }] },
+    ],
+  }),
+];
+
+test("comparison and new version to compare: checked strictly; a plain list reads as before", () => {
+  const raw = { sets: [set({ day: "29.12", code: "01", title: "Testlied", song: "testlied", version: "08b", variants: [variant("orgel", "mit Orgel", "a.mp3")] }), ...CMP_SETS()] };
+  const p = parseManifest(structuredClone(raw), AT);
+  assert.ok("manifest" in p, JSON.stringify(p));
+  const [plain, cand, vgl] = p.manifest.sets;
+  assert.ok(!("kind" in plain) && !("candidate" in plain), "a plain set stays as it was");
+  assert.equal(cand.candidate, true);
+  assert.ok(!("kind" in cand));
+  assert.equal(vgl.kind, "vergleich");
+  assert.deepEqual(vgl.variants[0].marks, [{ at: 0, label: "V1" }, { at: 13.3, label: "08b" }, { at: 26.6, label: "09" }], "to 0.1 s");
+  assert.ok(!("marks" in cand.variants[0]));
+  const bad = (mut) => {
+    const r = structuredClone(raw);
+    mut(r);
+    const q = parseManifest(r, AT);
+    assert.ok("error" in q, "should fail");
+    return q.error;
+  };
+  assert.match(bad((r) => (r.sets[2].kind = "mix")), /Satz 3: Art ungültig/);
+  assert.match(bad((r) => (r.sets[1].candidate = "ja")), /Satz 2: candidate ungültig/);
+  assert.match(bad((r) => (r.sets[1].newest = true)), /neu zum Vergleich und neueste zugleich/);
+  assert.match(bad((r) => (r.sets[2].newest = true)), /ein Hörvergleich ist keine Fassung/);
+  assert.match(bad((r) => (r.sets[2].candidate = true)), /ein Hörvergleich ist keine Fassung/);
+  assert.match(bad((r) => (r.sets[1].variants[0].marks = [{ at: 0, label: "A" }, { at: 1, label: "B" }])), /Sprungmarken nur im Hörvergleich/);
+  const wrong = [
+    [{ at: 0, label: "A" }],
+    [{ at: 0, label: "A" }, { at: 0, label: "B" }],
+    [{ at: 5, label: "A" }, { at: 2, label: "B" }],
+    [{ at: 0.2, label: "A" }, { at: 2, label: "B" }],
+    [{ at: -1, label: "A" }, { at: 2, label: "B" }],
+    [{ at: 0, label: "A" }, { at: 3601, label: "B" }],
+    [{ at: 0, label: "A" }, { at: "2", label: "B" }],
+    [{ at: 0, label: "A" }, { at: Number.NaN, label: "B" }],
+    [{ at: 0, label: "<b>" }, { at: 2, label: "B" }],
+    [{ at: 0, label: "A" }, { at: 2, label: "x".repeat(25) }],
+    [{ at: 0, label: "A" }, null],
+    Array.from({ length: 9 }, (_, i) => ({ at: i, label: `T${i}` })),
+    "0:13",
+  ];
+  for (const marks of wrong) assert.match(bad((r) => (r.sets[2].variants[0].marks = marks)), /Satz 3, Variante 1: Sprungmarken ungültig/, JSON.stringify(marks));
+});
+
+test("comparison and new version to compare: after the newest, never earlier ones, notes say which version played", async () => {
+  const cat = await build();
+  const p = parseManifest(
+    {
+      sets: [
+        set({ day: "29.12", code: "01", title: "Testlied", song: "testlied", version: "08b", variants: [variant("orgel", "mit Orgel", "a.mp3"), variant("ohne", "ohne Orgel", "b.mp3")] }),
+        ...CMP_SETS(),
+      ],
+    },
+    AT,
+  );
+  assert.ok("manifest" in p, JSON.stringify(p));
+  const verified = new Map(p.manifest.sets.flatMap((s) => s.variants.map((v) => [v.sha256, { size: v.size, at: AT }])));
+  importHoermix(p.manifest, verified, ID_KEY, cat);
+  const stored = cat.songs.find((s) => s.takes.some((t) => t.kind === "production" && t.src.includes(":p:29.12:01:")));
+  const hm = stored.takes.filter((t) => t.kind === "hoermix");
+  assert.deepEqual(
+    hm.map((t) => t.label),
+    ["08b · Aufnahme 29.12.", "09 · Aufnahme 29.12.", "Hörvergleich · Aufnahme 29.12."],
+  );
+  const [cur, neu, cmp] = hm;
+  assert.ok(cur.entries.every((e) => e.newest === true && !e.candidate));
+  assert.ok(neu.entries.every((e) => e.kind === "hoermix" && e.candidate === true && e.newest === false));
+  assert.equal(neu.entries[0].label, "Hörmix 09 · Aufnahme 29.12. · mit Raum · neu zum Vergleich · nicht gemastert · neuer Raum");
+  assert.deepEqual(
+    cmp.entries.map((e) => [e.kind, e.code]),
+    [
+      ["comparison", "ab 0:16 Strophe"],
+      ["comparison", "ab 1:48 Refrain"],
+    ],
+  );
+  assert.equal(cmp.entries[0].label, "Hörvergleich · Aufnahme 29.12. · ab 0:16 Strophe · gleich laut · nicht gemastert · Reihenfolge: A, B, C");
+  assert.equal(cmp.entries[0].files[0].role, "compare");
+  assert.equal(cmp.entries[0].files[0].label, "ab 0:16 Strophe · Hörvergleich");
+  assert.deepEqual(cmp.entries[1].marks, [{ at: 0, label: "V1" }, { at: 14.8, label: "08b" }]);
+  // Notes and shares stay with the recording and version: the ids do not depend on the flags.
+  const again = await build();
+  const plainSets = parseManifest({ sets: [set({ day: "29.12", code: "01", title: "Testlied", song: "testlied", version: "08b", variants: [variant("orgel", "mit Orgel", "a.mp3"), variant("ohne", "ohne Orgel", "b.mp3")] })] }, AT);
+  importHoermix(plainSets.manifest, verified, ID_KEY, again);
+  const againHm = allEntries(again).filter((x) => x.take.kind === "hoermix").map((x) => x.entry.id);
+  assert.deepEqual(againHm, cur.entries.map((e) => e.id), "the current Hörmix keeps its ids");
+
+  // Admin view: the current one, then the new one, then the comparison; none of them earlier.
+  const admin = catalogView(cat, session("admin"), new Map(), {}, true);
+  const a01 = admin.songs.find((s) => s.id === stored.id);
+  const ah = a01.takes.filter((t) => t.kind === "hoermix");
+  assert.equal(ah[0].entries[0].newest, true);
+  assert.equal(ah[1].entries[0].candidate, true);
+  assert.equal(ah[1].entries[0].newest, undefined);
+  assert.ok(ah.every((t) => t.entries.every((e) => e.superseded === undefined)), "a new version or a comparison is never an earlier one");
+  assert.equal(ah[2].entries[0].mix, "MP3 · gleich laut · nicht gemastert");
+  assert.deepEqual(ah[2].entries[0].marks, [{ at: 0, label: "V1" }, { at: 13.3, label: "08b" }, { at: 26.6, label: "09" }]);
+  assert.equal(ah[2].entries[0].main.sha256, sha("h.mp3"), "the admin can download it");
+  assert.ok(a01.takes.find((t) => t.kind === "production").entries.some((e) => e.superseded === true), "the production mix is still an earlier one");
+
+  // Band: nothing of it until shared; shared, the comparison keeps its marks, without the hash.
+  assert.ok(!JSON.stringify(catalogView(cat, session("band"), new Map(), {}, true)).includes("Hörvergleich"));
+  const bandView = catalogView(cat, session("band"), new Map([[cmp.entries[0].id, 1]]), {}, true);
+  const bEntry = bandView.songs.flatMap((s) => s.takes.flatMap((t) => t.entries)).find((e) => e.id === cmp.entries[0].id);
+  assert.deepEqual(bEntry.marks, [{ at: 0, label: "V1" }, { at: 13.3, label: "08b" }, { at: 26.6, label: "09" }]);
+  assert.equal(bEntry.main.sha256, undefined);
+
+  // Song order: earlier versions, production mix, then the current Hörmix, the new one and the comparison.
+  const o = order();
+  const s01 = arrange(cat, o).find((s) => s.code === "01" && s.ordered);
+  assert.deepEqual(
+    s01.takes.map((t) => (t.take.kind === "hoermix" ? t.take.label.split(" · ")[0] : (t.take.kind ?? "main"))),
+    ["main", "production", "08b", "09", "Hörvergleich"],
+  );
+
+  // Notes on a comparison: the export says which version was playing.
+  assert.equal(markAt(cmp.entries[0].marks, 0), cmp.entries[0].marks[0]);
+  assert.equal(markAt(cmp.entries[0].marks, 13.27)?.label, "08b", "a moment before counts (rounding of the player)");
+  assert.equal(markAt(cmp.entries[0].marks, 13.2)?.label, "V1");
+  assert.equal(markAt(cmp.entries[0].marks, 99)?.label, "09");
+  assert.equal(markAt(cmp.entries[0].marks, null), null);
+  assert.equal(markAt(undefined, 5), null);
+  assert.equal(markAt([{ at: 4, label: "A" }, { at: 8, label: "B" }], 1), null, "before the first mark: none");
+  const store = new MemoryStore();
+  const n1 = await addNote(store, session("admin"), stored.id, cmp.entries[0].id, cleanNoteInput({ text: "Raum zu groß", pos: 29.4 }));
+  const n2 = await addNote(store, session("admin"), stored.id, neu.entries[0].id, cleanNoteInput({ text: "Posaune besser", pos: 91 }));
+  await addStatus(store, session("admin"), n1, "akzeptiert");
+  await addStatus(store, session("admin"), n2, "akzeptiert");
+  const rows = acceptedRows(cat, {}, new Map([[stored.id, await loadSongEvents(store, stored.id)]]), o);
+  assert.deepEqual(
+    rows.map((r) => [r.time, r.text]).sort(),
+    [
+      ["0:29 · 09", "Raum zu groß"],
+      ["1:31", "Posaune besser"],
+    ],
+  );
+});
+
+test("names under a recording: a Hörvergleich is named as such, not as a Hörmix", () => {
+  const cmp = { kind: "hoermix", code: "", label: "Hörvergleich · Aufnahme 29.12.", entries: [{ kind: "comparison" }, { kind: "comparison" }] };
+  const cmpTake = { kind: "hoermix", code: "Take 2", label: "Hörvergleich · Aufnahme 29.12. · Take 2", entries: [{ kind: "comparison" }] };
+  const hm = { kind: "hoermix", code: "", label: "09 · Aufnahme 29.12.", entries: [{ kind: "hoermix" }] };
+  assert.deepEqual(recTake(cmp, "29.12.", [hm, cmp]), { kind: "Hörvergleich", sub: null });
+  assert.deepEqual(recTake(cmpTake, "29.12.", [cmpTake]), { kind: "Hörvergleich", sub: "Take 2" });
+  assert.deepEqual(recTake(cmpTake, "29.12. · Take 2", [cmpTake]), { kind: "Hörvergleich", sub: null });
+  assert.deepEqual(recTake(hm, "29.12.", [hm, cmp]), { kind: "Hörmix", sub: "09" });
 });
