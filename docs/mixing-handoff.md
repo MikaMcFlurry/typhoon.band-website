@@ -106,6 +106,9 @@ freigegeben ─► abgeholt ─► in-arbeit ─► geliefert
     one package, and a refused call leaves none.
   - A new generation is taken over a package that ended, or over a slot whose package
     was never stored within 60 seconds (a call that died).
+  - A generation that is listed but cannot be read (after a few tries) is never passed
+    over: the call gets 503 and Mika tries again. The stores publish a generation only
+    whole (the local store writes it under another name and links it into place).
 - **One package, one delivery:** the first result reserves the delivery
   (`hf/dlv/<pkgId>.json`, create-only). Only exactly that result again passes. A
   different one (another version, other notes) gets 409, also in parallel. If the
@@ -116,7 +119,8 @@ freigegeben ─► abgeholt ─► in-arbeit ─► geliefert
 - State changes are append-only events. Each one checks the state it expects, so late
   or doubled events change nothing.
 - **Retries and idempotence:**
-  - Authorising with the same `requestId` returns the same package.
+  - Authorising with the same `requestId` returns the same package, also while a
+    parallel call of it has not saved its request id yet (the package names it).
   - A new authorisation has a new `authorizedAt`, so it gets a new `pkgId`.
   - The same result again is accepted once.
   - A different result for the same files is refused (409).
@@ -184,6 +188,11 @@ delivery without package. It has these fields:
   queue takes the file in between, it stays where the queue put it, and the
   service's link is removed again. A new package is written under another name
   first, then linked into `inbox/`.
+  - A move that stopped after the link (the run ended there) leaves the same file
+    under both names. The next run sees that (or exactly the same bytes) and only
+    removes the old name. A different file at the target is never overwritten: that
+    package waits with a printed reason (exit code 1), and the run goes on with the
+    others.
 - **Withdrawal:**
   - A package still in `inbox/` is moved to `withdrawn/` by the service. That rename
     is the confirmation: the mixing side never had it.
@@ -208,8 +217,13 @@ delivery without package. It has these fields:
      ended (`zurueckgezogen`, `fehlgeschlagen`, `geliefert`). Until then it is sent
      again in the next run.
   3. Before each upload the service writes `_bin/einlesen-offen`. The folders are
-     re-read while that file exists, and it goes only after a re-read went through,
-     also over later runs. An upload that brought nothing new removes it again.
+     re-read while that file exists. It goes only once a re-read lists every accepted
+     delivery of the last day (the sync answers `pending: 0`), also over later runs.
+     Until then each run prints `EINLESEN OFFEN: <n> …` and reads again. A delivery
+     not listed after a day counts as `pendingOld`, and the run prints `ACHTUNG: …`.
+     Then check the delivered files and the portal's notices (for example a missing
+     info text or a checksum that does not match). An upload that brought nothing new
+     removes the file again.
 - **Wake-up:** for each new package the service prints `WECKEN: <pkgId>`. The message
   to the mixing side contains only that id.
 
@@ -231,10 +245,11 @@ node tools/mixing-handoff/abholung.mjs --config <private config.json>
 - The admin password is read from the private file, sent only to the portal's login,
   and never printed.
 - A second run while one is still going exits with 75.
-  - The lock is `_bin/abholung.lock`, with the process id and its own token. Only the
-    owner removes it.
-  - A lock whose process is gone, or that is older than 12 hours, is taken over under
-    a create-only takeover folder. So two runs never both take it.
+  - The lock is a local named pipe (Windows) or abstract socket (Linux) per queue
+    folder, which the run listens on. The system holds it exactly as long as that
+    process lives, however long that is, and frees it when the process ends in any
+    way, also when it is killed. No file, age or process id decides.
+  - The service runs on Windows or Linux only (elsewhere it stops with a fixed text).
 - Exit codes:
   - 0: fine.
   - 1: something was refused. The reason is printed once, as fixed text (also for a
@@ -265,7 +280,10 @@ The admin sync (`Ordner neu einlesen`) then imports the set.
     without master;
   - parallel deliveries and authorisations, the hash binding, the info text and both
     naming schemes;
-  - the pick-up script's config, lock and moves.
+  - the pick-up script's config, lock (also held by another process and after it was
+    killed) and moves (also one that stopped halfway);
+  - the local store's create-once writes under parallel readers, parallel
+    authorisations on it, an unreadable slot generation, and pending imports.
 - `bash tests/mixing-local-check.sh handoff` runs against a local server with
   placeholder tones:
   - the real pick-up script on a throw-away `_test` queue;

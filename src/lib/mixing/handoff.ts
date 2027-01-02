@@ -4,7 +4,7 @@ import { isOpaqueId, opaqueId, sha256 } from "./crypto.ts";
 import { loadSongEvents, statusMap } from "./feedback.ts";
 import { listenParts, namedParts, variantKey } from "./production.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
-import type { CatEntry, CatTake, NoteEvent, Source, SourceItem } from "./types.ts";
+import type { Catalog, CatEntry, CatTake, NoteEvent, Source, SourceItem } from "./types.ts";
 
 // Change packages ("Änderungspakete") and delivery receipts between the
 // portal and the mixing workflow on the studio PC (docs/mixing-handoff.md).
@@ -290,8 +290,8 @@ async function deliveredWith(store: Store, receipt: string, r: StoredReceipt): P
   return stateOf(events) === "geliefert" && events.at(-1)?.version === r.manifest.version;
 }
 
-/** The receipts for one import, and hashes within a time budget. */
-export async function proofContext(store: Store, source: Source, idKey: string, budgetMs = 45_000): Promise<ProofCtx> {
+/** The receipts for one import (`delivered`: every one that counts), and hashes within a time budget. */
+export async function proofContext(store: Store, source: Source, idKey: string, budgetMs = 45_000): Promise<ProofCtx & { delivered: StoredReceipt[] }> {
   const names = (await store.list("hf/res")).filter((e) => !e.dir && /^[0-9a-f]{40}\.json$/.test(e.name)).map((e) => e.name);
   const receipts = new Map<string, StoredReceipt>();
   for (let i = 0; i < names.length; i += 12) {
@@ -308,12 +308,35 @@ export async function proofContext(store: Store, source: Source, idKey: string, 
   // The budget starts with the first file to hash, not before the listing.
   let until = 0;
   return {
+    delivered: [...receipts.values()],
     receipt: (group, listenName) => receipts.get(receiptKey(group, listenName)) ?? null,
     hashOf: (item) => {
       if (!until) until = Date.now() + budgetMs;
       return hashOf(store, source, idKey, item, until).catch(() => null);
     },
   };
+}
+
+/** A delivery not imported yet is "open" this long; later it counts as old (the pick-up warns, but stops re-reading for it). */
+const PENDING_MS = 24 * 3600_000;
+
+/**
+ * Deliveries that count but whose version the catalog does not list yet
+ * (its info text was not readable, its checksum still open, …): `open` ones
+ * from the last day, for which the pick-up keeps re-reading, and `old` ones.
+ */
+export function pendingImports(delivered: StoredReceipt[], catalog: Catalog, now = Date.now()): { open: number; old: number } {
+  const takes = new Map<string, CatTake>();
+  for (const song of catalog.songs) for (const take of song.takes) takes.set(take.src, take);
+  let open = 0;
+  let old = 0;
+  for (const r of delivered) {
+    const vkey = variantKey(r.manifest.variante ?? "");
+    if (takes.get(r.group)?.entries.some((e) => e.kind === "production" && e.num === r.manifest.version && vkeyOf(e) === vkey)) continue;
+    if (now - r.at < PENDING_MS) open++;
+    else old++;
+  }
+  return { open, old };
 }
 
 // ── Records and states ───────────────────────────────────────────────────
@@ -369,15 +392,15 @@ export async function moveTo(
   throw Error("Storage busy");
 }
 
-/** Every package with the slot it holds, newest first (each read once). */
-async function packagesWithSlots(store: Store): Promise<{ view: PackageView; slot: string }[]> {
+/** Every package with the slot it holds and the request that made it, newest first (each read once). */
+async function packagesWithSlots(store: Store): Promise<{ view: PackageView; slot: string; request: string }[]> {
   const names = (await store.list("hf/pkg")).filter((e) => !e.dir && /^[0-9a-f]{64}\.json$/.test(e.name)).map((e) => e.name.slice(0, 64));
-  const out: { view: PackageView; slot: string }[] = [];
+  const out: { view: PackageView; slot: string; request: string }[] = [];
   for (let i = 0; i < names.length; i += 12) {
     const part = await Promise.all(
       names.slice(i, i + 12).map(async (id) => {
         const [record, events] = await Promise.all([readRecord(store, id), readEvents(store, id)]);
-        return record ? { view: toView(id, record, events), slot: record.slot } : null;
+        return record ? { view: toView(id, record, events), slot: record.slot, request: record.request } : null;
       }),
     );
     for (const v of part) if (v) out.push(v);
@@ -499,8 +522,11 @@ export async function authorize(
 
   const slot = slotOf(take.src, vkey);
   // The same rules as handoffOverview (which only reports them).
-  for (const { view: o, slot: held } of await packagesWithSlots(store)) {
+  for (const { view: o, slot: held, request: by } of await packagesWithSlots(store)) {
     if (o.entryId !== entry.id && held !== slot) continue;
+    // The same request, stored by a parallel call that has not saved its
+    // request id yet: that package is the answer, never a refusal.
+    if (by === request) return { ok: true, value: o };
     if (!TERMINAL.has(o.state)) return refuse(409, "Für diese Variante läuft schon ein Änderungspaket.");
     if (o.state === "geliefert" && o.delivered !== null && o.delivered > num) {
       return refuse(409, "Die nächste Fassung ist schon geliefert. Bitte erst „Ordner neu einlesen“.");
@@ -550,6 +576,10 @@ export async function authorize(
   // whose package was never stored within SLOT_GRACE_MS (a call that died).
   for (let i = 0; i < 4; i++) {
     const cur = await currentSlot(store, slot);
+    // A generation that is listed but cannot be read counts as taken: it is
+    // never passed over (the stores publish whole documents only, so this is
+    // a fault to retry, not a free slot).
+    if (cur && !cur.doc) return refuse(503, "Die Belegung dieser Variante ist gerade nicht lesbar. Bitte gleich noch einmal.");
     if (cur?.doc) {
       const held = cur.doc;
       const holder = await readRecord(store, held.pkgId);
@@ -582,13 +612,17 @@ export async function authorize(
   return refuse(409, "Für diese Variante läuft schon ein Änderungspaket.");
 }
 
-/** The newest generation of a slot and its document (null: none yet). */
+/** The newest generation of a slot and its document (null: none yet; doc null: listed but not readable, after a few tries). */
 async function currentSlot(store: Store, slot: string): Promise<{ gen: number; doc: Slot | null } | null> {
   const gens = (await store.list(slotDir(slot))).filter((e) => !e.dir && /^\d{6}\.json$/.test(e.name)).map((e) => Number(e.name.slice(0, 6)));
   if (!gens.length) return null;
   const gen = Math.max(...gens);
-  const doc = await getJSON<Slot>(store, slotGenKey(slot, gen));
-  return { gen, doc: doc && typeof doc.pkgId === "string" && typeof doc.request === "string" ? doc : null };
+  for (let i = 0; ; i++) {
+    const doc = await getJSON<Slot>(store, slotGenKey(slot, gen)).catch(() => null);
+    if (doc && typeof doc.pkgId === "string" && HEX64.test(doc.pkgId) && typeof doc.request === "string") return { gen, doc };
+    if (i >= 4) return { gen, doc: null };
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 /** The view of a package another call is storing right now (about 3 s), or null. */

@@ -3,7 +3,7 @@
 // temp-dir stores; no network.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -324,6 +324,37 @@ test("FileStore create-once and key checks", async () => {
     assert.deepEqual(await getJSON(store, "config/x.json"), { a: 1 });
     await assert.rejects(() => store.get("../outside.json"));
     await assert.rejects(() => store.get("/abs.json"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FileStore create-once publishes whole documents: a key that is listed reads complete, one writer wins, no temp files stay", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mix-store-"));
+  try {
+    const store = new FileStore(dir);
+    // Large enough that a file created before its bytes are written would be seen half-written.
+    const docs = Array.from({ length: 8 }, (_, i) => JSON.stringify({ n: i, fill: String(i).repeat(1 << 20) }));
+    const seen = [];
+    let writing = true;
+    const reader = (async () => {
+      while (writing) {
+        if ((await store.list("hf/open/s")).some((e) => e.name === "000001.json")) {
+          const got = await store.get("hf/open/s/000001.json");
+          seen.push(got === null ? "" : new TextDecoder().decode(got));
+        }
+        await new Promise((r) => setImmediate(r));
+      }
+    })();
+    const wins = await Promise.all(docs.map((d) => store.put("hf/open/s/000001.json", d, { ifAbsent: true })));
+    writing = false;
+    await reader;
+    assert.equal(wins.filter(Boolean).length, 1, "exactly one writer creates it");
+    const stored = new TextDecoder().decode(await store.get("hf/open/s/000001.json"));
+    assert.equal(stored, docs[wins.indexOf(true)], "the winner's document, complete");
+    assert.ok(seen.every((t) => t === stored), `a listed key always reads whole (${seen.filter((t) => t !== stored).length} partial reads)`);
+    assert.deepEqual(readdirSync(join(dir, "hf", "open", "s")), ["000001.json"], "no temp files left");
+    assert.deepEqual((await store.list("hf/open/s")).map((e) => e.name), ["000001.json"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

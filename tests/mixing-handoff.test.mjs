@@ -3,12 +3,12 @@
 // made-up names only. Run: node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { allEntries, checkSourceFile, forgetBindings, syncCatalog } from "../src/lib/mixing/catalog.ts";
 import { DirSource, idOf } from "../src/lib/mixing/dirsource.ts";
@@ -24,6 +24,7 @@ import {
   listPackages,
   moveTo,
   packageId,
+  pendingImports,
   proofContext,
   readPackage,
   receiptKey,
@@ -31,7 +32,7 @@ import {
 } from "../src/lib/mixing/handoff.ts";
 import { PlaceholderSource, PLACEHOLDER_PRODUCTION_PILOT, PLACEHOLDER_ROOT, placeholderWav } from "../src/lib/mixing/placeholder.ts";
 import { listenParts, saysMixWithoutMaster } from "../src/lib/mixing/production.ts";
-import { MemoryStore } from "../src/lib/mixing/store.ts";
+import { FileStore, MemoryStore } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
 import * as pickup from "../tools/mixing-handoff/abholung.mjs";
 
@@ -362,6 +363,105 @@ test("parallel authorisations with two request ids at one moment: one package, t
   assert.equal((await readPackage(w.store, won[0].value.pkgId)).state, "freigegeben", "the package stays stored");
 });
 
+test("the same request again gets its package even when its request id was never saved (the call stopped before that), also once picked up", async () => {
+  const w = await world();
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Nochmal dieselbe Anfrage", 2);
+  const request = newRequest();
+  const ask = (requestId, now) => authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId }, now);
+  const first = await ask(request, NOW);
+  assert.ok(first.ok, first.text);
+  const saved = `hf/req/${hex(Buffer.from("req|" + request, "utf8")).slice(0, 40)}.json`;
+  assert.ok(await w.store.get(saved), "the request id is saved");
+  await w.store.del([saved]);
+  const again = await ask(request, NOW + 5000);
+  assert.ok(again.ok, again.text);
+  assert.equal(again.value.pkgId, first.value.pkgId);
+  await moveTo(w.store, first.value.pkgId, "abgeholt");
+  const later = await ask(request, NOW + 9000);
+  assert.ok(later.ok, later.text);
+  assert.deepEqual([later.value.pkgId, later.value.state], [first.value.pkgId, "abgeholt"]);
+  assert.equal((await ask(newRequest(), NOW + 9000)).status, 409, "another request is still refused");
+  assert.equal((await listPackages(w.store)).length, 1);
+});
+
+test("pending imports: a delivery that counts but is not in the catalog yet is open for a day, then old; imported, it is none", async () => {
+  const w = await world();
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Bis zum Einlesen", 6);
+  const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  await moveTo(w.store, p.value.pkgId, "abgeholt");
+  const none = await proofContext(w.store, w.src, ID_KEY);
+  assert.deepEqual(pendingImports(none.delivered, w.catalog, NOW), { open: 0, old: 0 }, "nothing delivered yet");
+  const good = manifest(w, { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: hex(placeholderWav("ph-q1-h", 24, 0.5)) });
+  assert.ok((await acceptResult(w.store, good, NOW)).ok);
+  const { delivered } = await proofContext(w.store, w.src, ID_KEY);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(pendingImports(delivered, w.catalog, NOW + 60_000), { open: 1, old: 0 }, "the catalog before the re-read");
+  assert.deepEqual(pendingImports(delivered, w.catalog, NOW + 25 * 3600_000), { open: 0, old: 1 }, "after a day");
+  assert.deepEqual(pendingImports(delivered, await w.sync(), NOW + 60_000), { open: 0, old: 0 }, "imported");
+});
+
+test("authorising: a slot generation that is listed but cannot be read is never passed over; a short read fault is retried", async () => {
+  class Flaky extends MemoryStore {
+    flakyKey = "";
+    flaky = 0;
+    async get(key) {
+      if (key === this.flakyKey && this.flaky > 0) {
+        this.flaky--;
+        return new TextEncoder().encode("{");
+      }
+      return super.get(key);
+    }
+  }
+  const w = await world(new PlaceholderSource(), new Flaky());
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Unlesbar", 1);
+  const slot = hex(Buffer.from(`slot|${v1.take.src}|originalorgel`, "utf8")).slice(0, 40);
+  const gen1 = `hf/open/${slot}/000001.json`;
+  const ask = () => authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  for (const bad of ["{", "", JSON.stringify({ pkgId: "zz", request: "x".repeat(40) }), JSON.stringify({ pkgId: "e".repeat(64) })]) {
+    await w.store.put(gen1, bad);
+    const r = await ask();
+    assert.equal(r.status, 503, `${JSON.stringify(bad)}: ${r.text}`);
+    assert.match(r.text, /Belegung dieser Variante ist gerade nicht lesbar/);
+    assert.equal(await w.store.get(`hf/open/${slot}/000002.json`), null, "no new generation over it");
+    assert.deepEqual(await listPackages(w.store), []);
+  }
+  // Readable after a few failed reads (a slot left by a call that died long ago): taken over as before.
+  await w.store.put(gen1, JSON.stringify({ pkgId: "e".repeat(64), request: "x".repeat(40), at: NOW, wall: Date.now() - 61_000 }));
+  w.store.flakyKey = gen1;
+  w.store.flaky = 3;
+  const r = await ask();
+  assert.ok(r.ok, r.text);
+  assert.equal(w.store.flaky, 0);
+  assert.equal(JSON.parse(new TextDecoder().decode(await w.store.get(`hf/open/${slot}/000002.json`))).pkgId, r.value.pkgId);
+});
+
+test("authorising on the local file store: parallel calls of three requests and their retries leave one package; every call of its request gets it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hf-filestore-"));
+  try {
+    const w = await world(new PlaceholderSource(), new FileStore(dir));
+    const v1 = byCode(w.catalog, "V1 Originalorgel");
+    const a = await acceptedNote(w.store, v1, "Lokal gleichzeitig", 1);
+    const reqs = [newRequest(), newRequest(), newRequest()];
+    const calls = [0, 1, 2, 0, 1, 2, 0, 1].map((k, i) => [reqs[k], NOW + i * 1000]);
+    const rs = await Promise.all(calls.map(([requestId, now]) => authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId }, now)));
+    const at = rs.findIndex((r) => r.ok);
+    assert.ok(at >= 0, rs.map((r) => r.text ?? "ok").join(" | "));
+    const winner = calls[at][0];
+    rs.forEach((r, i) => {
+      if (calls[i][0] === winner) assert.ok(r.ok && r.value.pkgId === rs[at].value.pkgId, `call ${i} of the winning request: ${r.text ?? r.value.pkgId}`);
+      else assert.equal(r.status, 409, `call ${i}: ${r.text ?? "ok"}`);
+    });
+    assert.deepEqual((await listPackages(w.store)).map((x) => x.pkgId), [rs[at].value.pkgId], "exactly one package");
+    const slot = hex(Buffer.from(`slot|${v1.take.src}|originalorgel`, "utf8")).slice(0, 40);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "hf", "open", slot)), ["000001.json"], "one generation, no half-written files left");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pick-up script: same canonical form and package id as the portal; test and live queues stay apart", async () => {
   const w = await world();
   const v1 = byCode(w.catalog, "V1 Originalorgel");
@@ -463,7 +563,12 @@ test("authorising: a package is stored only once its slot names it; parallel cal
   const won = rs.filter((r) => r.ok);
   assert.ok(won.length >= 1, rs.map((r) => r.text ?? "ok").join(" | "));
   assert.equal(new Set(won.map((r) => r.value.pkgId)).size, 1, "every success names the same package");
-  assert.ok(rs.every((r) => r.ok || r.status === 409), rs.map((r) => r.status ?? "ok").join(" | "));
+  // Every call of the winning request gets the package (never a conflict with itself), every other one a conflict.
+  const winner = calls[rs.indexOf(won[0])][0];
+  rs.forEach((r, i) => {
+    if (calls[i][0] === winner) assert.ok(r.ok, `call ${i} of the winning request: ${r.text}`);
+    else assert.equal(r.status, 409, `call ${i}: ${r.text ?? "ok"}`);
+  });
   assert.deepEqual((await listPackages(w.store)).map((x) => x.pkgId), [won[0].value.pkgId], "exactly one package, never a refused one");
   assert.deepEqual(violations, [], "no package was stored before its slot named it");
 });
@@ -656,49 +761,48 @@ test("pick-up script: the config is checked, the CLI refuses with a fixed text, 
   }
 });
 
-test("pick-up script: one run at a time (owner token, process check, takeover only of a dead run's lock)", () => {
+test("pick-up script: one run at a time; the lock lives exactly as long as its process, whatever its age, and is free once it ends, also killed", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-lock-"));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-lock-"));
+  let child = null;
   try {
-    const lockFile = path.join(dir, "abholung.lock");
-    const mutex = path.join(dir, "abholung.lock.takeover");
-    const h1 = pickup.takeLock(dir);
+    const h1 = await pickup.takeLock(dir);
     assert.ok(h1);
-    assert.equal(pickup.takeLock(dir), null, "held by a running process");
-    pickup.dropLock({ file: h1.file, token: "fremd" });
-    assert.ok(fs.existsSync(lockFile), "only the owner removes it");
-    pickup.dropLock(h1);
-    assert.ok(!fs.existsSync(lockFile));
+    assert.equal(await pickup.takeLock(dir), null, "held by a running run");
+    const h0 = await pickup.takeLock(other);
+    assert.ok(h0, "another queue folder has its own lock");
+    await pickup.dropLock(h0);
+    await pickup.dropLock(h1);
+    const h2 = await pickup.takeLock(dir);
+    assert.ok(h2, "free again once dropped");
+    await pickup.dropLock(h2);
+    assert.deepEqual(fs.readdirSync(dir), [], "no file in the queue folder");
 
-    // Left over by a run that is gone: taken over, with a new owner.
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
-    fs.writeFileSync(lockFile, JSON.stringify({ pid: dead, token: "alt", at: Date.now() }));
-    const h2 = pickup.takeLock(dir);
-    assert.ok(h2, "a dead run's lock is taken over");
-    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, h2.token);
-    assert.ok(!fs.existsSync(mutex), "the takeover folder is gone again");
-    assert.equal(pickup.takeLock(dir), null, "and now it is held again");
-    pickup.dropLock(h2);
-
-    // Another run is taking it over right now: wait for the next run.
-    fs.writeFileSync(lockFile, JSON.stringify({ pid: dead, token: "alt", at: Date.now() }));
-    fs.mkdirSync(mutex);
-    assert.equal(pickup.takeLock(dir), null);
-    fs.rmdirSync(mutex);
-
-    // The previous version's format, by a running process: held. Not a time limit of 15 minutes any more.
-    fs.writeFileSync(lockFile, `${process.pid} ${new Date(Date.now() - 3600_000).toISOString()}`);
-    assert.equal(pickup.takeLock(dir), null);
-    // Being written right now: held; left half-written long ago: taken over.
-    fs.writeFileSync(lockFile, "{");
-    assert.equal(pickup.takeLock(dir), null);
-    const old = new Date(Date.now() - 120_000);
-    fs.utimesSync(lockFile, old, old);
-    const h3 = pickup.takeLock(dir);
-    assert.ok(h3);
-    pickup.dropLock(h3);
-    assert.ok(!fs.existsSync(lockFile));
+    // Another process holds it: never taken over while it lives, however
+    // long (no age, no process id); killed hard, it is free at once.
+    const script = fileURLToPath(new URL("../tools/mixing-handoff/abholung.mjs", import.meta.url));
+    const holder = `import(${JSON.stringify(pathToFileURL(script).href)}).then(async (m) => { const h = await m.takeLock(process.argv[1]); if (!h) process.exit(3); h.server.ref(); process.stdout.write("held\\n"); });`;
+    child = spawn(process.execPath, ["-e", holder, dir], { stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise((resolve, reject) => {
+      child.stdout.on("data", (d) => String(d).includes("held") && resolve());
+      child.once("exit", (code) => reject(Error(`holder ended (${code})`)));
+    });
+    assert.equal(await pickup.takeLock(dir), null, "held by another living process");
+    const ended = new Promise((r) => child.once("exit", r));
+    child.kill("SIGKILL");
+    await ended;
+    child = null;
+    let h3 = null;
+    for (let i = 0; i < 20 && !h3; i++) {
+      h3 = await pickup.takeLock(dir);
+      if (!h3) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(h3, "a run that was killed leaves nothing behind");
+    await pickup.dropLock(h3);
   } finally {
+    child?.kill("SIGKILL");
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
   }
 });
 
@@ -728,6 +832,55 @@ test("pick-up script: moves never overwrite, and a file the queue takes in betwe
     assert.equal(pickup.moveNoClobber(path.join(inbox, "r.json"), path.join(withdrawn, "r.json")), false);
     assert.equal(fs.existsSync(path.join(withdrawn, "r.json")), false, "our copy goes again");
     assert.equal(fs.readFileSync(path.join(claimed, "r.json"), "utf8"), "paket", "the queue keeps it");
+  } finally {
+    fs.unlinkSync = unlink;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pick-up script: a move that stopped after its link (the run ended there) is completed by the next one, never doubled", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-rest-"));
+  const unlink = fs.unlinkSync;
+  const [inbox, withdrawn, claimed] = ["inbox", "withdrawn", "claimed"].map((f) => path.join(dir, f));
+  const at = (folder, name) => path.join(folder, name);
+  const read = (folder, name) => (fs.existsSync(at(folder, name)) ? fs.readFileSync(at(folder, name), "utf8") : null);
+  // The queue claims the source between the check and the removal of its old name.
+  const queueTakes = (name) => {
+    fs.unlinkSync = (p) => {
+      fs.unlinkSync = unlink;
+      fs.renameSync(p, at(claimed, name));
+      return unlink(p);
+    };
+  };
+  try {
+    for (const f of [inbox, withdrawn, claimed]) fs.mkdirSync(f);
+    // The same file under both names: only the old name goes.
+    fs.writeFileSync(at(inbox, "a.json"), "paket-a");
+    fs.linkSync(at(inbox, "a.json"), at(withdrawn, "a.json"));
+    assert.equal(pickup.moveNoClobber(at(inbox, "a.json"), at(withdrawn, "a.json")), true);
+    assert.deepEqual([read(inbox, "a.json"), read(withdrawn, "a.json")], [null, "paket-a"]);
+    // Another file with exactly the same bytes: the same.
+    fs.writeFileSync(at(inbox, "b.json"), "paket-b");
+    fs.writeFileSync(at(withdrawn, "b.json"), "paket-b");
+    assert.equal(pickup.moveNoClobber(at(inbox, "b.json"), at(withdrawn, "b.json")), true);
+    assert.deepEqual([read(inbox, "b.json"), read(withdrawn, "b.json")], [null, "paket-b"]);
+    // The queue takes it while the rest is completed: our link goes, the file is where the queue put it.
+    fs.writeFileSync(at(inbox, "c.json"), "paket-c");
+    fs.linkSync(at(inbox, "c.json"), at(withdrawn, "c.json"));
+    queueTakes("c.json");
+    assert.equal(pickup.moveNoClobber(at(inbox, "c.json"), at(withdrawn, "c.json")), false);
+    assert.deepEqual([read(inbox, "c.json"), read(withdrawn, "c.json"), read(claimed, "c.json")], [null, null, "paket-c"]);
+    // A copy that was there before (not our link) stays, also then.
+    fs.writeFileSync(at(inbox, "d.json"), "paket-d");
+    fs.writeFileSync(at(withdrawn, "d.json"), "paket-d");
+    queueTakes("d.json");
+    assert.equal(pickup.moveNoClobber(at(inbox, "d.json"), at(withdrawn, "d.json")), false);
+    assert.deepEqual([read(inbox, "d.json"), read(withdrawn, "d.json"), read(claimed, "d.json")], [null, "paket-d", "paket-d"]);
+    // Other bytes: refused, both stay.
+    fs.writeFileSync(at(inbox, "e.json"), "paket-e");
+    fs.writeFileSync(at(withdrawn, "e.json"), "paket-e, anders");
+    assert.throws(() => pickup.moveNoClobber(at(inbox, "e.json"), at(withdrawn, "e.json")), /Ziel existiert schon/);
+    assert.deepEqual([read(inbox, "e.json"), read(withdrawn, "e.json")], ["paket-e", "paket-e, anders"]);
   } finally {
     fs.unlinkSync = unlink;
     fs.rmSync(dir, { recursive: true, force: true });

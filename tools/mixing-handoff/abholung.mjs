@@ -14,12 +14,13 @@
 // One run: sign in as admin, copy newly authorised packages into inbox/
 // (written under another name, then linked into place), confirm the pick-up,
 // report what the queue did with them, carry out withdrawals, then upload new
-// result manifests (results/*.json), re-read the folders until a re-read
-// after an accepted delivery went through, write eintraege.json (entry ids
+// result manifests (results/*.json), re-read the folders after an accepted
+// delivery until the portal lists it (over later runs if need be), write eintraege.json (entry ids
 // for deliveries without package), sign out. Every step can be repeated:
 // nothing is sent twice in a way that changes anything.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -27,8 +28,6 @@ export const FOLDERS = ["inbox", "claimed", "results", "done", "failed", "withdr
 const HEX64 = /^[0-9a-f]{64}$/;
 const RESULT_RE = /^(?:[0-9a-f]{64}|ohne-paket-[A-Za-z0-9_-]{22}-V\d{1,3})\.json$/;
 const ENDED = new Set(["zurueckgezogen", "fehlgeschlagen", "geliefert"]);
-/** No run takes this long: a lock this old is left over even if its process id is in use again. */
-const LOCK_MAX_MS = 12 * 3600_000;
 
 /** Canonical JSON, the same rule as src/lib/mixing/handoff.ts (whole numbers only). */
 export function canonical(value) {
@@ -83,27 +82,47 @@ function where(root, name) {
 /** The queue published a result for this package (it counts, even after a withdrawal request). */
 const hasResult = (root, name) => fs.existsSync(path.join(root, "results", name));
 
+/** "link": both names are the same file (one a hard link of the other); "copy": the same bytes; else false. */
+function sameFile(a, b) {
+  const [x, y] = [fs.statSync(a, { bigint: true }), fs.statSync(b, { bigint: true })];
+  if (x.ino !== 0n && x.dev === y.dev && x.ino === y.ino) return "link";
+  return x.size === y.size && fs.readFileSync(a).equals(fs.readFileSync(b)) ? "copy" : false;
+}
+
 /**
  * Move a file on the same disk, never over an existing one, in one step the
  * file system decides: a hard link at the target (fails when it exists),
  * then the source name goes. False when the source is gone; also when the
  * queue took the source in between (renamed it away before we removed it):
  * then our link at the target goes again, and the file is where the queue put it.
+ * A move that stopped after the link (the run ended there) is completed: the
+ * target is then the very same file, and only the source name goes. So is
+ * one whose target already holds exactly the same bytes.
  */
 export function moveNoClobber(from, to) {
+  // Is the target a link made by a move of ours (it goes again if the queue took the source)?
+  let ours = true;
   try {
     fs.linkSync(from, to);
   } catch (e) {
-    if (e.code === "EEXIST") throw Error(`Ziel existiert schon: ${path.basename(path.dirname(to))}/${path.basename(to)}`);
     if (e.code === "ENOENT" && !fs.existsSync(from)) return false;
-    throw e;
+    if (e.code !== "EEXIST") throw e;
+    let same;
+    try {
+      same = sameFile(from, to);
+    } catch (e2) {
+      if (e2.code === "ENOENT" && !fs.existsSync(from)) return false;
+      throw e2;
+    }
+    if (!same) throw Error(`Ziel existiert schon: ${path.basename(path.dirname(to))}/${path.basename(to)}`);
+    ours = same === "link";
   }
   try {
     fs.unlinkSync(from);
     return true;
   } catch (e) {
     if (e.code !== "ENOENT") throw e;
-    fs.rmSync(to, { force: true });
+    if (ours) fs.rmSync(to, { force: true });
     return false;
   }
 }
@@ -120,92 +139,48 @@ function placeNew(root, folder, name, text) {
 }
 
 // ── One run at a time ────────────────────────────────────────────────────
+//
+// The lock is a local pipe (Windows) or socket that the run listens on. The
+// system keeps it exactly as long as that process lives (also while the PC
+// sleeps) and frees it when the process ends in any way, crashes included.
+// No process id and no age decide, so a living run is never taken over and a
+// reused process id never blocks. It holds per queue folder on this computer
+// (the pick-up runs on the studio PC only). Only Windows and Linux have such
+// names that no file outlives; elsewhere the script does not run.
 
-/** Is a process with this id running? (EPERM: it runs, under another user.) */
-function alive(pid) {
+/** The lock's name for a queue folder. */
+export function lockName(dir) {
+  let real = path.resolve(dir);
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM";
-  }
-}
-
-/** The lock's owner ({pid, token, at}), null when there is none. */
-function readLock(file) {
-  let text;
-  let mtime;
-  try {
-    text = fs.readFileSync(file, "utf8");
-    mtime = fs.statSync(file).mtimeMs;
-  } catch (e) {
-    if (e.code === "ENOENT") return null;
-    throw e;
-  }
-  try {
-    const d = JSON.parse(text);
-    if (Number.isSafeInteger(d.pid) && d.pid > 0 && typeof d.token === "string" && Number.isFinite(d.at)) return { pid: d.pid, token: d.token, at: d.at };
+    real = fs.realpathSync.native(real);
   } catch {
-    /* older format or being written */
+    /* not there yet: the plain path */
   }
-  const old = /^(\d+) (\S+)$/.exec(text.trim());
-  if (old && Number.isFinite(Date.parse(old[2]))) return { pid: Number(old[1]), token: text, at: Date.parse(old[2]) };
-  // Unreadable: somebody is writing it right now, or it was left half-written.
-  return { pid: 0, token: text, at: mtime };
+  const id = sha256(process.platform === "win32" ? real.toLowerCase() : real).slice(0, 32);
+  if (process.platform === "win32") return `\\\\.\\pipe\\typhoon-abholung-${id}`;
+  if (process.platform === "linux") return `\0typhoon-abholung-${id}`;
+  throw Error("Abholung läuft nur unter Windows oder Linux");
 }
 
-const staleLock = (h, now = Date.now()) => (h.pid > 0 ? !alive(h.pid) || now - h.at > LOCK_MAX_MS : now - h.at > 60_000);
-
-/**
- * Take the run lock in <dir>: created only if absent. A lock whose process is
- * gone is taken over, under a create-only takeover folder and only if it is
- * still the very lock judged left over, so two runs never both take it.
- * Returns the handle for dropLock, or null when another run holds it.
- */
-export function takeLock(dir) {
-  const file = path.join(dir, "abholung.lock");
-  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
-  const body = JSON.stringify({ pid: process.pid, token, at: Date.now() });
-  for (let i = 0; i < 2; i++) {
-    try {
-      fs.writeFileSync(file, body, { flag: "wx" });
-      return { file, token };
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-    }
-    const held = readLock(file);
-    if (!held) continue; // released just now
-    if (!staleLock(held)) return null;
-    const mutex = path.join(dir, "abholung.lock.takeover");
-    try {
-      fs.mkdirSync(mutex);
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      // A takeover takes milliseconds: an old folder was left by a crash; the next run may go.
-      try {
-        if (Date.now() - fs.statSync(mutex).mtimeMs > 120_000) fs.rmdirSync(mutex);
-      } catch {
-        /* gone already */
-      }
-      return null;
-    }
-    try {
-      const again = readLock(file);
-      if (again && (again.token !== held.token || again.pid !== held.pid || again.at !== held.at)) return null;
-      const tmp = `${file}.${token}.part`;
-      fs.writeFileSync(tmp, body, { flag: "wx" });
-      fs.renameSync(tmp, file);
-      return { file, token };
-    } finally {
-      fs.rmdirSync(mutex);
-    }
+/** Take the run lock of the queue in <dir>: the handle for dropLock, or null when another run holds it. */
+export async function takeLock(dir) {
+  const name = lockName(dir);
+  const server = net.createServer((c) => c.destroy());
+  const err = await new Promise((resolve) => {
+    server.once("error", resolve);
+    server.listen({ path: name, exclusive: true }, () => resolve(null));
+  });
+  if (err) {
+    if (err.code === "EADDRINUSE") return null;
+    throw err;
   }
-  return null;
+  server.unref();
+  return { server, name };
 }
 
-/** Remove the lock, only if it is still ours. */
+/** Free the lock. */
 export function dropLock(handle) {
-  if (readLock(handle.file)?.token === handle.token) fs.rmSync(handle.file, { force: true });
+  return new Promise((resolve) => handle.server.close(() => resolve()));
 }
 
 // ── Portal ───────────────────────────────────────────────────────────────
@@ -281,7 +256,7 @@ export async function run(config, log = console.log) {
   for (const f of [...FOLDERS, "_bin", path.join("_bin", "tmp")]) fs.mkdirSync(path.join(root, f), { recursive: true });
 
   // One run at a time (see takeLock).
-  const lock = takeLock(path.join(root, "_bin"));
+  const lock = await takeLock(root);
   if (!lock) {
     log("LÄUFT SCHON: anderer Lauf aktiv");
     return 75;
@@ -298,9 +273,9 @@ export async function run(config, log = console.log) {
     const list = await p.req("/api/mixing/admin/handoff");
     if (list.status !== 200 || !Array.isArray(list.data?.packages)) throw Error(`Paketliste nicht lesbar (${list.status})`);
     const post = (body) => p.req("/api/mixing/admin/handoff", { method: "POST", body });
-    for (const view of list.data.packages) {
+    /** One package: 0, or 1 when it could not be handled as it should. */
+    const onePackage = async (view) => {
       const id = view.pkgId;
-      if (!HEX64.test(id)) continue;
       const file = `${id}.json`;
       let at = where(root, file);
       const requested = fs.existsSync(path.join(root, "withdrawn", `${id}.request`));
@@ -311,7 +286,7 @@ export async function run(config, log = console.log) {
           const why = got.status === 200 ? refusal(got.data?.pkg, mode) : `nicht lesbar (${got.status})`;
           if (why) {
             log(`PAKET ${id}: übersprungen, ${why}`);
-            continue;
+            return 0;
           }
           placeNew(root, "inbox", file, canonical(got.data.pkg));
           at = "inbox";
@@ -325,13 +300,13 @@ export async function run(config, log = console.log) {
           if (now?.status === 200 && now.data?.state === "zurueckgezogen") view.state = "zurueckgezogen";
           else {
             log(`PAKET ${id}: Abholung nicht bestätigt (${ack.status} ${ack.data?.error ?? ""})`.trim());
-            rc = 1;
-            continue;
+            return 1;
           }
         }
       }
 
       if (view.state === "rueckzug-angefragt" || view.state === "zurueckgezogen") {
+        // Also completes a move that an earlier run began but did not finish.
         if (at === "inbox" && moveNoClobber(path.join(root, "inbox", file), path.join(root, "withdrawn", file))) at = "withdrawn";
         else if (at === "inbox") at = where(root, file);
         // Taken over already: only ask (the queue moves it itself, or publishes anyway).
@@ -350,7 +325,7 @@ export async function run(config, log = console.log) {
           else if (at === "withdrawn") await report(post, id, "zurueckgezogen", log);
           else if (at === "failed") await report(post, id, "fehlgeschlagen", log);
         }
-        continue;
+        return 0;
       }
 
       if (view.state === "abgeholt" || view.state === "in-arbeit") {
@@ -358,6 +333,17 @@ export async function run(config, log = console.log) {
         if (at === "failed" && !result) await report(post, id, "fehlgeschlagen", log);
         else if (at === "withdrawn" && !result) await report(post, id, "zurueckgezogen", log);
         else if (view.state === "abgeholt" && (at === "claimed" || at === "done")) await report(post, id, "in-arbeit", log);
+      }
+      return 0;
+    };
+    for (const view of list.data.packages) {
+      if (!HEX64.test(view.pkgId)) continue;
+      // One package that cannot be handled now never stops the others or the results.
+      try {
+        rc = Math.max(rc, await onePackage(view));
+      } catch (e) {
+        log(`PAKET ${view.pkgId}: nicht bearbeitet (${e instanceof Error ? e.message : "unbekannt"}), nächster Lauf versucht es wieder`);
+        rc = 1;
       }
     }
 
@@ -407,13 +393,22 @@ export async function run(config, log = console.log) {
     fs.writeFileSync(statePath + ".part", JSON.stringify(sent, null, 1));
     fs.renameSync(statePath + ".part", statePath);
 
-    // 3. A delivery accepted (now or in a run whose re-read failed): re-read
-    // the folders (the admin sees it, the band does not).
+    // 3. A delivery accepted (now or in a run whose re-read did not take it
+    // in): re-read the folders (the admin sees it, the band does not). The
+    // flag goes only once the portal lists every accepted delivery of the
+    // last day (pending 0); until then every run reads again.
     if (fs.existsSync(syncFlag)) {
       const sync = await p.req("/api/mixing/admin/sync", { method: "POST", body: {} });
-      log(sync.status === 200 ? `EINGELESEN: ${sync.data.added} neu, ${sync.data.warnings?.length ?? 0} Hinweise` : `EINLESEN fehlgeschlagen (${sync.status}), nächster Lauf versucht es wieder`);
-      if (sync.status === 200) fs.rmSync(syncFlag, { force: true });
-      else rc = 1;
+      if (sync.status !== 200) {
+        log(`EINLESEN fehlgeschlagen (${sync.status}), nächster Lauf versucht es wieder`);
+        rc = 1;
+      } else {
+        const open = sync.data?.pending;
+        log(`EINGELESEN: ${sync.data?.added} neu, ${sync.data?.warnings?.length ?? 0} Hinweise`);
+        if (open === 0) fs.rmSync(syncFlag, { force: true });
+        else log(`EINLESEN OFFEN: ${Number.isInteger(open) ? open : "?"} gelieferte Fassung(en) noch nicht übernommen, nächster Lauf liest wieder ein`);
+        if (sync.data?.pendingOld > 0) log(`ACHTUNG: ${sync.data.pendingOld} gelieferte Fassung(en) seit über einem Tag nicht übernommen, bitte die Hinweise im Portal prüfen`);
+      }
     }
 
     // 4. Entry ids of the production versions (for deliveries without package).
@@ -430,7 +425,7 @@ export async function run(config, log = console.log) {
     }
   } finally {
     if (p.signedIn) await p.req("/api/mixing/session", { method: "DELETE", body: {} }).catch(() => undefined);
-    dropLock(lock);
+    await dropLock(lock);
   }
   return rc;
 }

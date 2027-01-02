@@ -296,8 +296,19 @@ await check("withdrawal while waiting in inbox: moved to withdrawn, confirmed", 
   const [ws, w] = await handoff("withdraw", { pkgId: id });
   assert.equal(ws, 200);
   assert.equal(w.state, "rueckzug-angefragt", "picked up already: a request");
-  await pickUp();
+  // Something else already lies in withdrawn/ under its name: that package waits, reported, nothing overwritten.
+  fs.writeFileSync(q("withdrawn", `${id}.json`), "etwas anderes");
+  assert.equal(await pickUp(), 1, lines.join(" | "));
+  assert.ok(lines.some((l) => l.startsWith(`PAKET ${id}: nicht bearbeitet (Ziel existiert schon`)), lines.join(" | "));
+  assert.equal(fs.readFileSync(q("withdrawn", `${id}.json`), "utf8"), "etwas anderes");
+  assert.ok(fs.existsSync(q("inbox", `${id}.json`)));
+  assert.equal(await stateOf(id), "rueckzug-angefragt");
+  // A run that ended right after linking it into withdrawn/: the next run completes the move.
+  fs.rmSync(q("withdrawn", `${id}.json`));
+  fs.linkSync(q("inbox", `${id}.json`), q("withdrawn", `${id}.json`));
+  assert.equal(await pickUp(), 0, lines.join(" | "));
   assert.ok(fs.existsSync(q("withdrawn", `${id}.json`)) && !fs.existsSync(q("inbox", `${id}.json`)), lines.join(" | "));
+  assert.equal(packageId(JSON.parse(fs.readFileSync(q("withdrawn", `${id}.json`), "utf8"))), id);
   assert.equal(await stateOf(id), "zurueckgezogen");
   freeNote = note;
 });
@@ -368,6 +379,30 @@ await check("a receipt for the wrong recording day is refused and reported once"
   assert.ok(lines.some((l) => /^ERGEBNIS ohne-paket-.*: abgelehnt 422/.test(l)), lines.join(" | "));
   assert.equal(await pickUp(), 0, "reported once");
   assert.deepEqual(prodEntries(await catalog()).map((e) => e.code), ["V3 Originalorgel", "V2 Originalorgel", "V1 Originalorgel"]);
+});
+
+await check("a delivery the portal cannot list yet: every run re-reads and says so, until it is listed", async () => {
+  const entry = await newest();
+  assert.equal(entry.code, "V3 Originalorgel");
+  // V4 is accepted, but its files are not in the folder (yet): the import cannot take it.
+  const v4 = v3Files().map((d) => ({ ...d, name: d.name.replace("V3", "V4"), sha256: d.rolle === "hoermix" ? "e".repeat(64) : d.sha256 }));
+  const result = resultFor(null, entry.id, { version: 4, dateien: v4, ausgangsHoermixSha256: null });
+  fs.writeFileSync(q("results", `ohne-paket-${entry.id}-V4.json`), JSON.stringify(result, null, 2));
+  assert.equal(await pickUp(), 0, lines.join(" | "));
+  assert.ok(lines.some((l) => /^ERGEBNIS ohne-paket-.*-V4\.json: angenommen$/.test(l)), lines.join(" | "));
+  assert.ok(lines.some((l) => /^EINGELESEN: 0 neu/.test(l)), lines.join(" | "));
+  assert.ok(lines.includes("EINLESEN OFFEN: 1 gelieferte Fassung(en) noch nicht übernommen, nächster Lauf liest wieder ein"), lines.join(" | "));
+  assert.ok(!lines.some((l) => l.startsWith("ACHTUNG")), "not a day old");
+  assert.ok(fs.existsSync(q("_bin", "einlesen-offen")), "the flag stays");
+  // The next run sends nothing again, but reads again.
+  assert.equal(await pickUp(), 0, lines.join(" | "));
+  assert.ok(!lines.some((l) => l.startsWith("ERGEBNIS")), lines.join(" | "));
+  assert.ok(lines.some((l) => /^EINGELESEN: 0 neu/.test(l)) && lines.some((l) => l.startsWith("EINLESEN OFFEN: 1 ")), lines.join(" | "));
+  const [ss, sync] = await body(await admin.req("/api/mixing/admin/sync", { method: "POST", body: {} }));
+  assert.equal(ss, 200);
+  assert.deepEqual([sync.pending, sync.pendingOld], [1, 0]);
+  assert.deepEqual(prodEntries(await catalog()).map((e) => e.code), ["V3 Originalorgel", "V2 Originalorgel", "V1 Originalorgel"], "nothing half imported");
+  assert.equal((await band.req("/api/mixing/admin/sync", { method: "POST", body: {} })).status, 403, "the admin only");
 });
 
 await check("the delivered package stays a test package: the live queue would refuse it", async () => {
