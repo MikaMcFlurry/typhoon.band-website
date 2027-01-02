@@ -576,13 +576,24 @@ Two optional set kinds, for listening side by side without replacing anything:
 - `kind: "vergleich"` – a Hörvergleich: each variant is one passage with several
   versions played one after the other, equally loud and not mastered, with `marks`
   (2–8 starts in seconds, the first at 0, rising, at most one hour, labels of up to
-  24 letters; rounded to 0.1 s). It is no version: not `newest`, not `candidate`,
-  never "Frühere Fassung", and `marks` are refused anywhere else. The panel shows one
-  button per version (jump and play), the starts on the seek bar and which version
-  plays now. There are no stars for a passage: a note with a time says which version
-  was playing ("0:19 · 09"), in the panel, in the admin's list of notes and in the
-  export. The admin can download a comparison like a Hörmix ("… (Hörvergleich, nicht
-  gemastert).mp3"). Entry ids and share fingerprints do not depend on these fields.
+  24 letters; rounded to 0.1 s). Every passage needs its marks. It is no version:
+  not `newest`, not `candidate`, never "Frühere Fassung", and `marks` are refused
+  anywhere else. The panel calls the variants "Ausschnitte" (the take chip says how
+  many, the song list counts the Hörvergleich once) and shows one button per version
+  (jump and play; a jump made while the file is still loading wins over the place
+  carried from the version before), the starts on the seek bar and which version
+  plays now: its button is filled and marked ▶, and the player line starts with
+  "Jetzt 09 · …" so a narrow screen never cuts it off. Choosing another passage
+  starts it at 0:00; a time from another file is not carried into or out of a
+  comparison. There are no stars for a passage: a note with a time says which
+  version was playing ("0:19 · 09"), in the panel, in the admin's list of notes
+  ("Hörvergleich …") and in the export, counted to 0.1 s like the stored place, so
+  it names the same version before and after saving. A place taken at one version
+  is dropped when the listener jumps to another before writing anything. A note
+  draft (text and place) stays with the version or passage it was started on and
+  comes back there; it never moves to another timeline. The admin can download a
+  comparison like a Hörmix ("… (Hörvergleich, nicht gemastert).mp3"). Entry ids and
+  share fingerprints do not depend on these fields.
 
 The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts through
 the audio route and saves it only when size and sha256 match the check. A 206 answer

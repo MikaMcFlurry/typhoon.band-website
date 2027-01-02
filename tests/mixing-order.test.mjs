@@ -469,6 +469,9 @@ test("comparison and new version to compare: checked strictly; a plain list read
     "0:13",
   ];
   for (const marks of wrong) assert.match(bad((r) => (r.sets[2].variants[0].marks = marks)), /Satz 3, Variante 1: Sprungmarken ungültig/, JSON.stringify(marks));
+  // Every passage of a comparison has its marks.
+  assert.match(bad((r) => delete r.sets[2].variants[1].marks), /Satz 3, Variante 2: Sprungmarken fehlen/);
+  assert.match(bad((r) => (r.sets[2].variants[0].marks = null)), /Satz 3, Variante 1: Sprungmarken fehlen/);
 });
 
 test("comparison and new version to compare: after the newest, never earlier ones, notes say which version played", async () => {
@@ -549,12 +552,18 @@ test("comparison and new version to compare: after the newest, never earlier one
   assert.equal(markAt(cmp.entries[0].marks, null), null);
   assert.equal(markAt(undefined, 5), null);
   assert.equal(markAt([{ at: 4, label: "A" }, { at: 8, label: "B" }], 1), null, "before the first mark: none");
+  // A note names the same version before and after saving (its place is stored to 0.1 s).
+  const ab = [{ at: 0, label: "A" }, { at: 2.2, label: "B" }];
+  assert.equal(markAt(ab, 2.15)?.label, "B");
+  for (const t of [2.15, 2.149, 2.1499999, 2.25, 13.25, 13.249, 0.04, 2.2])
+    assert.equal(markAt(ab, t)?.label, markAt(ab, cleanNoteInput({ text: "ab", pos: t }).pos)?.label, String(t));
   const store = new MemoryStore();
   const n1 = await addNote(store, session("admin"), stored.id, cmp.entries[0].id, cleanNoteInput({ text: "Raum zu groß", pos: 29.4 }));
   const n2 = await addNote(store, session("admin"), stored.id, neu.entries[0].id, cleanNoteInput({ text: "Posaune besser", pos: 91 }));
   await addStatus(store, session("admin"), n1, "akzeptiert");
   await addStatus(store, session("admin"), n2, "akzeptiert");
-  const rows = acceptedRows(cat, {}, new Map([[stored.id, await loadSongEvents(store, stored.id)]]), o);
+  const events = new Map([[stored.id, await loadSongEvents(store, stored.id)]]);
+  const rows = acceptedRows(cat, {}, events, o);
   assert.deepEqual(
     rows.map((r) => [r.time, r.text]).sort(),
     [
@@ -562,6 +571,10 @@ test("comparison and new version to compare: after the newest, never earlier one
       ["1:31", "Posaune besser"],
     ],
   );
+  // Without a song order as well: a comparison is named as one, not as a Hörmix.
+  const plainRow = acceptedRows(cat, {}, events).find((r) => r.text === "Raum zu groß");
+  assert.equal(plainRow.take, "Hörvergleich · Aufnahme 29.12.");
+  assert.equal(plainRow.time, "0:29 · 09");
 });
 
 test("names under a recording: a Hörvergleich is named as such, not as a Hörmix", () => {

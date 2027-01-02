@@ -105,7 +105,7 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
       chips.map((c) => c.split("\n")[0]).join("|") === "Bisherige Versionen|Produktionsmix|Aktueller Hörmix|Neu zum Vergleich|Hörvergleich",
       "takes: " + chips.join("|"),
     );
-    assert(chips.at(-1).split("\n")[1] === "2 Stellen", "comparison chip: " + chips.at(-1));
+    assert(chips.at(-1).split("\n")[1] === "2 Ausschnitte", "comparison chip: " + chips.at(-1));
     assert((await takes.getByRole("button", { name: /Aktueller Hörmix/ }).getAttribute("aria-pressed")) === "true", "Hörmix take not selected");
     const versions = panel.getByRole("group", { name: "Versionen" });
     assert((await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).getAttribute("aria-pressed")) === "true", "08b mit Orgel not selected");
@@ -153,10 +153,22 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
     assert((await panel.locator(".mx-badge", { hasText: /^(Frühere Fassung|Aktuelle Hörfassung)$/ }).count()) === 0, "marked earlier or current");
     await shot(page, "admin-neu-zum-vergleich");
   });
+  await check("admin: a note draft stays with its version, not carried to a comparison", async () => {
+    const note = panel.getByLabel(/^Notiz zu /);
+    await note.fill("Entwurf zur neuen Fassung");
+    await recOf(panel).getByRole("button", { name: /Hörvergleich/ }).click();
+    await panel.getByRole("group", { name: "Fassungen in diesem Ausschnitt" }).waitFor();
+    assert((await note.inputValue()) === "", "draft carried to the comparison");
+    await recOf(panel).getByRole("button", { name: /Neu zum Vergleich/ }).click();
+    await panel.locator(".mx-badge", { hasText: /^Neu zum Vergleich$/ }).waitFor();
+    assert((await note.inputValue()) === "Entwurf zur neuen Fassung", "draft not back on its version");
+    await note.fill("");
+  });
   await check("admin: a comparison jumps to each version, shows which one plays, and pins notes to it", async () => {
     await recOf(panel).getByRole("button", { name: /Hörvergleich/ }).click();
-    const versions = panel.getByRole("group", { name: "Versionen" });
-    assert((await versions.getByRole("button", { name: "ab 0:16 Strophe", exact: true }).getAttribute("aria-pressed")) === "true", "first passage not selected");
+    await panel.getByRole("heading", { name: "Ausschnitt wählen" }).waitFor();
+    const passages = panel.getByRole("group", { name: "Ausschnitte" });
+    assert((await passages.getByRole("button", { name: "ab 0:16 Strophe", exact: true }).getAttribute("aria-pressed")) === "true", "first passage not selected");
     await panel.locator(".mx-badge", { hasText: /^Noch nicht bewerbungsfertig$/ }).waitFor();
     await panel.getByText("MP3 · gleich laut · nicht gemastert", { exact: true }).waitFor();
     await panel.getByText(/4 Fassungen nacheinander, gleich laut und nicht gemastert: V1, 08b, 09, Assistenten\./).waitFor();
@@ -168,14 +180,48 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
       return a && !a.paused && a.currentTime >= 18 && a.currentTime < 27;
     }, null, { timeout: 20000 });
     await page.waitForFunction(() => document.querySelector(".mx-song[data-open] .mx-chip-mark[aria-current='true']")?.textContent?.startsWith("09"), null, { timeout: 10000 });
-    await panel.locator(".mx-now", { hasText: "jetzt 09" }).waitFor();
+    await panel.locator(".mx-now", { hasText: /^Jetzt 09 · / }).waitFor();
     assert((await panel.locator(".mx-tick-mark").count()) === 3, "three version starts on the seek bar");
+    // A place taken at 09, then a jump to V1 before writing: the place goes with it.
+    await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
+    const note = panel.getByLabel(/^Notiz zu Hörvergleich /);
+    await note.focus();
+    await panel.getByRole("checkbox", { name: /^An Stelle .* · 09 anheften$/, checked: true }).waitFor({ timeout: 5000 });
+    await marks.getByRole("button", { name: "V1 ab 0:00 abspielen" }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && a.currentTime < 9;
+    }, null, { timeout: 10000 });
+    await panel.getByRole("checkbox", { name: /^An Stelle .* · V1 anheften$/, checked: false }).waitFor({ timeout: 5000 });
+    await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
     await panel.getByRole("heading", { name: "Hörvergleich bewerten" }).waitFor();
     assert((await panel.getByRole("group", { name: "Bewertung 1 bis 5" }).count()) === 0, "no stars for a passage of several versions");
     // The note of the e2e, with the version that was playing.
     await panel.getByRole("button", { name: /0:19 · 09 abspielen$/ }).waitFor();
     await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
     await shot(page, "admin-hoervergleich");
+  });
+  await check("admin: another passage starts at its beginning, not at the time of the last one", async () => {
+    const passages = panel.getByRole("group", { name: "Ausschnitte" });
+    const marks = panel.getByRole("group", { name: "Fassungen in diesem Ausschnitt" });
+    // Passage A (about 36 s) at its last version, past the end of passage B (about 26 s).
+    await marks.getByRole("button", { name: "Assistenten ab 0:27 abspielen" }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && !a.paused && a.currentTime >= 27;
+    }, null, { timeout: 20000 });
+    await passages.getByRole("button", { name: "ab 1:27 Bläser", exact: true }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && a.duration > 0 && a.duration < 30 && a.currentTime < 2;
+    }, null, { timeout: 20000 });
+    await panel.locator(".mx-now", { hasText: /^Jetzt V1 · / }).waitFor();
+    await passages.getByRole("button", { name: "ab 0:16 Strophe", exact: true }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && a.duration > 30 && a.currentTime < 2;
+    }, null, { timeout: 20000 });
+    await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
   });
   await check("admin: a comparison downloads whole and checked", async () => {
     const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), panel.getByRole("button", { name: "Herunterladen" }).click()]);

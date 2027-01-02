@@ -1,7 +1,7 @@
 import { isOpaqueId, token } from "./crypto.ts";
 import { markAt } from "./marks.ts";
 import { arrange, type SongOrder } from "./order.ts";
-import { recTake } from "./recname.ts";
+import { isComparisonTake, recTake } from "./recname.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
 import {
   NOTE_CATEGORIES,
@@ -271,8 +271,17 @@ export function acceptedRows(
   for (const song of arrange(catalog, order)) {
     const name = `${song.code} – ${song.ordered ? song.title : (titles[song.id] ?? song.label)}`;
     for (const { take, rec } of song.takes) {
+      // A Hörvergleich's own label already says so ("Hörvergleich · Aufnahme 29.12.").
       const kind =
-        take.kind === "production" ? `Produktionsmix · ${take.label}` : take.kind === "hoermix" ? `Hörmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
+        take.kind === "production"
+          ? `Produktionsmix · ${take.label}`
+          : isComparisonTake(take)
+            ? take.label
+            : take.kind === "hoermix"
+              ? `Hörmix · ${take.label}`
+              : take.code
+                ? `Take ${take.code}`
+                : "";
       // Under a recording: what the take holds, never the recording twice (the same words as the panel).
       const inRec = rec
         ? recTake(

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, ClientTake, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
 import { markAt } from "@/lib/mixing/marks";
-import { recTake } from "@/lib/mixing/recname";
+import { isComparisonTake, recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send, timeoutSignal } from "./api";
 import HoermixDownload from "./HoermixDownload";
 import StemPanel from "./stems/StemPanel";
@@ -241,6 +241,7 @@ export default function SongPanel({
     if (loaded.current === key) {
       if (opts.at !== undefined) {
         a.currentTime = opts.at;
+        pendingSeek.current = a.readyState < 1 ? opts.at : null;
         setTime(opts.at);
       }
       if (opts.autoplay && a.paused) a.play().catch(() => undefined);
@@ -401,7 +402,10 @@ export default function SongPanel({
       setTakeId(next.takeId);
     }
     setExtraId(null);
-    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep: true, ...fromStems, ...opts });
+    // A passage of a comparison starts at its beginning: a time from another
+    // file would land somewhere in the middle (or at the end) of it.
+    const keep = !entry?.marks && !next.entry.marks;
+    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep, ...fromStems, ...opts });
   }
 
   /** Stereo file or the tracks; the position carries over. */
@@ -464,7 +468,11 @@ export default function SongPanel({
     const a = audioRef.current;
     if (!a) return;
     const max = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - 0.05 : t;
-    a.currentTime = Math.max(0, Math.min(t, max));
+    const to = Math.max(0, Math.min(t, max));
+    a.currentTime = to;
+    // Before the file knows its length, this jump replaces the place the load
+    // still holds (the place of the version before), which would win otherwise.
+    pendingSeek.current = a.readyState < 1 ? to : null;
     setTime(a.currentTime);
   }
 
@@ -594,11 +602,39 @@ export default function SongPanel({
   const [cat, setCat] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  // A draft belongs to the version it is written for: choosing another version
+  // keeps text and place there (and brings them back on return), so a place on
+  // one timeline never goes with a note to another version or comparison.
+  const noteFor = entry?.id ?? "";
+  const [draftFor, setDraftFor] = useState(noteFor);
+  const [drafts, setDrafts] = useState<Record<string, { text: string; pinAt: number | null; withTime: boolean }>>({});
+  if (draftFor !== noteFor) {
+    const keep = text.trim() || pinAt !== null ? { text, pinAt, withTime } : null;
+    const back = drafts[noteFor];
+    setDrafts((d) => {
+      const next = { ...d };
+      delete next[noteFor];
+      if (keep) next[draftFor] = keep;
+      else delete next[draftFor];
+      return next;
+    });
+    setText(back?.text ?? "");
+    setPinAt(back?.pinAt ?? null);
+    setWithTime(back?.withTime ?? false);
+    setSaved(false);
+    setDraftFor(noteFor);
+  }
+  // For a save that is answered after another version was chosen.
+  const draftForRef = useRef(draftFor);
+  useEffect(() => {
+    draftForRef.current = draftFor;
+  }, [draftFor]);
   const nowPos = () => (stemsOn ? st.now() : (audioRef.current?.currentTime ?? time));
   function capturePin() {
     if (pinAt !== null || text.trim()) return;
     const t = nowPos();
-    if (t > 0.5) {
+    // In a comparison even the first second says which version was playing.
+    if (t > 0.5 || (entry?.marks && t > 0)) {
       setPinAt(t);
       setWithTime(true);
     }
@@ -641,21 +677,30 @@ export default function SongPanel({
   async function addNote(e: React.FormEvent) {
     e.preventDefault();
     if (!entry || saving || text.trim().length < 2) return;
+    const id = entry.id;
     setSaving(true);
     setSaved(false);
     try {
       await send("/api/mixing/feedback", {
-        entryId: entry.id,
+        entryId: id,
         kind: "note",
         text,
         pos: withTime ? (pinAt ?? nowPos()) : null,
         cat: cat || null,
         mode: noteMode(),
       });
-      setText("");
-      setPinAt(null);
-      setWithTime(false);
-      setSaved(true);
+      // The saved draft goes, also when another version is shown by now (its own draft stays).
+      if (draftForRef.current === id) {
+        setText("");
+        setPinAt(null);
+        setWithTime(false);
+        setSaved(true);
+      } else
+        setDrafts((d) => {
+          const next = { ...d };
+          delete next[id];
+          return next;
+        });
       await loadFeedback();
     } catch (err) {
       setFbError(err instanceof Error ? err.message : "Nicht gespeichert.");
@@ -698,7 +743,8 @@ export default function SongPanel({
   const markers = curDuration > 0 ? seenNotes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
   const codeOf = (id: string) => {
     const x = all.find((y) => y.entry.id === id);
-    return x ? nameOf(x) : "?";
+    // A comparison's passage is not a version of the song.
+    return x ? `${x.entry.marks ? "Hörvergleich " : ""}${nameOf(x)}` : "?";
   };
   // The version playing, named with its recording where the song has several.
   const here = loc ? nameOf(loc) : (entry?.code ?? "");
@@ -834,7 +880,7 @@ export default function SongPanel({
    */
   const takeChip = (t: ClientTake) => {
     // A comparison holds passages, not versions; a new version to compare is not (yet) the current one.
-    const comparison = t.kind === "hoermix" && t.entries.length > 0 && t.entries.every((e) => e.kind === "comparison");
+    const comparison = isComparisonTake(t);
     const hoermixName = comparison
       ? "Hörvergleich"
       : t.entries.some((e) => e.candidate)
@@ -861,7 +907,7 @@ export default function SongPanel({
     // Under a recording: the Hörmix version ("Live-2") or the take; the recording is named above.
     // A comparison: how many passages it has.
     const sub = comparison
-      ? [`${t.entries.length} ${t.entries.length === 1 ? "Stelle" : "Stellen"}`, ...(inRec ? [inRec.sub] : t.label.split(" · ").slice(1))].filter(Boolean).join(" · ")
+      ? [`${t.entries.length} ${t.entries.length === 1 ? "Ausschnitt" : "Ausschnitte"}`,...(inRec ? [inRec.sub] : t.label.split(" · ").slice(1))].filter(Boolean).join(" · ")
       : inRec
         ? inRec.sub
         : t.label && t.code !== "A/B"
@@ -948,8 +994,12 @@ export default function SongPanel({
             )
           )}
 
-          <h4 className="mono-cap mt-5 text-chalk-2">Version wählen{manyRecs && take.rec ? ` · Aufnahme ${take.rec.label}` : ""}</h4>
-          <div className="mx-row mt-2" role="group" aria-label="Versionen">
+          {/* A Hörvergleich holds passages, not versions. */}
+          <h4 className="mono-cap mt-5 text-chalk-2">
+            {isComparisonTake(take) ? "Ausschnitt wählen" : "Version wählen"}
+            {manyRecs && take.rec ? ` · Aufnahme ${take.rec.label}` : ""}
+          </h4>
+          <div className="mx-row mt-2" role="group" aria-label={isComparisonTake(take) ? "Ausschnitte" : "Versionen"}>
             {take.entries.map((e) => (
               <button
                 key={e.id}
@@ -1014,7 +1064,9 @@ export default function SongPanel({
                     ? `Für die Band freigegeben seit ${fmtDate(entry.sharedAt)}`
                     : entry.changed
                       ? "Seit der Freigabe geändert – für die Band verborgen. Neu anhören, dann erneut freigeben."
-                      : "Nicht freigegeben – nur du siehst diese Version."}
+                      : entry.marks
+                        ? "Nicht freigegeben – nur du siehst diesen Ausschnitt."
+                        : "Nicht freigegeben – nur du siehst diese Version."}
                 </p>
                 <button type="button" className={entry.shared ? "btn-line btn-sm" : "btn-tape btn-sm"} onClick={toggleShare} disabled={shareBusy || (!entry.shared && !playable(entry))}>
                   {entry.shared ? "Freigabe zurücknehmen" : "Für Band freigeben"}
@@ -1119,10 +1171,17 @@ export default function SongPanel({
                     type="button"
                     className="mx-chip mx-chip-mark"
                     aria-current={nowMark === m ? "true" : undefined}
-                    onClick={() => playAt(entry.id, m.at)}
+                    onClick={() => {
+                      // A place taken at another version would name the wrong one.
+                      if (!text.trim()) {
+                        setPinAt(null);
+                        setWithTime(false);
+                      }
+                      playAt(entry.id, m.at);
+                    }}
                     aria-label={`${m.label} ab ${fmtClock(m.at)} abspielen`}
                   >
-                    {m.label}
+                    <span className="mx-mark-name">{m.label}</span>
                     <span className="mx-chip-sub mono">ab {fmtClock(m.at)}</span>
                   </button>
                 ))}
@@ -1244,7 +1303,8 @@ export default function SongPanel({
                     : waiting
                       ? "Lädt …"
                       : file
-                        ? `${song.code} · ${here} · ${withoutCode(file.label, entry.code)}${nowMark ? ` · jetzt ${nowMark.label}` : ""}`
+                        ? // The version playing now first: a narrow line cuts off its end.
+                          `${nowMark ? `Jetzt ${nowMark.label} · ` : ""}${song.code} · ${here} · ${withoutCode(file.label, entry.code)}`
                         : "Keine Hördatei")}
               </p>
             </div>
@@ -1303,7 +1363,7 @@ export default function SongPanel({
             <div className="mx-box">
               <h4 className="mono-cap text-chalk-2">Hörvergleich bewerten{manyRecs && loc?.rec ? ` · ${loc.rec}` : ""}</h4>
               <p className="mx-hint mt-2">
-                Keine Sterne für den ganzen Ausschnitt – er enthält {entry.marks.length} Fassungen. Schreib eine Notiz mit Stelle: Sie sagt dann, welche Fassung gerade lief.
+                Keine Bewertung 1–5 für den ganzen Ausschnitt – er enthält {entry.marks.length} Fassungen. Schreib eine Notiz mit Stelle: Sie sagt dann, welche Fassung gerade lief.
               </p>
             </div>
           ) : (
@@ -1331,7 +1391,7 @@ export default function SongPanel({
 
           <form className="mx-box mt-4" onSubmit={addNote}>
             <div className="st-field">
-              <label htmlFor={`n-${song.id}`}>Notiz zu {here}</label>
+              <label htmlFor={`n-${song.id}`}>Notiz zu {entry.marks ? `Hörvergleich ${here}` : here}</label>
               <textarea
                 id={`n-${song.id}`}
                 value={text}

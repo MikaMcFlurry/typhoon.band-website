@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, NoteStatus, TimeMark } from "@/lib/mixing/types";
 import { markAt } from "@/lib/mixing/marks";
-import { recTake } from "@/lib/mixing/recname";
+import { isComparisonTake, recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
 const STATUSES: NoteStatus[] = ["offen", "akzeptiert", "abgelehnt", "erledigt"];
@@ -55,7 +55,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
             : t.kind === "production"
               ? "Produktionsmix"
               : t.kind === "hoermix"
-                ? ["Hörmix", t.code].filter(Boolean).join(" · ")
+                ? [isComparisonTake(t) ? "Hörvergleich" : "Hörmix", t.code].filter(Boolean).join(" · ")
                 : t.code && t.code !== "A/B"
                   ? `Take ${t.code}`
                   : "";

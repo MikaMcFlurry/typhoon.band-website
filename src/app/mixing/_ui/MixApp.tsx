@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, Role } from "@/lib/mixing/types";
 import AdminAccess from "./AdminAccess";
 import AdminNotes from "./AdminNotes";
+import { isComparisonTake } from "@/lib/mixing/recname";
 import { fmtDate, getJson, send } from "./api";
 import SongPanel, { type PlayerFocus } from "./SongPanel";
 
@@ -318,7 +319,10 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                       const versions = entries.filter((e) => e.kind === "version" || e.kind === "candidate" || e.kind === "production" || e.kind === "hoermix").length;
                       const production = song.takes.some((t) => t.kind === "production");
                       const hoermix = entries.some((e) => e.newest);
-                      const others = entries.length - versions;
+                      const toCompare = entries.some((e) => e.candidate);
+                      // A Hörvergleich counts once: its passages are not comparisons of their own.
+                      const hoerCmp = song.takes.filter(isComparisonTake);
+                      const others = entries.length - versions - hoerCmp.reduce((n, t) => n + t.entries.length, 0);
                       // The listed current version; with several days, of which day. A newest Hörmix says enough.
                       const current = hoermix
                         ? []
@@ -342,8 +346,12 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                                 {days.length ? `Aufnahme ${days.join(" + ")} · ` : ""}
                                 {versions > 0 ? `${versions} ${versions === 1 ? "Version" : "Versionen"}` : ""}
                                 {others > 0 ? `${versions > 0 ? " · " : ""}${others} ${others === 1 ? "Vergleich" : "Vergleiche"}` : ""}
+                                {hoerCmp.length > 0
+                                  ? `${versions + others > 0 ? " · " : ""}${hoerCmp.length} ${hoerCmp.length === 1 ? "Hörvergleich" : "Hörvergleiche"}`
+                                  : ""}
                                 {current.length ? ` · aktuell ${current.join(", ")}` : ""}
-                                {hoermix ? " · neuer Hörmix" : production ? " · Produktionsmix" : ""}
+                                {hoermix ? " · aktueller Hörmix" : production ? " · Produktionsmix" : ""}
+                                {toCompare ? " · neu zum Vergleich" : ""}
                                 {admin ? ` · ${entries.filter((e) => e.shared).length} freigegeben` : ""}
                               </span>
                             </span>

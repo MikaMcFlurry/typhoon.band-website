@@ -579,12 +579,20 @@
 .mx-tick-mark {
   top: 12px;
   height: 20px;
-  background: var(--chalk-2);
+  background: var(--chalk);
 }
-/* The version of a comparison playing now. */
+/* The version of a comparison playing now: filled (neutral, pink stays for
+   the chosen file) and marked with a play sign, not by colour alone. */
 .mx-chip-mark[aria-current="true"] {
+  background: var(--chalk);
   border-color: var(--chalk);
-  box-shadow: inset 0 -3px 0 var(--chalk);
+  color: var(--on-tape);
+}
+.mx-chip-mark[aria-current="true"] .mx-chip-sub {
+  opacity: 1;
+}
+.mx-chip-mark[aria-current="true"] .mx-mark-name::before {
+  content: "\25b6\00a0";
 }
 
 .mx-details > summary {

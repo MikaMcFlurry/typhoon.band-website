@@ -227,6 +227,8 @@ export function parseManifest(raw: unknown, now = Date.now()): { manifest: Hoerm
         marks = parseMarks(v.marks);
         if (!marks) return { error: `${vw}: Sprungmarken ungültig` };
       }
+      // Every passage of a comparison says where each version starts.
+      if (kind === "vergleich" && !marks) return { error: `${vw}: Sprungmarken fehlen` };
       keys.add(key);
       seenFiles.add(sha);
       variants.push({ key, label, sha256: sha, size, name, ...(marks ? { marks } : {}) });
