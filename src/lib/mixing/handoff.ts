@@ -301,7 +301,10 @@ export async function proofContext(store: Store, source: Source, idKey: string, 
         const hoermix = r?.manifest?.dateien?.find?.((d) => d.rolle === "hoermix");
         if (!r || r.v !== 1 || typeof r.group !== "string" || !hoermix || receiptKey(r.group, hoermix.name) + ".json" !== n) return;
         // A receipt whose package delivery did not complete (or was another one) never counts.
-        if (await deliveredWith(store, n.slice(0, 40), r).catch(() => false)) receipts.set(n.slice(0, 40), r);
+        // A storage fault while checking it fails the whole import instead:
+        // read as "not delivered", the pick-up would see pending 0 and stop
+        // re-reading for a delivery the catalog does not list.
+        if (await deliveredWith(store, n.slice(0, 40), r)) receipts.set(n.slice(0, 40), r);
       }),
     );
   }

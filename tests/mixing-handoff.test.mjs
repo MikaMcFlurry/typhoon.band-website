@@ -402,6 +402,44 @@ test("pending imports: a delivery that counts but is not in the catalog yet is o
   assert.deepEqual(pendingImports(delivered, await w.sync(), NOW + 60_000), { open: 0, old: 0 }, "imported");
 });
 
+test("pending imports: a storage fault while checking a delivery fails the count instead of dropping the delivery", async () => {
+  class Faulty extends MemoryStore {
+    failGet = "";
+    failList = "";
+    async get(key) {
+      if (key === this.failGet) {
+        this.failGet = "";
+        throw Error("Storage read failed");
+      }
+      return super.get(key);
+    }
+    async list(prefix, opts) {
+      if (prefix === this.failList) {
+        this.failList = "";
+        throw Error("Storage list failed");
+      }
+      return super.list(prefix, opts);
+    }
+  }
+  const w = await world(new PlaceholderSource(), new Faulty());
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Speicherfehler", 7);
+  const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  await moveTo(w.store, p.value.pkgId, "abgeholt");
+  const good = manifest(w, { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: hex(placeholderWav("ph-q1-h", 24, 0.5)) });
+  assert.ok((await acceptResult(w.store, good, NOW)).ok);
+  // One failed read of the delivery record, then one failed listing of its events.
+  for (const fault of [{ failGet: `hf/dlv/${p.value.pkgId}.json` }, { failList: `hf/ev/${p.value.pkgId}` }]) {
+    Object.assign(w.store, fault);
+    await assert.rejects(proofContext(w.store, w.src, ID_KEY), /^Error: Storage /, JSON.stringify(fault));
+    assert.equal(w.store.failGet + w.store.failList, "", "the fault was hit");
+  }
+  // The store reads again: the delivery counts and stays open until imported.
+  const { delivered } = await proofContext(w.store, w.src, ID_KEY);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(pendingImports(delivered, w.catalog, NOW + 60_000), { open: 1, old: 0 });
+});
+
 test("authorising: a slot generation that is listed but cannot be read is never passed over; a short read fault is retried", async () => {
   class Flaky extends MemoryStore {
     flakyKey = "";
