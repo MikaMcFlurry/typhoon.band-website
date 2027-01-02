@@ -274,15 +274,18 @@ export async function stemsShareTimes(store: Store, entry: CatEntry): Promise<{ 
 
 export type ShareDocs = Map<string, ShareDoc & { stems?: StemsShareDoc }>;
 
+// Share documents read at once: every band catalog and feedback read lists
+// them all, so one request never starts more than this many store reads.
+const SHARE_READS = 16;
+
 /** Every stored share document (read fresh, no cache). */
 export async function shareDocs(store: Store): Promise<ShareDocs> {
   const out: ShareDocs = new Map();
   const stems = new Map<string, StemsShareDoc>();
-  const entries = await store.list("share");
-  await Promise.all(
-    entries
-      .filter((e) => !e.dir && e.name.endsWith(".json"))
-      .map(async (e) => {
+  const files = (await store.list("share")).filter((e) => !e.dir && e.name.endsWith(".json"));
+  for (let i = 0; i < files.length; i += SHARE_READS) {
+    await Promise.all(
+      files.slice(i, i + SHARE_READS).map(async (e) => {
         const isStems = e.name.endsWith(".stems.json");
         const id = e.name.slice(0, isStems ? -11 : -5);
         if (!isOpaqueId(id)) return;
@@ -294,7 +297,8 @@ export async function shareDocs(store: Store): Promise<ShareDocs> {
           if (doc && typeof doc.at === "number") out.set(id, doc);
         }
       }),
-  );
+    );
+  }
   for (const [id, doc] of stems) {
     const entryDoc = out.get(id);
     if (entryDoc) entryDoc.stems = doc;

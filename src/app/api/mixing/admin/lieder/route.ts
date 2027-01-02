@@ -32,8 +32,10 @@ export async function POST(req: Request) {
   const body = await readBody(req, 32 * 1024);
   if (!body) return fail(400, "Ungültige Anfrage.");
   // Exactly one action, decided before anything is read or changed: a check
-  // never stores or clears, and only a plain { clear: true } clears.
+  // never stores or clears, and only a plain { clear: true } clears. A field
+  // of any other name (a misspelt "chek") refuses the whole request.
   const flag = (v: unknown) => v === undefined || typeof v === "boolean";
+  if (Object.keys(body).some((k) => k !== "songs" && k !== "check" && k !== "clear")) return fail(400, "Liedordnung: Aktion ungültig");
   if (!flag(body.check) || !flag(body.clear)) return fail(400, "Liedordnung: Aktion ungültig");
   const clear = body.clear === true;
   const check = body.check === true;

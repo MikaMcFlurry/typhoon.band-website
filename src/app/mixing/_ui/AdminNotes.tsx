@@ -40,9 +40,11 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
               s.takes.filter((o) => o.rec?.key === t.rec?.key),
             )
           : null;
-        const take =
-          t.rec && inRec
-            ? [`Aufnahme ${t.rec.label}`, inRec.kind, inRec.sub].filter(Boolean).join(" · ")
+        const takeOf = (code: string) => {
+          // A Hörmix version whose code already says its take ("08b mit Orgel" in "08b") names it once.
+          const sub = inRec?.sub && t.kind === "hoermix" && (code === inRec.sub || code.startsWith(`${inRec.sub} `)) ? null : inRec?.sub;
+          return t.rec && inRec
+            ? [`Aufnahme ${t.rec.label}`, inRec.kind, sub].filter(Boolean).join(" · ")
             : t.kind === "production"
               ? "Produktionsmix"
               : t.kind === "hoermix"
@@ -50,7 +52,9 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
                 : t.code && t.code !== "A/B"
                   ? `Take ${t.code}`
                   : "";
-        for (const e of t.entries) m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [take, e.code].filter(Boolean).join(" · ") });
+        };
+        for (const e of t.entries)
+          m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [takeOf(e.code), e.code].filter(Boolean).join(" · ") });
       }
     return m;
   }, [catalog]);

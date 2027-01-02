@@ -119,6 +119,18 @@ test("order: checked field by field", () => {
   assert.match(bad((r) => (r.songs[1].recordings[0].sources = ["prod:31.02:01"])), /Quelle ungültig/);
   assert.match(bad((r) => (r.songs[1].recordings[0].day = null)), /Tag fehlt für prod:29\.12:01/);
   assert.ok("order" in parseOrder({ songs: [{ nr: "01", title: "X", recordings: [{ day: null, sources: ["main:01"] }] }] }), "main folder sources need no day");
+  // Two recordings of a song that could not be told apart, and misspelt fields, are refused.
+  assert.match(bad((r) => (r.songs[2].recordings[1].part = "take a")), /Lied 3, Aufnahme 2: Tag und Teil doppelt/);
+  assert.match(
+    bad((r) => {
+      r.songs[2].recordings[0].part = "";
+      r.songs[2].recordings[1].part = null;
+    }),
+    /Tag und Teil doppelt/,
+  );
+  assert.ok("order" in parseOrder({ songs: [{ nr: "01", title: "X", recordings: [{ day: "29.12", sources: ["main:01"] }, { day: "30.12", sources: ["main:02"] }] }] }), "two days");
+  assert.match(bad((r) => (r.songs[1].prat = "Take A")), /^Lied 2: ungültig$/);
+  assert.match(bad((r) => (r.songs[1].recordings[0].prat = "Take A")), /^Lied 2, Aufnahme 1: ungültig$/);
 });
 
 test("order tool: prints fixed part words and the server's fixed refusals only", () => {
@@ -129,6 +141,8 @@ test("order tool: prints fixed part words and the server's fixed refusals only",
   assert.equal(recLabelShown("ohne Datum · Geheimtitel"), "ohne Datum · (part)");
   assert.equal(recLabelShown("29.12. · Take Five"), "29.12. · (part)");
   assert.equal(recLabelShown("29.12. · Teil Geheimtitel"), "29.12. · (part)");
+  // Short capitals can be a title too: only one letter or a number of up to two digits.
+  for (const title of ["LET IT BE", "SOS", "Teil AB", "Take 100", "Teil (ABC)"]) assert.equal(recLabelShown(`29.12. · ${title}`), "29.12. · (part)", title);
   assert.equal(recLabelShown("Geheimtitel"), "(part)");
   assert.equal(recLabelShown(""), null);
   assert.equal(recLabelShown(7), null);
@@ -147,6 +161,8 @@ test("order tool: prints fixed part words and the server's fixed refusals only",
     (r) => (r.songs[1].recordings[0].sources = ["hm:30.12:01"]),
     (r) => (r.songs[1].recordings[0].day = null),
     (r) => (r.songs[1] = 5),
+    (r) => (r.songs[2].recordings[1].part = "Take A"),
+    (r) => (r.songs[1].recordings[0].prat = "x"),
   ];
   for (const m of mutations) {
     const raw = structuredClone(ORDER);
@@ -339,7 +355,7 @@ test("view with an order: the band sees only shared versions, under the song's t
   assert.equal(band2.songs[0].takes[0].entries[0].superseded, true);
 });
 
-test("names under a recording: what a take holds, the take where two share a recording, never the recording twice", () => {
+test("names under a recording: what a take holds, its take unless the recording says it, never the recording twice", () => {
   const e = (kind = "version") => ({ kind });
   const prod = { kind: "production", code: "01", label: "Aufnahme 29.12.", entries: [e("production")] };
   const hm = { kind: "hoermix", code: "Take A", label: "08b · Aufnahme 29.12. · Take A", entries: [e("hoermix")] };
@@ -353,7 +369,9 @@ test("names under a recording: what a take holds, the take where two share a rec
   assert.deepEqual(recTake(a, "29.12. · Take A", [a, hm]), { kind: "Bisherige Versionen", sub: null }, "the recording says the take");
   assert.deepEqual(recTake(a, "29.12.", [a, b]), { kind: "Mix-Versionen", sub: "Take A" }, "two takes, nothing later");
   assert.deepEqual(recTake(b, "29.12.", [a, b, prod]), { kind: "Bisherige Versionen", sub: "Take B" });
-  assert.deepEqual(recTake(a, "29.12.", [a]), { kind: "Mix-Versionen", sub: null });
+  assert.deepEqual(recTake(a, "29.12.", [a]), { kind: "Mix-Versionen", sub: "Take A" }, "alone in its recording, still its take");
+  assert.deepEqual(recTake(b, "29.12. · Teil B", [b]), { kind: "Mix-Versionen", sub: "Take B" });
+  assert.deepEqual(recTake({ code: "", label: "", entries: [e()] }, "29.12.", []), { kind: "Mix-Versionen", sub: null }, "a song of one take");
   assert.deepEqual(recTake(ab, "29.12.", [a, ab]), { kind: "A/B-Vergleich", sub: null });
   assert.deepEqual(recTake(loose, "29.12.", [a, loose]), { kind: "Lose Dateien", sub: null });
 });

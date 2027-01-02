@@ -440,7 +440,9 @@ await check("song order: admin only; checked, saved and cleared; same versions, 
   assert.match(s.out, /order: 200 saved=true/);
   // Unclear actions are refused before anything changes: a check never
   // stores or clears (the order is still there below).
-  for (const body of [{ check: true, clear: true }, { clear: true, songs: [] }, { check: "ja", songs: [] }, { clear: "ja" }]) {
+  // A misspelt field ("chek") refuses the whole request, also next to a valid list.
+  const valid = [{ nr: "01", title: "X", recordings: [{ day: null, sources: ["main:01"] }] }];
+  for (const body of [{ check: true, clear: true }, { clear: true, songs: [] }, { check: "ja", songs: [] }, { clear: "ja" }, { chek: true, songs: valid }, { clear: true, chek: true }]) {
     const r = await admin.req(L, { method: "POST", body });
     assert.equal(r.status, 400, JSON.stringify(body));
     assert.match((await r.json()).error, /Aktion ungültig/);

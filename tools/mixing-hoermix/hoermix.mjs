@@ -306,10 +306,11 @@ async function probeBucket(probe, sha) {
 const SOURCE_KEY_RE = /^(main|prod|hm):[0-9A-Z.:+/]{1,20}$/;
 const SOURCE_KEY = String.raw`(?:main|prod|hm):[0-9A-Z.:+/]{1,20}`;
 // The words a take or part may be shown with ("Teil B (Schluss)", "Take A
-// und B im Vergleich"): anything else could be a title and is not printed.
+// und B im Vergleich"), besides a single capital letter or a number of one
+// or two digits: anything else could be a title ("SOS") and is not printed.
 const PART_WORDS = new Set(["Take", "Teil", "Schnitt", "Schluss", "Anfang", "Ende", "und", "aus", "im", "Vergleich", "+"]);
 const partShown = (part) =>
-  part.length <= 40 && part.split(" ").every((w) => PART_WORDS.has(w.replace(/^\(|\)$/g, "")) || /^\(?[A-Z0-9]{1,3}\)?$/.test(w));
+  part.length <= 40 && part.split(" ").every((w) => PART_WORDS.has(w.replace(/^\(|\)$/g, "")) || /^\(?(?:[A-Z]|\d{1,2})\)?$/.test(w));
 /** A recording's day and its take or part ("29.12. · Teil B (Schluss)"), or null: never a title. */
 export function recLabelShown(label) {
   if (typeof label !== "string" || !label) return null;
@@ -323,7 +324,7 @@ export function recLabelShown(label) {
 // The order's refusals as the server words them (numbers and source keys
 // only); any other text is not printed.
 const ORDER_ERROR_RE = new RegExp(
-  String.raw`^(?:Ungültige Anfrage\.|Speichern gerade nicht möglich\.|Liedordnung gerade nicht lesbar\.|Liedordnung: (?:Aktion ungültig|songs fehlt|1–\d{1,2} Lieder|(?:Lied \d{1,2}(?:, Aufnahme \d{1,2})?: )(?:ungültig|Nummer ungültig oder doppelt|Titel ungültig|1–\d{1,2} (?:Aufnahmen|Quellen)|Tag ungültig|Teil ungültig|Quelle ungültig|Quelle ${SOURCE_KEY} doppelt|Tag fehlt für ${SOURCE_KEY}|Tag passt nicht zu ${SOURCE_KEY})))$`,
+  String.raw`^(?:Ungültige Anfrage\.|Speichern gerade nicht möglich\.|Liedordnung gerade nicht lesbar\.|Liedordnung: (?:Aktion ungültig|songs fehlt|1–\d{1,2} Lieder|(?:Lied \d{1,2}(?:, Aufnahme \d{1,2})?: )(?:ungültig|Nummer ungültig oder doppelt|Titel ungültig|1–\d{1,2} (?:Aufnahmen|Quellen)|Tag ungültig|Teil ungültig|Tag und Teil doppelt|Quelle ungültig|Quelle ${SOURCE_KEY} doppelt|Tag fehlt für ${SOURCE_KEY}|Tag passt nicht zu ${SOURCE_KEY})))$`,
 );
 export const orderErrorShown = (e) => (typeof e !== "string" ? "" : ORDER_ERROR_RE.test(e) ? e : "(text not shown)");
 

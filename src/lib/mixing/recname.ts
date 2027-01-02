@@ -33,8 +33,9 @@ export function recTake(t: NamedTake, recLabel: string, inRec: readonly NamedTak
   if (!isMain(t)) return { kind: "Lose Dateien", sub: null };
   // "Bisherige" only when the recording also has the production mix or a Hörmix.
   const later = inRec.some((o) => o.kind === "production" || o.kind === "hoermix");
-  // Two takes of one recording: say which one, unless the recording already does.
-  const take = t.code && inRec.filter(isMain).length > 1 ? `Take ${t.code}` : null;
-  if (take && recLabel.split(" · ").includes(take)) return { kind: later ? "Bisherige Versionen" : "Mix-Versionen", sub: null };
-  return { kind: later ? "Bisherige Versionen" : "Mix-Versionen", sub: take };
+  // A take of a song with several takes ("A", "B"; a song of one take has
+  // none) says which one, unless the recording already does: takes of one
+  // stored song under two recordings of a day stay apart in notes and export.
+  const take = t.code ? `Take ${t.code}` : null;
+  return { kind: later ? "Bisherige Versionen" : "Mix-Versionen", sub: take && !recLabel.split(" · ").includes(take) ? take : null };
 }

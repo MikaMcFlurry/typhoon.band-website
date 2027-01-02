@@ -288,8 +288,15 @@
   margin-bottom: 6px;
   color: var(--chalk-2);
 }
-.mx-rec-part + .mx-rec-part {
-  margin-top: 10px;
+.mx-rec-parts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px 18px;
+}
+.mx-rec-part {
+  min-width: 0;
+  max-width: 100%;
 }
 .mx-rec-sub {
   margin-bottom: 4px;

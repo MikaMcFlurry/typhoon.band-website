@@ -35,6 +35,8 @@ const CODE = String.raw`\d{1,2}[A-Z]?(?:\+[A-Z])?`;
 const DAY = String.raw`\d{2}\.\d{2}`;
 const SOURCE_RE = new RegExp(String.raw`^(?:main:${CODE}(?:/[A-Z0-9]{1,3}(?:/[A-Z0-9]{1,3})?)?|prod:${DAY}:${CODE}|hm:${DAY}:${CODE})$`);
 const TEXT_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,:;'’&()/+–—-]*$/u;
+const SONG_KEYS = new Set(["nr", "title", "recordings"]);
+const RECORDING_KEYS = new Set(["day", "part", "sources"]);
 
 function text(raw: unknown, max: number): string | null {
   if (typeof raw !== "string") return null;
@@ -69,7 +71,8 @@ export function parseOrder(raw: unknown, now = Date.now()): { order: SongOrder }
   for (const [i, r] of (doc.songs as unknown[]).entries()) {
     const s = r as Record<string, unknown> | null;
     const where = `Lied ${i + 1}`;
-    if (!s || typeof s !== "object") return { error: `${where}: ungültig` };
+    // Only the known fields: a misspelt one ("prat") would otherwise be dropped unseen.
+    if (!s || typeof s !== "object" || Object.keys(s).some((k) => !SONG_KEYS.has(k))) return { error: `${where}: ungültig` };
     const nr = typeof s.nr === "string" && NR_RE.test(s.nr) ? s.nr : null;
     const title = text(s.title, 60);
     if (!nr || nrs.has(nr)) return { error: `${where}: Nummer ungültig oder doppelt` };
@@ -77,14 +80,20 @@ export function parseOrder(raw: unknown, now = Date.now()): { order: SongOrder }
     nrs.add(nr);
     if (!Array.isArray(s.recordings) || s.recordings.length < 1 || s.recordings.length > MAX_RECORDINGS) return { error: `${where}: 1–${MAX_RECORDINGS} Aufnahmen` };
     const recordings: OrderRecording[] = [];
+    const named = new Set<string>();
     for (const [j, rr] of (s.recordings as unknown[]).entries()) {
       const rec = rr as Record<string, unknown> | null;
       const rw = `${where}, Aufnahme ${j + 1}`;
-      if (!rec || typeof rec !== "object") return { error: `${rw}: ungültig` };
+      if (!rec || typeof rec !== "object" || Object.keys(rec).some((k) => !RECORDING_KEYS.has(k))) return { error: `${rw}: ungültig` };
       const day = rec.day === null || rec.day === undefined ? null : dayOf(rec.day);
       if (day === null && rec.day !== null && rec.day !== undefined) return { error: `${rw}: Tag ungültig` };
       const part = rec.part === null || rec.part === undefined || rec.part === "" ? null : text(rec.part, 40);
       if (part === null && rec.part !== null && rec.part !== undefined && rec.part !== "") return { error: `${rw}: Teil ungültig` };
+      // Two recordings of one song with the same day and part could not be told
+      // apart (their takes, notes and export rows would read the same).
+      const name = `${day ?? ""}|${(part ?? "").toLowerCase()}`;
+      if (named.has(name)) return { error: `${rw}: Tag und Teil doppelt` };
+      named.add(name);
       if (!Array.isArray(rec.sources) || rec.sources.length < 1 || rec.sources.length > MAX_SOURCES) return { error: `${rw}: 1–${MAX_SOURCES} Quellen` };
       const sources: string[] = [];
       for (const src of rec.sources as unknown[]) {

@@ -100,7 +100,7 @@ export default function SongPanel({
         return t.entries.map(
           (entry): Located =>
             t.kind === "production"
-              ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: true, takeShort: null, rec: where }
+              ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: true, takeShort: t.rec?.label ?? null, rec: where }
               : t.kind === "hoermix"
                 ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: false, takeShort: t.rec?.label ?? (t.code || t.label), rec: where }
                 : {
@@ -147,16 +147,20 @@ export default function SongPanel({
   /** A version as the notes and headings name it: with its take and recording where the song has several. */
   const nameOf = (x: Located) => [song.ordered && x.takeCode ? `Take ${x.takeCode}` : null, x.entry.code, manyRecs ? x.rec : null].filter(Boolean).join(" · ");
   const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
-  // The newest Hörmix opens first, then the production mix; the earlier
-  // versions stay one tap away. A song of the song order opens on its latest
-  // recording (the recordings run oldest first).
+  // The newest Hörmix opens first, then the production mix, then the current
+  // version; the earlier versions stay one tap away. A song of the song order
+  // opens on its latest recording with a day (the recordings run oldest
+  // first, those without a day last) and picks within it.
   const hasProduction = song.takes.some((t) => t.kind === "production" || t.kind === "hoermix");
-  const lookIn = song.ordered ? [...song.takes].reverse() : song.takes;
+  const latestRec = recs?.length ? ([...recs].reverse().find((r) => !r.label.startsWith("ohne Datum")) ?? recs[recs.length - 1]) : null;
+  const openIn = latestRec ? latestRec.takes : song.takes;
+  // Within a recording the newest Hörmix is its last one; other songs as before.
+  const lookIn = latestRec ? [...openIn].reverse() : openIn;
   const firstTake =
     lookIn.find((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest)) ??
     lookIn.find((t) => t.kind === "production") ??
-    song.takes.find((t) => t.entries.some((e) => e.current)) ??
-    song.takes[0];
+    openIn.find((t) => t.entries.some((e) => e.current)) ??
+    openIn[0];
   const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
   const [entryId, setEntryId] = useState(() => focusLoc?.entry.id ?? pickDefault(firstTake.entries)?.id ?? "");
   const [prevId, setPrevId] = useState<string | null>(null);
@@ -253,7 +257,9 @@ export default function SongPanel({
   // Initial file (no autoplay); from the notes overview at the note's position.
   useEffect(() => {
     load(file?.id ?? null, focusLoc && focus?.pos ? { at: focus.pos } : {});
-    if (focusLoc) rootRef.current?.closest("li")?.scrollIntoView({ block: "start" });
+    // On a phone the opened song moves to the top, so its versions are not
+    // below the fold or under the player (no animation, a single jump).
+    if (focusLoc || window.matchMedia("(max-width: 640px)").matches) rootRef.current?.closest("li")?.scrollIntoView({ block: "start" });
     const a = audioRef.current;
     return () => {
       a?.pause();
@@ -502,14 +508,14 @@ export default function SongPanel({
     const asked = releaseRef.current;
     try {
       // The server takes at most 16 stored songs per request (a song of the
-      // song order may gather more): asked in groups, answers joined in order.
+      // song order may gather more): asked in groups, one after another, so
+      // one panel never has more than one request's reads running.
       const ids = songIds.split(",");
-      const groups: string[][] = [];
-      for (let i = 0; i < ids.length; i += FEEDBACK_SONGS) groups.push(ids.slice(i, i + FEEDBACK_SONGS));
-      const parts = await Promise.all(
-        groups.map((g) => getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${g.join(",")}`)),
-      );
-      if (ticket !== fbTicket.current) return;
+      const parts: { notes: ClientNote[]; ratings: ClientRatings }[] = [];
+      for (let i = 0; i < ids.length; i += FEEDBACK_SONGS) {
+        parts.push(await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${ids.slice(i, i + FEEDBACK_SONGS).join(",")}`));
+        if (ticket !== fbTicket.current) return;
+      }
       setNotes(parts.flatMap((p) => p.notes).sort((a, b) => b.at - a.at));
       setNotesFor(asked);
       setRatings(Object.assign({}, ...parts.map((p) => p.ratings)));
@@ -862,18 +868,21 @@ export default function SongPanel({
               {days.map((d) => (
                 <div key={d.day} className="mx-rec" role="group" aria-label={`Aufnahme ${d.day}`}>
                   <p className="mono-cap mx-rec-h">Aufnahme {d.day}</p>
-                  {d.parts.map((p) =>
-                    p.part ? (
-                      <div key={p.key} className="mx-rec-part" role="group" aria-label={`Aufnahme ${p.label}`}>
-                        <p className="mono mx-rec-sub">{p.part}</p>
-                        <div className="mx-row">{p.takes.map(takeChip)}</div>
-                      </div>
-                    ) : (
-                      <div key={p.key} className="mx-row mx-rec-part">
-                        {p.takes.map(takeChip)}
-                      </div>
-                    ),
-                  )}
+                  {/* The parts of a day side by side where they fit (Take A, Take B), else one under the other. */}
+                  <div className="mx-rec-parts">
+                    {d.parts.map((p) =>
+                      p.part ? (
+                        <div key={p.key} className="mx-rec-part" role="group" aria-label={`Aufnahme ${p.label}`}>
+                          <p className="mono mx-rec-sub">{p.part}</p>
+                          <div className="mx-row">{p.takes.map(takeChip)}</div>
+                        </div>
+                      ) : (
+                        <div key={p.key} className="mx-row mx-rec-part">
+                          {p.takes.map(takeChip)}
+                        </div>
+                      ),
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
