@@ -155,14 +155,20 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exa
   });
   await check("admin: a note draft stays with its version, not carried to a comparison", async () => {
     const note = panel.getByLabel(/^Notiz zu /);
+    const blaeser = panel.getByRole("radio", { name: "Bläser", exact: true });
+    const none = panel.getByRole("radio", { name: "Keine", exact: true });
     await note.fill("Entwurf zur neuen Fassung");
+    await panel.locator("label.mx-chip-cat", { hasText: "Bläser" }).click();
     await recOf(panel).getByRole("button", { name: /Hörvergleich/ }).click();
     await panel.getByRole("group", { name: "Fassungen in diesem Ausschnitt" }).waitFor();
     assert((await note.inputValue()) === "", "draft carried to the comparison");
+    assert((await none.isChecked()) && !(await blaeser.isChecked()), "category carried to the comparison");
     await recOf(panel).getByRole("button", { name: /Neu zum Vergleich/ }).click();
     await panel.locator(".mx-badge", { hasText: /^Neu zum Vergleich$/ }).waitFor();
     assert((await note.inputValue()) === "Entwurf zur neuen Fassung", "draft not back on its version");
+    assert(await blaeser.isChecked(), "category not back on its version");
     await note.fill("");
+    await panel.locator("label.mx-chip-cat", { hasText: "Keine" }).click();
   });
   await check("admin: a comparison jumps to each version, shows which one plays, and pins notes to it", async () => {
     await recOf(panel).getByRole("button", { name: /Hörvergleich/ }).click();

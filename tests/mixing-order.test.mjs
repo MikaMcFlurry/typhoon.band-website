@@ -552,6 +552,7 @@ test("comparison and new version to compare: after the newest, never earlier one
   assert.equal(markAt(cmp.entries[0].marks, null), null);
   assert.equal(markAt(undefined, 5), null);
   assert.equal(markAt([{ at: 4, label: "A" }, { at: 8, label: "B" }], 1), null, "before the first mark: none");
+  for (const t of [-0.01, -0.04, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(markAt([{ at: 0, label: "A" }], t), null, `no version at ${t}`);
   // A note names the same version before and after saving (its place is stored to 0.1 s).
   const ab = [{ at: 0, label: "A" }, { at: 2.2, label: "B" }];
   assert.equal(markAt(ab, 2.15)?.label, "B");

@@ -584,14 +584,17 @@ Two optional set kinds, for listening side by side without replacing anything:
   carried from the version before), the starts on the seek bar and which version
   plays now: its button is filled and marked ▶, and the player line starts with
   "Jetzt 09 · …" so a narrow screen never cuts it off. Choosing another passage
-  starts it at 0:00; a time from another file is not carried into or out of a
-  comparison. There are no stars for a passage: a note with a time says which
+  starts it at 0:00; a time from another file (also the tracks' position) is not
+  carried into or out of a comparison. There are no stars for a passage: a note with a time says which
   version was playing ("0:19 · 09"), in the panel, in the admin's list of notes
   ("Hörvergleich …") and in the export, counted to 0.1 s like the stored place, so
   it names the same version before and after saving. A place taken at one version
   is dropped when the listener jumps to another before writing anything. A note
-  draft (text and place) stays with the version or passage it was started on and
-  comes back there; it never moves to another timeline. The admin can download a
+  draft (text, place and category) stays with the version or passage it was started on and
+  comes back there; it never moves to another timeline. Its place goes (the text
+  stays) when that version comes back with other audio or other version starts.
+  A save answered late clears the draft only as it was sent; what was written in
+  the meantime stays. The admin can download a
   comparison like a Hörmix ("… (Hörvergleich, nicht gemastert).mp3"). Entry ids and
   share fingerprints do not depend on these fields.
 

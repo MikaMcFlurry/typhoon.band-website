@@ -392,8 +392,11 @@ export default function SongPanel({
     const next = all.find((x) => x.entry.id === nextId);
     if (!next) return;
     if (nextId === entryId && stemsOn) return;
-    // Another version plays in stereo again, from where the tracks were.
-    const fromStems = stemsOn ? { at: st.now(), autoplay: !!st.snap?.playing } : {};
+    // A passage of a comparison starts at its beginning: a time from another
+    // file would land somewhere in the middle (or at the end) of it.
+    const keep = !entry?.marks && !next.entry.marks;
+    // Another version plays in stereo again, from where the tracks were (not a passage).
+    const fromStems = stemsOn ? { ...(keep ? { at: st.now() } : {}), autoplay: !!st.snap?.playing } : {};
     if (stemsOn) st.close();
     setPlayback("stereo");
     if (nextId !== entryId) {
@@ -402,9 +405,6 @@ export default function SongPanel({
       setTakeId(next.takeId);
     }
     setExtraId(null);
-    // A passage of a comparison starts at its beginning: a time from another
-    // file would land somewhere in the middle (or at the end) of it.
-    const keep = !entry?.marks && !next.entry.marks;
     load(fileFor(next.entry, mode, null).file?.id ?? null, { keep, ...fromStems, ...opts });
   }
 
@@ -603,14 +603,22 @@ export default function SongPanel({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   // A draft belongs to the version it is written for: choosing another version
-  // keeps text and place there (and brings them back on return), so a place on
-  // one timeline never goes with a note to another version or comparison.
+  // keeps text, place and category there (and brings them back on return), so a
+  // place on one timeline never goes with a note to another version or comparison.
   const noteFor = entry?.id ?? "";
+  // What a place in a draft was taken on: the release, the file and the version
+  // starts. A new import can bring the same entry back with other audio; a place
+  // then no longer points at what was heard, so it goes (the text stays).
+  const noteIdent = entry
+    ? [entry.gen, entry.main?.id ?? "", entry.compare?.id ?? "", (entry.marks ?? []).map((m) => `${m.at}=${m.label}`).join(",")].join("|")
+    : "";
   const [draftFor, setDraftFor] = useState(noteFor);
-  const [drafts, setDrafts] = useState<Record<string, { text: string; pinAt: number | null; withTime: boolean }>>({});
+  const [draftIdent, setDraftIdent] = useState(noteIdent);
+  const [drafts, setDrafts] = useState<Record<string, { text: string; pinAt: number | null; withTime: boolean; cat: string; ident: string }>>({});
   if (draftFor !== noteFor) {
-    const keep = text.trim() || pinAt !== null ? { text, pinAt, withTime } : null;
+    const keep = text.trim() || pinAt !== null || cat ? { text, pinAt, withTime, cat, ident: draftIdent } : null;
     const back = drafts[noteFor];
+    const samePlace = back?.ident === noteIdent;
     setDrafts((d) => {
       const next = { ...d };
       delete next[noteFor];
@@ -619,16 +627,25 @@ export default function SongPanel({
       return next;
     });
     setText(back?.text ?? "");
-    setPinAt(back?.pinAt ?? null);
-    setWithTime(back?.withTime ?? false);
+    setPinAt(samePlace ? (back?.pinAt ?? null) : null);
+    setWithTime(samePlace ? (back?.withTime ?? false) : false);
+    setCat(back?.cat ?? "");
     setSaved(false);
     setDraftFor(noteFor);
+    setDraftIdent(noteIdent);
+  } else if (draftIdent !== noteIdent) {
+    // The shown version's audio or version starts changed (catalog refresh).
+    setPinAt(null);
+    setWithTime(false);
+    setDraftIdent(noteIdent);
   }
-  // For a save that is answered after another version was chosen.
+  // For a save that is answered after another version was chosen or the text was changed.
   const draftForRef = useRef(draftFor);
+  const draftNow = useRef({ text, pinAt });
   useEffect(() => {
     draftForRef.current = draftFor;
-  }, [draftFor]);
+    draftNow.current = { text, pinAt };
+  }, [draftFor, text, pinAt]);
   const nowPos = () => (stemsOn ? st.now() : (audioRef.current?.currentTime ?? time));
   function capturePin() {
     if (pinAt !== null || text.trim()) return;
@@ -678,6 +695,8 @@ export default function SongPanel({
     e.preventDefault();
     if (!entry || saving || text.trim().length < 2) return;
     const id = entry.id;
+    const sent = { text, pinAt };
+    const unchanged = (d: { text: string; pinAt: number | null } | undefined) => !!d && d.text === sent.text && d.pinAt === sent.pinAt;
     setSaving(true);
     setSaved(false);
     try {
@@ -689,14 +708,19 @@ export default function SongPanel({
         cat: cat || null,
         mode: noteMode(),
       });
-      // The saved draft goes, also when another version is shown by now (its own draft stays).
+      // The saved draft goes, also when another version is shown by now (its
+      // own draft stays), but only as it was sent: text or a place changed
+      // while the answer was on its way stays as a new draft.
       if (draftForRef.current === id) {
-        setText("");
-        setPinAt(null);
-        setWithTime(false);
-        setSaved(true);
+        if (unchanged(draftNow.current)) {
+          setText("");
+          setPinAt(null);
+          setWithTime(false);
+          setSaved(true);
+        }
       } else
         setDrafts((d) => {
+          if (!unchanged(d[id])) return d;
           const next = { ...d };
           delete next[id];
           return next;

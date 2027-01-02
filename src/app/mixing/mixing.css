@@ -591,8 +591,14 @@
 .mx-chip-mark[aria-current="true"] .mx-chip-sub {
   opacity: 1;
 }
-.mx-chip-mark[aria-current="true"] .mx-mark-name::before {
+/* The play sign keeps its place on every version button, so a button never
+   grows (and the row never re-wraps) when its version starts playing. */
+.mx-chip-mark .mx-mark-name::before {
   content: "\25b6\00a0";
+  visibility: hidden;
+}
+.mx-chip-mark[aria-current="true"] .mx-mark-name::before {
+  visibility: visible;
 }
 
 .mx-details > summary {
