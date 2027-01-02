@@ -11,13 +11,14 @@
 // "_test"; only packages of the song "TEST" go there, and never into the real
 // queue. The password is read here and sent only to the portal's login.
 //
-// One run: sign in as admin, upload new result manifests (results/*.json),
-// copy newly authorised packages into inbox/ (written under another name,
-// then renamed), report what the queue did with them, carry out withdrawals,
-// re-read the folders when a delivery was accepted, write eintraege.json
-// (entry ids for deliveries without package), sign out. Every step can be
-// repeated: nothing is sent twice in a way that changes anything.
-import { createHash } from "node:crypto";
+// One run: sign in as admin, copy newly authorised packages into inbox/
+// (written under another name, then linked into place), confirm the pick-up,
+// report what the queue did with them, carry out withdrawals, then upload new
+// result manifests (results/*.json), re-read the folders until a re-read
+// after an accepted delivery went through, write eintraege.json (entry ids
+// for deliveries without package), sign out. Every step can be repeated:
+// nothing is sent twice in a way that changes anything.
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,6 +26,9 @@ import { pathToFileURL } from "node:url";
 export const FOLDERS = ["inbox", "claimed", "results", "done", "failed", "withdrawn"];
 const HEX64 = /^[0-9a-f]{64}$/;
 const RESULT_RE = /^(?:[0-9a-f]{64}|ohne-paket-[A-Za-z0-9_-]{22}-V\d{1,3})\.json$/;
+const ENDED = new Set(["zurueckgezogen", "fehlgeschlagen", "geliefert"]);
+/** No run takes this long: a lock this old is left over even if its process id is in use again. */
+const LOCK_MAX_MS = 12 * 3600_000;
 
 /** Canonical JSON, the same rule as src/lib/mixing/handoff.ts (whole numbers only). */
 export function canonical(value) {
@@ -79,27 +83,129 @@ function where(root, name) {
 /** The queue published a result for this package (it counts, even after a withdrawal request). */
 const hasResult = (root, name) => fs.existsSync(path.join(root, "results", name));
 
-/** Rename on the same disk; never over an existing file. False when the source is gone. */
-function moveNoClobber(from, to) {
-  if (fs.existsSync(to)) throw Error(`Ziel existiert schon: ${path.basename(path.dirname(to))}/${path.basename(to)}`);
+/**
+ * Move a file on the same disk, never over an existing one, in one step the
+ * file system decides: a hard link at the target (fails when it exists),
+ * then the source name goes. False when the source is gone; also when the
+ * queue took the source in between (renamed it away before we removed it):
+ * then our link at the target goes again, and the file is where the queue put it.
+ */
+export function moveNoClobber(from, to) {
   try {
-    fs.renameSync(from, to);
+    fs.linkSync(from, to);
+  } catch (e) {
+    if (e.code === "EEXIST") throw Error(`Ziel existiert schon: ${path.basename(path.dirname(to))}/${path.basename(to)}`);
+    if (e.code === "ENOENT" && !fs.existsSync(from)) return false;
+    throw e;
+  }
+  try {
+    fs.unlinkSync(from);
     return true;
   } catch (e) {
-    if (e.code === "ENOENT") return false;
-    throw e;
+    if (e.code !== "ENOENT") throw e;
+    fs.rmSync(to, { force: true });
+    return false;
   }
 }
 
-/** Write a file complete under another name, then rename it into place (never over an existing file). */
+/** Write a file complete under another name, then link it into place (never over an existing file). */
 function placeNew(root, folder, name, text) {
-  const tmp = path.join(root, "_bin", "tmp", `${name}.${process.pid}.part`);
+  const tmp = path.join(root, "_bin", "tmp", `${name}.${process.pid}-${randomBytes(6).toString("hex")}.part`);
   fs.writeFileSync(tmp, text, { flag: "wx" });
   try {
     if (!moveNoClobber(tmp, path.join(root, folder, name))) throw Error("Zwischendatei verschwunden");
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+// ── One run at a time ────────────────────────────────────────────────────
+
+/** Is a process with this id running? (EPERM: it runs, under another user.) */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** The lock's owner ({pid, token, at}), null when there is none. */
+function readLock(file) {
+  let text;
+  let mtime;
+  try {
+    text = fs.readFileSync(file, "utf8");
+    mtime = fs.statSync(file).mtimeMs;
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+  try {
+    const d = JSON.parse(text);
+    if (Number.isSafeInteger(d.pid) && d.pid > 0 && typeof d.token === "string" && Number.isFinite(d.at)) return { pid: d.pid, token: d.token, at: d.at };
+  } catch {
+    /* older format or being written */
+  }
+  const old = /^(\d+) (\S+)$/.exec(text.trim());
+  if (old && Number.isFinite(Date.parse(old[2]))) return { pid: Number(old[1]), token: text, at: Date.parse(old[2]) };
+  // Unreadable: somebody is writing it right now, or it was left half-written.
+  return { pid: 0, token: text, at: mtime };
+}
+
+const staleLock = (h, now = Date.now()) => (h.pid > 0 ? !alive(h.pid) || now - h.at > LOCK_MAX_MS : now - h.at > 60_000);
+
+/**
+ * Take the run lock in <dir>: created only if absent. A lock whose process is
+ * gone is taken over, under a create-only takeover folder and only if it is
+ * still the very lock judged left over, so two runs never both take it.
+ * Returns the handle for dropLock, or null when another run holds it.
+ */
+export function takeLock(dir) {
+  const file = path.join(dir, "abholung.lock");
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const body = JSON.stringify({ pid: process.pid, token, at: Date.now() });
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(file, body, { flag: "wx" });
+      return { file, token };
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    const held = readLock(file);
+    if (!held) continue; // released just now
+    if (!staleLock(held)) return null;
+    const mutex = path.join(dir, "abholung.lock.takeover");
+    try {
+      fs.mkdirSync(mutex);
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      // A takeover takes milliseconds: an old folder was left by a crash; the next run may go.
+      try {
+        if (Date.now() - fs.statSync(mutex).mtimeMs > 120_000) fs.rmdirSync(mutex);
+      } catch {
+        /* gone already */
+      }
+      return null;
+    }
+    try {
+      const again = readLock(file);
+      if (again && (again.token !== held.token || again.pid !== held.pid || again.at !== held.at)) return null;
+      const tmp = `${file}.${token}.part`;
+      fs.writeFileSync(tmp, body, { flag: "wx" });
+      fs.renameSync(tmp, file);
+      return { file, token };
+    } finally {
+      fs.rmdirSync(mutex);
+    }
+  }
+  return null;
+}
+
+/** Remove the lock, only if it is still ours. */
+export function dropLock(handle) {
+  if (readLock(handle.file)?.token === handle.token) fs.rmSync(handle.file, { force: true });
 }
 
 // ── Portal ───────────────────────────────────────────────────────────────
@@ -142,9 +248,21 @@ function readPassword(file, line) {
   return pw;
 }
 
-function loadConfig(file) {
-  const c = JSON.parse(fs.readFileSync(file, "utf8"));
-  const base = new URL(c.base);
+/** The private config, checked: test runs only locally and in "_test", live runs only over https and never there. */
+export function loadConfig(file) {
+  let c;
+  try {
+    c = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    throw Error("Konfiguration nicht lesbar");
+  }
+  if (!c || typeof c !== "object" || typeof c.base !== "string" || typeof c.root !== "string" || !c.root) throw Error("base/root fehlen");
+  let base;
+  try {
+    base = new URL(c.base);
+  } catch {
+    throw Error("base ist keine Adresse");
+  }
   if (c.mode === "test") {
     if (!(base.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(base.hostname))) throw Error("Testmodus nur gegen ein lokales Portal");
     if (path.basename(path.resolve(c.root)) !== "_test") throw Error("Testmodus nur im Ordner _test");
@@ -162,17 +280,11 @@ export async function run(config, log = console.log) {
   const { root, mode } = config;
   for (const f of [...FOLDERS, "_bin", path.join("_bin", "tmp")]) fs.mkdirSync(path.join(root, f), { recursive: true });
 
-  // One run at a time (a lock older than 15 minutes is left over).
-  const lock = path.join(root, "_bin", "abholung.lock");
-  try {
-    fs.writeFileSync(lock, `${process.pid} ${new Date().toISOString()}`, { flag: "wx" });
-  } catch (e) {
-    if (e.code !== "EEXIST") throw e;
-    if (Date.now() - fs.statSync(lock).mtimeMs < 15 * 60_000) {
-      log("LÄUFT SCHON: anderer Lauf aktiv");
-      return 75;
-    }
-    fs.writeFileSync(lock, `${process.pid} ${new Date().toISOString()}`);
+  // One run at a time (see takeLock).
+  const lock = takeLock(path.join(root, "_bin"));
+  if (!lock) {
+    log("LÄUFT SCHON: anderer Lauf aktiv");
+    return 75;
   }
 
   const p = portal(config.base);
@@ -181,38 +293,8 @@ export async function run(config, log = console.log) {
     const login = await p.req("/api/mixing/session", { method: "POST", body: { role: "admin", password: readPassword(config.credsFile, config.credsLine) } });
     if (login.status !== 200 || !p.signedIn) throw Error(`Anmeldung abgelehnt (${login.status})`);
 
-    // 1. Results: every manifest once per content; a refusal is reported once.
-    const statePath = path.join(root, "_bin", "hochgeladen.json");
-    const sent = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
-    let delivered = 0;
-    for (const name of fs.readdirSync(path.join(root, "results")).filter((n) => RESULT_RE.test(n)).sort()) {
-      const text = fs.readFileSync(path.join(root, "results", name), "utf8");
-      const hash = sha256(text);
-      if (sent[name]?.hash === hash && sent[name].final) continue;
-      let manifest;
-      try {
-        manifest = JSON.parse(text.replace(/^\uFEFF/, ""));
-      } catch {
-        sent[name] = { hash, final: true, status: 0 };
-        log(`ERGEBNIS ${name}: kein gültiges JSON`);
-        rc = 1;
-        continue;
-      }
-      const res = await p.req("/api/mixing/admin/handoff", { method: "POST", body: { action: "result", manifest } });
-      const final = res.status < 500 && res.status !== 429;
-      sent[name] = { hash, final, status: res.status };
-      if (res.status === 200) {
-        if (res.data?.stored) delivered++;
-        log(`ERGEBNIS ${name}: angenommen${res.data?.stored ? "" : " (war schon da)"}`);
-      } else {
-        log(`ERGEBNIS ${name}: abgelehnt ${res.status} ${res.data?.error ?? ""}`.trim());
-        rc = 1;
-      }
-    }
-    fs.writeFileSync(statePath + ".part", JSON.stringify(sent, null, 1));
-    fs.renameSync(statePath + ".part", statePath);
-
-    // 2. Packages.
+    // 1. Packages first: a pick-up confirmation lost last time is made up
+    // before this run's results go up (a result needs its package picked up).
     const list = await p.req("/api/mixing/admin/handoff");
     if (list.status !== 200 || !Array.isArray(list.data?.packages)) throw Error(`Paketliste nicht lesbar (${list.status})`);
     const post = (body) => p.req("/api/mixing/admin/handoff", { method: "POST", body });
@@ -260,7 +342,7 @@ export async function run(config, log = console.log) {
         }
         if (view.state === "rueckzug-angefragt") {
           // Only the queue decides, after the request is in place: results/<id>.json
-          // means the result counts (the withdrawal came too late; step 1 takes it in),
+          // means the result counts (the withdrawal came too late; step 2 takes it in),
           // withdrawn/<id>.json means confirmed, no result comes. Until then it stays
           // "Rückzug angefragt" (done/ alone says nothing yet).
           at = where(root, file);
@@ -279,11 +361,59 @@ export async function run(config, log = console.log) {
       }
     }
 
-    // 3. A new delivery: re-read the folders (the admin sees it, the band does not).
-    if (delivered) {
+    // 2. Results: every manifest once per content; a refusal is reported once.
+    // A 409 of a package result is final only once the package ended: until
+    // then a later report can still make it deliverable (it is sent again).
+    const statePath = path.join(root, "_bin", "hochgeladen.json");
+    const sent = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
+    const syncFlag = path.join(root, "_bin", "einlesen-offen");
+    for (const name of fs.readdirSync(path.join(root, "results")).filter((n) => RESULT_RE.test(n)).sort()) {
+      const text = fs.readFileSync(path.join(root, "results", name), "utf8");
+      const hash = sha256(text);
+      if (sent[name]?.hash === hash && sent[name].final) continue;
+      let manifest;
+      try {
+        manifest = JSON.parse(text.replace(/^\uFEFF/, ""));
+      } catch {
+        sent[name] = { hash, final: true, status: 0 };
+        log(`ERGEBNIS ${name}: kein gültiges JSON`);
+        rc = 1;
+        continue;
+      }
+      // Set before sending: an answer lost on the way (the run stops) still
+      // leads to a re-read in the next run.
+      const hadFlag = fs.existsSync(syncFlag);
+      if (!hadFlag) fs.writeFileSync(syncFlag, `${new Date().toISOString()}\n`);
+      const res = await p.req("/api/mixing/admin/handoff", { method: "POST", body: { action: "result", manifest } });
+      let final = res.status < 500 && res.status !== 429;
+      if (res.status === 409 && typeof manifest?.pkgId === "string" && HEX64.test(manifest.pkgId)) {
+        const now = await p.req(`/api/mixing/admin/handoff?pkg=${manifest.pkgId}`);
+        final = now.status === 200 && ENDED.has(now.data?.state);
+      }
+      sent[name] = { hash, final, status: res.status };
+      // Nothing new from this upload (and nothing was pending before it): no
+      // re-read for it. Something new, or a server error after which the
+      // portal may have stored it, keeps the flag until a re-read went
+      // through (also over later runs).
+      const news = res.status === 200 && (res.data?.stored === true || res.data?.changed === true);
+      if (!hadFlag && !news && res.status < 500) fs.rmSync(syncFlag, { force: true });
+      if (res.status === 200) {
+        log(`ERGEBNIS ${name}: angenommen${res.data?.stored ? "" : " (war schon da)"}`);
+      } else {
+        log(`ERGEBNIS ${name}: abgelehnt ${res.status} ${res.data?.error ?? ""}${final ? "" : " (wird erneut gesendet)"}`.trim());
+        rc = 1;
+      }
+    }
+    fs.writeFileSync(statePath + ".part", JSON.stringify(sent, null, 1));
+    fs.renameSync(statePath + ".part", statePath);
+
+    // 3. A delivery accepted (now or in a run whose re-read failed): re-read
+    // the folders (the admin sees it, the band does not).
+    if (fs.existsSync(syncFlag)) {
       const sync = await p.req("/api/mixing/admin/sync", { method: "POST", body: {} });
-      log(sync.status === 200 ? `EINGELESEN: ${sync.data.added} neu, ${sync.data.warnings?.length ?? 0} Hinweise` : `EINLESEN fehlgeschlagen (${sync.status})`);
-      if (sync.status !== 200) rc = 1;
+      log(sync.status === 200 ? `EINGELESEN: ${sync.data.added} neu, ${sync.data.warnings?.length ?? 0} Hinweise` : `EINLESEN fehlgeschlagen (${sync.status}), nächster Lauf versucht es wieder`);
+      if (sync.status === 200) fs.rmSync(syncFlag, { force: true });
+      else rc = 1;
     }
 
     // 4. Entry ids of the production versions (for deliveries without package).
@@ -300,7 +430,7 @@ export async function run(config, log = console.log) {
     }
   } finally {
     if (p.signedIn) await p.req("/api/mixing/session", { method: "DELETE", body: {} }).catch(() => undefined);
-    fs.rmSync(lock, { force: true });
+    dropLock(lock);
   }
   return rc;
 }
@@ -316,7 +446,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.error("Aufruf: node abholung.mjs --config <config.json>");
     process.exit(2);
   }
-  run(loadConfig(process.argv[i + 1])).then(
+  // A refused config throws at once: it goes the same fixed-text way.
+  Promise.resolve()
+    .then(() => run(loadConfig(process.argv[i + 1])))
+    .then(
     (rc) => process.exit(rc),
     (e) => {
       // Fixed text only: no password, cookie or response body.

@@ -78,15 +78,21 @@ await check("admin login, notes tab shows the change-package panel with the free
   await panel.getByRole("heading", { name: "Änderungspaket an die Mischung" }).waitFor({ timeout: 15000 });
   await panel.locator("#mx-handoff-entry").waitFor({ timeout: 15000 });
   const options = await panel.locator("#mx-handoff-entry option").allTextContents();
-  assert(options.length === 2 && /Mix V3 \(nicht gemastert\) · .*Originalorgel/.test(options[1]) && /\(3\)$/.test(options[1]), "options " + options.join(" | "));
+  assert(options.length === 2 && /^01 .* · V3 Originalorgel \(nicht gemastert\) \(3\)$/.test(options[1]), "options " + options.join(" | "));
+  assert((await panel.locator("#mx-handoff-entry option").nth(1).isDisabled()) === false, "V3 can get a package");
   const badges = await panel.locator(".mx-badge").allTextContents();
   assert(badges.includes("Geliefert als V2") && badges.includes("Geliefert als V3"), "delivered packages listed: " + badges.join(" | "));
   const late = await panel.locator(".mx-note").filter({ has: ap.locator(".mx-badge", { hasText: /^Geliefert als V3$/ }) }).allTextContents();
-  assert(late.length === 1 && late[0].includes("War schon fertig: der Rückzug kam zu spät."), "the late withdrawal is explained: " + late.join(" | "));
-  assert((await panel.getByText("War schon fertig: der Rückzug kam zu spät.").count()) === 1, "only for that package");
+  assert(late.length === 1 && late[0].includes("War schon fertig: Der Rückzug kam zu spät."), "the late withdrawal is explained: " + late.join(" | "));
+  assert((await panel.getByText("War schon fertig: Der Rückzug kam zu spät.").count()) === 1, "only for that package");
+  // The list names the song as the portal does, not by the file name.
+  const meta = await panel.locator(".mx-note .mx-note-meta").first().allTextContents();
+  assert(/^01 /.test(meta[0] ?? "") && /Aufnahme \d{2}\.\d{2}\./.test(meta[0] ?? ""), "package meta: " + meta.join(" | "));
   assert(!badges.some((b) => b.startsWith("Freigegeben")), "nothing open yet: " + badges.join(" | "));
   assert((await panel.getByRole("button", { name: "Zurückziehen" }).count()) === 0, "nothing to withdraw");
 });
+
+const focused = () => ap.evaluate(() => document.activeElement?.id ?? "");
 
 await check("authorise two of three notes in two steps; the package shows as waiting", async () => {
   await panel.locator("#mx-handoff-entry").selectOption({ index: 1 });
@@ -96,20 +102,26 @@ await check("authorise two of three notes in two steps; the package shows as wai
   const texts = await panel.locator("label.mx-check").allTextContents();
   assert(/00:20|0:20/.test(texts[0]) && texts[0].includes("Schluss kürzer ausblenden"), "sorted by time: " + texts.join(" | "));
   await boxes.nth(2).uncheck();
-  await panel.getByRole("button", { name: "Paket freigeben …" }).click();
+  assert(/Mix V3 \(nicht gemastert\) · .*Originalorgel/.test(await panel.locator("#mx-handoff-full").innerText()), "the full version name under the list");
+  await panel.getByRole("button", { name: "An die Mischung freigeben …" }).click();
   const confirm = panel.getByRole("group", { name: "Freigabe bestätigen" });
-  await confirm.getByText(/^2 Notizen für .*Mix V3 \(nicht gemastert\) · .*Originalorgel verbindlich freigeben\?/).waitFor();
+  await confirm.getByText(/^2 Notizen für „01 .* · V3 Originalorgel \(nicht gemastert\)“ verbindlich freigeben\?/).waitFor();
+  assert((await focused()) === "mx-handoff-ask", "focus on the question: " + (await focused()));
   await noOverflow(ap, "confirm 1280");
   assert(JSON.stringify(await smallTargets(ap)) === "[]", "small targets " + JSON.stringify(await smallTargets(ap)));
   await shot(ap, "bestaetigen-1280");
   await confirm.getByRole("button", { name: "Abbrechen" }).click();
   assert((await confirm.count()) === 0, "cancel closes the confirmation");
-  await panel.getByRole("button", { name: "Paket freigeben …" }).click();
-  await confirm.getByRole("button", { name: "Verbindlich freigeben" }).click();
-  await panel.getByRole("status").filter({ hasText: /^Änderungspaket freigegeben: 2 Notizen, Kennung [0-9a-f]{12}\.$/ }).waitFor({ timeout: 10000 });
+  assert((await focused()) === "mx-handoff-go", "focus back on the button: " + (await focused()));
+  await panel.getByRole("button", { name: "An die Mischung freigeben …" }).click();
+  await confirm.getByRole("button", { name: "Verbindlich an die Mischung freigeben" }).click();
+  await panel.getByRole("status").filter({ hasText: /^Änderungspaket freigegeben: 2 Notizen\. Es wartet jetzt auf Abholung\.$/ }).waitFor({ timeout: 10000 });
   await panel.locator(".mx-badge", { hasText: "Freigegeben · wartet auf Abholung" }).waitFor();
+  assert((await focused()) === "mx-handoff-status", "focus on the result: " + (await focused()));
+  // The note left over cannot get a package while this one runs: offered, but not choosable.
   const left = await panel.locator("#mx-handoff-entry option").allTextContents();
-  assert(left.length === 2 && /\(1\)$/.test(left[1]), "one note left free: " + left.join(" | "));
+  assert(left.length === 2 && /\(1\) – ein Paket läuft schon$/.test(left[1]), "one note left, blocked: " + left.join(" | "));
+  assert((await panel.locator("#mx-handoff-entry option").nth(1).isDisabled()) === true, "the blocked version is disabled");
   await noOverflow(ap, "after authorise 1280");
   await shot(ap, "freigegeben-1280");
 });
@@ -117,19 +129,26 @@ await check("authorise two of three notes in two steps; the package shows as wai
 await check("withdraw with confirmation; the notes are free again", async () => {
   const withdrawn = panel.locator(".mx-badge", { hasText: /^Zurückgezogen$/ });
   const before = await withdrawn.count();
-  await panel.getByRole("button", { name: "Zurückziehen" }).click();
-  await panel.getByRole("button", { name: "Abbrechen" }).click();
-  await panel.getByRole("button", { name: "Zurückziehen" }).click();
-  await panel.getByRole("button", { name: "Ja, zurückziehen" }).click();
+  const trigger = panel.getByRole("button", { name: /^Zurückziehen ?: 01 .*V3 Originalorgel$/ });
+  await trigger.click();
+  const ask = panel.getByRole("group", { name: /^Rückzug bestätigen: 01 .*V3 Originalorgel$/ });
+  await ask.getByText("Paket sofort zurückziehen? Deine Notizen bleiben erhalten und können neu gewählt werden.").waitFor();
+  assert((await focused()).startsWith("mx-wd-ask-"), "focus on the question: " + (await focused()));
+  await ask.getByRole("button", { name: "Abbrechen" }).click();
+  assert((await focused()).startsWith("mx-wd-") && !(await focused()).startsWith("mx-wd-ask-"), "focus back on the button: " + (await focused()));
+  await trigger.click();
+  await ask.getByRole("button", { name: "Ja, zurückziehen" }).click();
   await panel.locator(".mx-badge", { hasText: "Freigegeben · wartet auf Abholung" }).waitFor({ state: "detached", timeout: 10000 });
   assert((await withdrawn.count()) === before + 1, "not picked up yet: withdrawn at once");
+  await panel.getByRole("status").filter({ hasText: /^Paket zurückgezogen\. Die Notizen sind wieder frei\.$/ }).waitFor();
+  assert((await focused()) === "mx-handoff-status", "focus on the result: " + (await focused()));
   const options = await panel.locator("#mx-handoff-entry option").allTextContents();
   assert(/\(3\)$/.test(options[1] ?? ""), "all three notes free again: " + options.join(" | "));
 });
 
 await check("phone widths 390 and 320: no overflow, 44 px targets", async () => {
   await panel.locator("#mx-handoff-entry").selectOption({ index: 1 });
-  await panel.getByRole("button", { name: "Paket freigeben …" }).click();
+  await panel.getByRole("button", { name: "An die Mischung freigeben …" }).click();
   for (const [w, h] of [[390, 844], [320, 640]]) {
     await ap.setViewportSize({ width: w, height: h });
     await sleep(300);
@@ -150,14 +169,20 @@ await check("the delivered mixes without master are labelled, the newest plays i
   const prod = song01.getByRole("group", { name: "Take" }).getByRole("button", { name: /^Produktionsmix/ });
   if ((await prod.getAttribute("aria-pressed")) !== "true") await prod.click();
   const chips = await song01.getByRole("group", { name: "Versionen" }).getByRole("button").allTextContents();
-  assert(JSON.stringify(chips) === JSON.stringify(["V3 Originalorgel", "V2 Originalorgel", "V1 Originalorgel"]), "newest first: " + chips.join(","));
+  assert(
+    JSON.stringify(chips) === JSON.stringify(["V3 Originalorgel nicht gemastert", "V2 Originalorgel nicht gemastert", "V1 Originalorgel"]),
+    "newest first, the mixes without master say so: " + chips.join(","),
+  );
   const labelIs = (re) => ap.waitForFunction((src) => new RegExp(src).test(document.querySelector(".mx-song[data-open] .mx-entry p.text-chalk")?.textContent ?? ""), re.source, { timeout: 10000 });
-  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V2 Originalorgel", exact: true }).click();
+  const kind = song01.locator(".mx-entry .mx-badge", { hasText: /^Mix · nicht gemastert$/ });
+  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: /^V2 Originalorgel/ }).click();
   await labelIs(/^Mix V2 \(nicht gemastert\)/);
   await song01.locator(".mx-entry .mx-badge", { hasText: "Hörmix (MP3) · nicht gemastert" }).waitFor();
-  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V3 Originalorgel", exact: true }).click();
+  await kind.waitFor();
+  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: /^V3 Originalorgel/ }).click();
   await labelIs(/^Mix V3 \(nicht gemastert\)/);
   await song01.locator(".mx-entry .mx-badge", { hasText: "Hörmix (MP3) · nicht gemastert" }).waitFor();
+  await kind.waitFor();
   assert((await song01.getByRole("button", { name: "Für Band freigeben" }).count()) === 1, "not shared");
   // exact: the note buttons "… ab 0:20 abspielen" also contain the word.
   await song01.getByRole("button", { name: "Abspielen", exact: true }).click();
@@ -165,9 +190,10 @@ await check("the delivered mixes without master are labelled, the newest plays i
   await song01.getByRole("button", { name: "Pause", exact: true }).click();
   await noOverflow(ap, "song panel 1280");
   await shot(ap, "v3-nicht-gemastert-1280");
-  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V1 Originalorgel", exact: true }).click();
+  await song01.getByRole("group", { name: "Versionen" }).getByRole("button", { name: /^V1 Originalorgel/ }).click();
   await song01.locator(".mx-entry .mx-badge", { hasText: /^Hörmix \(MP3\)$|Master/ }).first().waitFor();
   assert((await song01.locator(".mx-entry .mx-badge", { hasText: "nicht gemastert" }).count()) === 0, "V1 is the mastered set");
+  await song01.locator(".mx-entry .mx-badge", { hasText: /^Produktionsmix$/ }).waitFor();
 });
 
 await browser.close();

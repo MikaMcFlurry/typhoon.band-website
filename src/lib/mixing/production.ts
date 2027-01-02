@@ -173,6 +173,25 @@ function partOf(item: SourceItem): Part | null {
   return { role, num: Number(num), variant, word: /mix$/i.test(word) ? "Hörmix" : "Hörkopie", item };
 }
 
+/**
+ * Version, variant and (named scheme only) title of a listening copy's file
+ * name, in both naming schemes, parsed exactly like the import does; or null.
+ */
+export function listenParts(name: string): { num: number; variant: string; title: string | null } | null {
+  const p = partOf({ id: "", name, mime: "audio/mpeg", size: 0, modified: 0, folder: false });
+  return p && p.role === "listen" ? { num: p.num, variant: p.variant, title: namedParts(name)?.title ?? null } : null;
+}
+
+/** Does a version's info text say it is a mix without master ("Typ: Mix (kein Master)", exactly one "Typ:" line)? */
+export function saysMixWithoutMaster(text: string): boolean {
+  const types = text
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((l) => /^\s*Typ\s*:\s*(.*?)\s*$/iu.exec(l.normalize("NFC"))?.[1])
+    .filter((t): t is string => t !== undefined);
+  return types.length === 1 && /^Mix \(kein Master\)$/iu.test(types[0]);
+}
+
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
@@ -405,9 +424,10 @@ export async function importProduction(
     /**
      * A mix without master, against its delivery receipt: the receipt of
      * exactly this listening copy in this group, for this day, version and
-     * variant, naming exactly these files with their sizes, and the bytes
-     * the listening copy is served with have the receipt's SHA-256. Returns
-     * why the version waits otherwise.
+     * variant, naming exactly these files with their sizes, the info text
+     * says "Typ: Mix (kein Master)", and the bytes the listening copy is
+     * served with have the receipt's SHA-256. Returns why the version waits
+     * otherwise.
      */
     async function checkMix(v: Part, wav: SourceItem, info: SourceItem): Promise<NonNullable<CatEntry["proof"]> | string> {
       const ctx = opts?.proof;
@@ -421,6 +441,10 @@ export async function importProduction(
       const same = (named: { name: string; bytes: number }[], item: SourceItem) =>
         named.length === 1 && named[0].name === item.name.normalize("NFC") && named[0].bytes === item.size;
       if (!same(of("hoermix"), v.item) || !same(of("mix"), wav) || !same(of("info"), info) || of("master").length) return "Nachweis passt nicht";
+      // The version's own info text must call it a mix without master.
+      const text = await source.fetchText(info.id, MAX_TEXT_BYTES).catch(() => null);
+      if (text === null) return "Info nicht lesbar";
+      if (!saysMixWithoutMaster(text)) return "Info-Typ ist nicht Mix ohne Master";
       const hash = await ctx.hashOf(v.item);
       if (hash === null) return "Prüfsumme noch offen";
       if (hash !== of("hoermix")[0].sha256) return "Prüfsumme passt nicht";
@@ -485,7 +509,7 @@ export async function importProduction(
         same = matched.get(`${v.num}|`) ?? [];
       }
       if (same.length === 1) {
-        files.push(file(same[0], "compare", `${code} · gleich laut`));
+        files.push(file(same[0], "compare", `${code} · gleich laut${proof ? " (nicht gemastert)" : ""}`));
         used.add(same[0].id);
       }
       const refs: SrcRef[] = [...info, ...report].map((i) => ({ src: i.id, name: i.name, modified: i.modified }));

@@ -83,6 +83,7 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     gen: entryGen(entry, admin, shared.get(entry.id)),
     stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
+  if (entry.kind === "production" && entry.mastered === false) out.mastered = false;
   if (admin) {
     out.shared = shared.has(entry.id);
     out.sharedAt = shared.get(entry.id) ?? null;

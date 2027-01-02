@@ -219,6 +219,8 @@ export type ClientEntry = {
   compare: ClientFile | null;
   extras: ClientFile[];
   hasInfo: boolean;
+  /** Production: false for a mix that is not mastered (shown as such everywhere). */
+  mastered?: boolean;
   /**
    * Opaque; changes with the version's files and, for a band member, with
    * every new share. The stereo player drops what it holds when it changes.

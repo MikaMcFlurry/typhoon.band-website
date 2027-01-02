@@ -3,9 +3,15 @@
 // made-up names only. Run: node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { allEntries, syncCatalog } from "../src/lib/mixing/catalog.ts";
+import { allEntries, checkSourceFile, forgetBindings, syncCatalog } from "../src/lib/mixing/catalog.ts";
+import { DirSource, idOf } from "../src/lib/mixing/dirsource.ts";
 import { addNote, addStatus, cleanNoteInput } from "../src/lib/mixing/feedback.ts";
 import {
   acceptResult,
@@ -13,14 +19,18 @@ import {
   canonical,
   cleanManifest,
   decimal,
+  handoffOverview,
+  hashOf,
   listPackages,
   moveTo,
   packageId,
   proofContext,
   readPackage,
+  receiptKey,
   withdraw,
 } from "../src/lib/mixing/handoff.ts";
 import { PlaceholderSource, PLACEHOLDER_PRODUCTION_PILOT, PLACEHOLDER_ROOT, placeholderWav } from "../src/lib/mixing/placeholder.ts";
+import { listenParts, saysMixWithoutMaster } from "../src/lib/mixing/production.ts";
 import { MemoryStore } from "../src/lib/mixing/store.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
 import * as pickup from "../tools/mixing-handoff/abholung.mjs";
@@ -34,8 +44,7 @@ let reqCounter = 0;
 const newRequest = () => `test-request-${String(++reqCounter).padStart(8, "0")}`;
 
 /** A fresh private store with the pilot folder imported. */
-async function world(src = new PlaceholderSource()) {
-  const store = new MemoryStore();
+async function world(src = new PlaceholderSource(), store = new MemoryStore()) {
   const sync = async () => {
     const proof = await proofContext(store, src, ID_KEY);
     const r = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, { ...PILOT, proof });
@@ -94,6 +103,10 @@ test("canonical JSON: sorted keys, NFC, whole numbers only; decimals as text", (
   assert.equal(packageId({ ...doc, pkgId: "x" }), hex(Buffer.from(text, "utf8")), "pkgId = SHA-256 of the canonical text without pkgId");
   // Fixed vector, also in docs/mixing-handoff.md, for the mixing side to check against.
   assert.equal(packageId(doc), "355f515da674f9e754d65b2e0f07a970667b0b5ddb5c711fb767737812816677");
+  // The rule of the mixing side's own vector (C + combining cedilla, dotless i): composed by NFC, ı stays.
+  const theirs = { ...doc, notes: [{ id: "n1", pos: "12.5", text: "C\u0327ay \u0131s\u0131k" }] };
+  assert.equal(canonical(theirs), '{"authorizedAt":"2027-01-01T20:00:00Z","entryId":"test-eintrag","notes":[{"id":"n1","pos":"12.5","text":"\u00C7ay \u0131s\u0131k"}],"song":"TEST","v":1}');
+  assert.equal(pickup.packageId(theirs), packageId(theirs), "the pick-up script agrees");
   assert.equal(canonical({ b: -0, a: [true, null] }), '{"a":[true,null],"b":0}');
   assert.throws(() => canonical({ pos: 12.5 }), /Zahl/, "a JSON decimal is refused");
   assert.throws(() => canonical({ n: NaN }));
@@ -199,8 +212,8 @@ test("a withdrawal request that comes too late: the published result counts", as
   const good = manifest(w, { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: hex(placeholderWav("ph-q1-h", 24, 0.5)) });
   const got = await acceptResult(w.store, good);
   assert.ok(got.ok, got.text);
-  assert.deepEqual(got.value, { stored: true, state: "geliefert" });
-  assert.deepEqual((await acceptResult(w.store, structuredClone(good))).value, { stored: false, state: "geliefert" }, "retry");
+  assert.deepEqual(got.value, { stored: true, state: "geliefert", changed: true });
+  assert.deepEqual((await acceptResult(w.store, structuredClone(good))).value, { stored: false, state: "geliefert", changed: false }, "retry");
   assert.equal((await moveTo(w.store, p.value.pkgId, "zurueckgezogen")).status, 409, "a late confirmation changes nothing");
   const view = (await listPackages(w.store)).find((x) => x.pkgId === p.value.pkgId);
   assert.equal(view.state, "geliefert");
@@ -214,8 +227,12 @@ test("delivery: receipt with matching hash imports the mix without master; retry
   const w = await world();
   const v1 = byCode(w.catalog, "V1 Originalorgel");
   const a = await acceptedNote(w.store, v1, "Orgel im Intro etwas leiser", 4.25);
+  assert.deepEqual((await handoffOverview(w.store)).blocked, {}, "V1 can get a package");
   const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
   await moveTo(w.store, p.value.pkgId, "abgeholt");
+  const overview = await handoffOverview(w.store);
+  assert.deepEqual(overview.blocked, { [v1.entry.id]: "ein Paket läuft schon" }, "the list says why, as authorize does");
+  assert.deepEqual(overview.packages, await listPackages(w.store));
   const source = hex(placeholderWav("ph-q1-h", 24, 0.5));
   const good = manifest(w, { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: source, notes: [{ id: a.id, ergebnis: "umgesetzt", text: "Orgel −2 dB" }] });
 
@@ -233,9 +250,11 @@ test("delivery: receipt with matching hash imports the mix without master; retry
 
   const stored = await acceptResult(w.store, good);
   assert.ok(stored.ok, stored.text);
-  assert.deepEqual(stored.value, { stored: true, state: "geliefert" });
+  assert.deepEqual(stored.value, { stored: true, state: "geliefert", changed: true });
   const retry = await acceptResult(w.store, structuredClone(good));
-  assert.deepEqual(retry.value, { stored: false, state: "geliefert" }, "the same receipt again is fine");
+  assert.deepEqual(retry.value, { stored: false, state: "geliefert", changed: false }, "the same receipt again is fine");
+  assert.equal((await moveTo(w.store, p.value.pkgId, "geliefert", { version: 3 })).status, 409, "delivered is delivered with its one version");
+  assert.deepEqual((await moveTo(w.store, p.value.pkgId, "geliefert", { version: 2 })).value, { state: "geliefert", changed: false });
   const changed = await acceptResult(w.store, { ...good, notes: [{ id: a.id, ergebnis: "teilweise", text: "anders" }] });
   assert.equal(changed.status, 409, "one package, one delivery");
   assert.equal((await withdraw(w.store, p.value.pkgId)).status, 409, "a delivered package cannot be withdrawn");
@@ -244,8 +263,12 @@ test("delivery: receipt with matching hash imports the mix without master; retry
   // Before the next import, no new package for the older version.
   const b = await acceptedNote(w.store, v1, "Noch eine Stelle", 50);
   assert.equal((await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [b.id], requestId: newRequest() }, NOW)).status, 409);
+  assert.deepEqual((await handoffOverview(w.store)).blocked, { [v1.entry.id]: "neue Fassung geliefert, erst „Ordner neu einlesen“" });
 
   const catalog = await w.sync();
+  const after = (await handoffOverview(w.store)).blocked;
+  assert.equal(after[v1.entry.id], "nicht die neueste Fassung");
+  assert.equal(Object.keys(after).length, 1, "V2 can get the next package: " + JSON.stringify(after));
   assert.deepEqual(prod(catalog).map((x) => x.entry.code), ["V2 Originalorgel", "V1 Originalorgel"], "newest on top, V1 kept");
   const v2 = byCode(catalog, "V2 Originalorgel");
   assert.equal(v2.entry.mastered, false);
@@ -259,6 +282,9 @@ test("delivery: receipt with matching hash imports the mix without master; retry
   const view = catalogView(catalog, session("admin"), new Map(), {}, true);
   const shown = view.songs.flatMap((s) => s.takes.flatMap((t) => t.entries)).find((e) => e.id === v2.entry.id);
   assert.equal(shown.mix, "Hörmix (MP3) · nicht gemastert");
+  assert.equal(shown.mastered, false, "the client can say so everywhere");
+  const shownV1 = view.songs.flatMap((s) => s.takes.flatMap((t) => t.entries)).find((e) => e.id === v1.entry.id);
+  assert.equal("mastered" in shownV1, false, "the mastered set carries no flag");
   assert.doesNotMatch(JSON.stringify(view), /[0-9a-f]{64}|ph-q1|\.wav/, "no hashes, package ids or file names for the client");
   const band = catalogView(catalog, session("band"), new Map(), {}, true);
   assert.deepEqual(band.songs, [], "nothing is shared with the band");
@@ -281,7 +307,7 @@ test("delivery without package, and the import refuses receipts that do not name
   const wrongSize = manifest(w, { entryId: v1.entry.id });
   wrongSize.dateien[1] = { ...wrongSize.dateien[1], bytes: wrongSize.dateien[1].bytes + 1 };
   const r = await acceptResult(w.store, wrongSize);
-  assert.deepEqual(r.value, { stored: true, state: null });
+  assert.deepEqual(r.value, { stored: true, state: null, changed: true });
   const c1 = await w.sync();
   assert.deepEqual(prod(c1).map((x) => x.entry.code), ["V1 Originalorgel"]);
   assert.ok(c1.warnings.some((x) => /Nachweis passt nicht/.test(x)), c1.warnings.join(" | "));
@@ -349,4 +375,361 @@ test("pick-up script: same canonical form and package id as the portal; test and
   assert.match(pickup.refusal({ ...pkg, song: "Anderes Lied", pkgId: pickup.packageId({ ...pkg, song: "Anderes Lied" }) }, "test"), /nur Song/);
   assert.match(pickup.refusal({ ...pkg, version: 9 }, "test"), /passt nicht/, "a changed package is refused");
   assert.match(pickup.refusal({ ...pkg, notes: [{ ...pkg.notes[0], pos: 7.5 }] }, "test"), /nicht kanonisch/);
+});
+
+// ── One delivery per package ─────────────────────────────────────────────
+
+/** The V3 result of the pilot for a package. */
+function manifestV3(w, over) {
+  const f = (id) => w.files.get(id);
+  return manifest(w, {
+    version: 3,
+    dateien: [
+      { rolle: "hoermix", name: f("ph-q1-h3").name, bytes: f("ph-q1-h3").size, sha256: hex(placeholderWav("ph-q1-h3", 24, 0.42)) },
+      { rolle: "mix", name: f("ph-q1-x3").name, bytes: f("ph-q1-x3").size, sha256: "c".repeat(64) },
+      { rolle: "info", name: "V3-Info.txt", bytes: f("ph-q1-i3").size, sha256: "d".repeat(64) },
+    ],
+    ...over,
+  });
+}
+
+test("one package, one delivery: parallel V2 and V3 results, only one counts and only it is imported", async () => {
+  const w = await world();
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Parallel geliefert", 2);
+  const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  await moveTo(w.store, p.value.pkgId, "abgeholt");
+  const base = { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: hex(placeholderWav("ph-q1-h", 24, 0.5)) };
+  const rs = await Promise.all([acceptResult(w.store, manifest(w, base)), acceptResult(w.store, manifestV3(w, base))]);
+  const won = rs.filter((r) => r.ok);
+  assert.equal(won.length, 1, rs.map((r) => r.text ?? "ok").join(" | "));
+  assert.equal(rs.find((r) => !r.ok).status, 409);
+  const winner = rs[0].ok ? 2 : 3;
+  const view = (await listPackages(w.store))[0];
+  assert.deepEqual([view.state, view.delivered], ["geliefert", winner]);
+  // Sequentially as well: the other result stays refused.
+  assert.equal((await acceptResult(w.store, winner === 2 ? manifestV3(w, base) : manifest(w, base))).status, 409);
+  const synced = await w.sync();
+  assert.deepEqual(prod(synced).map((x) => x.entry.code), [`V${winner} Originalorgel`, "V1 Originalorgel"], "only the one delivery is imported");
+});
+
+test("import: a receipt whose package delivery did not complete is never imported", async () => {
+  const w = await world();
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Halb geliefert", 3);
+  const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  await moveTo(w.store, p.value.pkgId, "abgeholt");
+  const raw = manifest(w, { pkgId: p.value.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: hex(placeholderWav("ph-q1-h", 24, 0.5)) });
+  const m = cleanManifest(raw);
+  const rkey = receiptKey(v1.take.src, m.dateien[0].name);
+  // As if a delivery stopped right after storing its receipt.
+  await w.store.put(`hf/res/${rkey}.json`, JSON.stringify({ v: 1, manifest: m, group: v1.take.src, at: NOW }));
+  assert.deepEqual(prod(await w.sync()).map((x) => x.entry.code), ["V1 Originalorgel"], "no reservation, package not delivered");
+  await w.store.put(`hf/dlv/${p.value.pkgId}.json`, JSON.stringify({ v: 1, receipt: rkey, version: 2, digest: hex(Buffer.from(canonical(m), "utf8")), at: NOW }));
+  assert.deepEqual(prod(await w.sync()).map((x) => x.entry.code), ["V1 Originalorgel"], "reserved, but the package is not delivered");
+  // The same result again completes the delivery: now it counts.
+  const done = await acceptResult(w.store, raw);
+  assert.deepEqual(done.value, { stored: false, state: "geliefert", changed: true });
+  assert.deepEqual(prod(await w.sync()).map((x) => x.entry.code), ["V2 Originalorgel", "V1 Originalorgel"]);
+});
+
+// ── Authorising: slot first ──────────────────────────────────────────────
+
+test("authorising: a package is stored only once its slot names it; parallel calls with other moments and request ids leave exactly one", async () => {
+  const violations = [];
+  class SlotFirst extends MemoryStore {
+    async put(key, data, opts) {
+      if (key.startsWith("hf/pkg/")) {
+        const rec = JSON.parse(String(data));
+        const gens = (await this.list(`hf/open/${rec.slot}`)).map((e) => e.name).sort();
+        const top = gens.length ? await this.get(`hf/open/${rec.slot}/${gens.at(-1)}`) : null;
+        if (!top || JSON.parse(new TextDecoder().decode(top)).pkgId !== rec.pkg.pkgId) violations.push(rec.pkg.pkgId);
+      }
+      return super.put(key, data, opts);
+    }
+  }
+  const w = await world(new PlaceholderSource(), new SlotFirst());
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Gleichzeitig", 1);
+  const [r1, r2] = [newRequest(), newRequest()];
+  const calls = [
+    [r1, NOW],
+    [r1, NOW + 1000],
+    [r2, NOW + 2000],
+    [r2, NOW + 3000],
+    [newRequest(), NOW + 4000],
+  ];
+  const rs = await Promise.all(calls.map(([requestId, now]) => authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId }, now)));
+  const won = rs.filter((r) => r.ok);
+  assert.ok(won.length >= 1, rs.map((r) => r.text ?? "ok").join(" | "));
+  assert.equal(new Set(won.map((r) => r.value.pkgId)).size, 1, "every success names the same package");
+  assert.ok(rs.every((r) => r.ok || r.status === 409), rs.map((r) => r.status ?? "ok").join(" | "));
+  assert.deepEqual((await listPackages(w.store)).map((x) => x.pkgId), [won[0].value.pkgId], "exactly one package, never a refused one");
+  assert.deepEqual(violations, [], "no package was stored before its slot named it");
+});
+
+test("authorising: a slot whose package was never stored blocks only for a grace time, then a new generation is taken", async () => {
+  const w = await world();
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  const a = await acceptedNote(w.store, v1, "Nach Absturz", 1);
+  const slot = hex(Buffer.from(`slot|${v1.take.src}|originalorgel`, "utf8")).slice(0, 40);
+  const gen1 = `hf/open/${slot}/000001.json`;
+  // A call that died after taking the slot: its package was never stored.
+  const dead = { pkgId: "e".repeat(64), request: "x".repeat(40), at: NOW, wall: Date.now() };
+  await w.store.put(gen1, JSON.stringify(dead));
+  const early = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  assert.equal(early.status, 409, "within the grace time the other call may still be storing it");
+  await w.store.put(gen1, JSON.stringify({ ...dead, wall: Date.now() - 61_000 }));
+  const later = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  assert.ok(later.ok, later.text);
+  assert.equal(JSON.parse(new TextDecoder().decode(await w.store.get(`hf/open/${slot}/000002.json`))).pkgId, later.value.pkgId, "a new generation");
+  assert.ok(await w.store.get(gen1), "the old generation is never deleted");
+  assert.deepEqual((await listPackages(w.store)).map((x) => x.pkgId), [later.value.pkgId]);
+});
+
+// ── Hash of exactly the copy that plays ──────────────────────────────────
+
+test("hash: only the bound copy (the one that plays) is hashed; a replaced file, one replaced while reading or one without date is refused", async () => {
+  forgetBindings();
+  try {
+    const store = new MemoryStore();
+    const bytes = new Uint8Array(Array.from({ length: 64 }, (_, i) => i));
+    let lm = 1_700_000_000_000;
+    let after = Infinity;
+    let calls = 0;
+    const src = {
+      kind: "placeholder",
+      async listFolder() {
+        return { items: [], complete: true };
+      },
+      async fetchText() {
+        throw Error("no text");
+      },
+      async fetchAudio(id, range) {
+        const start = range?.start ?? 0;
+        const end = Math.min(range?.end ?? 63, 63);
+        return { status: 206, body: bytes.slice(start, end + 1), start, end, total: 64, type: "audio/mpeg", modified: ++calls > after ? lm + 1000 : lm };
+      },
+    };
+    const item = { id: "f-bound", name: "Hörmix – X V2.mp3", mime: "audio/mpeg", size: 64, modified: 5, folder: false };
+    const ref = { src: item.id, size: item.size, modified: item.modified };
+    assert.equal(await hashOf(store, src, ID_KEY, item, Date.now() + 10_000), hex(bytes));
+    assert.equal(await checkSourceFile(store, ref, { total: 64, modified: lm }, { bind: false }), true, "hashing bound the copy that plays");
+    assert.equal(await hashOf(store, src, ID_KEY, item, Date.now() + 10_000), hex(bytes), "cached for the same binding");
+    lm += 60_000; // replaced under the same name and size
+    await assert.rejects(hashOf(store, src, ID_KEY, item, Date.now() + 10_000), /geändert/, "not the bound copy, also not from the cache");
+    assert.equal(await checkSourceFile(store, ref, { total: 64, modified: lm }, { bind: false }), false, "and it does not play either");
+
+    forgetBindings();
+    const other = { ...item, id: "f-during" };
+    lm = 1_700_000_000_000;
+    calls = 0;
+    after = 1; // the probe sees one date, the reading another
+    await assert.rejects(hashOf(new MemoryStore(), src, ID_KEY, other, Date.now() + 10_000), /geändert/, "replaced while being read");
+
+    const noDate = { ...src, async fetchAudio(id, range) {
+      const r = await src.fetchAudio(id, range);
+      delete r.modified;
+      return r;
+    } };
+    after = Infinity;
+    await assert.rejects(hashOf(new MemoryStore(), noDate, ID_KEY, { ...item, id: "f-nodate" }, Date.now() + 10_000), /geändert/, "no date: fail closed");
+  } finally {
+    forgetBindings();
+  }
+});
+
+// ── Info text, variant names, local folder source ────────────────────────
+
+test("import: a mix whose info text does not say \"Typ: Mix (kein Master)\" stays out", async () => {
+  class WrongInfo extends PlaceholderSource {
+    async fetchText(id, max) {
+      return id === "ph-q1-i2" ? "TYPHOON | PLATZHALTER | V2\nTyp: Master\n" : super.fetchText(id, max);
+    }
+  }
+  const w = await world(new WrongInfo());
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  assert.ok((await acceptResult(w.store, manifest(w, { entryId: v1.entry.id }))).ok);
+  const c = await w.sync();
+  assert.deepEqual(prod(c).map((x) => x.entry.code), ["V1 Originalorgel"]);
+  assert.ok(c.warnings.some((x) => /Info-Typ ist nicht Mix ohne Master/.test(x)), c.warnings.join(" | "));
+
+  assert.equal(saysMixWithoutMaster("TYPHOON\nTyp: Mix (kein Master)\n"), true);
+  assert.equal(saysMixWithoutMaster("\uFEFFTyp:  Mix (kein Master) \r\nRest"), true);
+  assert.equal(saysMixWithoutMaster("Typ: Master"), false);
+  assert.equal(saysMixWithoutMaster("Typ: Mix (kein Master)\nTyp: Master"), false, "exactly one type");
+  assert.equal(saysMixWithoutMaster("Mix (kein Master)"), false, "no type line");
+});
+
+test("variant names: both naming schemes are parsed like the import; a package keeps the variant of a suffix-named copy", async () => {
+  assert.deepEqual(listenParts("Hörmix – Ohne Orgel – Titel V2.mp3"), { num: 2, variant: "Ohne Orgel", title: "Titel" });
+  assert.deepEqual(listenParts("PH-03-Lied-V1-ohne-Orgel-Hoerkopie.mp3"), { num: 1, variant: "ohne Orgel", title: null });
+  assert.deepEqual(listenParts("PH-03-Lied-V1-Hoerkopie.mp3"), { num: 1, variant: "", title: null });
+  assert.equal(listenParts("Master – Titel V1.wav"), null);
+  assert.equal(listenParts("Mix – Titel V2.wav"), null);
+
+  class SuffixNames extends PlaceholderSource {
+    async listFolder(id) {
+      const res = await super.listFolder(id);
+      if (id !== "ph-q1") return res;
+      const rename = { "ph-q1-h": "TEST-V1-Originalorgel-Hoerkopie.mp3", "ph-q1-m": "TEST-V1-Originalorgel-Master.wav" };
+      return { ...res, items: res.items.map((i) => (rename[i.id] ? { ...i, name: rename[i.id] } : i)) };
+    }
+  }
+  const w = await world(new SuffixNames());
+  const v1 = byCode(w.catalog, "V1 Originalorgel");
+  assert.ok(v1, prod(w.catalog).map((x) => x.entry.code).join(" | "));
+  const a = await acceptedNote(w.store, v1, "Variante bleibt", 4);
+  const p = await authorize(w.store, w.src, ID_KEY, {}, { entryId: v1.entry.id, noteIds: [a.id], requestId: newRequest() }, NOW);
+  assert.ok(p.ok, p.text);
+  const { pkg } = await readPackage(w.store, p.value.pkgId);
+  assert.equal(pkg.variante, "Originalorgel");
+  assert.equal(pkg.ausgangsHoermix.name, "TEST-V1-Originalorgel-Hoerkopie.mp3");
+  // Its result (named scheme) fits the variant.
+  const got = await acceptResult(w.store, manifest(w, { pkgId: pkg.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: pkg.ausgangsHoermix.sha256 }));
+  assert.equal(got.status, 409, "not picked up yet");
+  await moveTo(w.store, pkg.pkgId, "abgeholt");
+  assert.ok((await acceptResult(w.store, manifest(w, { pkgId: pkg.pkgId, entryId: v1.entry.id, ausgangsHoermixSha256: pkg.ausgangsHoermix.sha256 }))).ok);
+});
+
+test("local folder source: audio comes with the file's date, so playing binds it and a replaced file is refused", async () => {
+  forgetBindings();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dirsrc-"));
+  try {
+    fs.writeFileSync(path.join(dir, "Hörmix – A – TEST V1.mp3"), Buffer.alloc(32, 7));
+    const src = new DirSource(dir);
+    const [item] = (await src.listFolder(idOf(""))).items;
+    const chunk = await src.fetchAudio(item.id, { start: 0, end: 9 });
+    assert.equal(chunk.modified, Math.floor(fs.statSync(path.join(dir, item.name)).mtimeMs));
+    const store = new MemoryStore();
+    const ref = { src: item.id, size: item.size, modified: item.modified };
+    assert.equal(await checkSourceFile(store, ref, chunk), true, "the admin's first play binds it");
+    assert.equal(await checkSourceFile(store, ref, await src.fetchAudio(item.id, null), { bind: false }), true, "the band plays the same file");
+    const later = new Date(Date.now() + 120_000);
+    fs.utimesSync(path.join(dir, item.name), later, later);
+    assert.equal(await checkSourceFile(store, ref, await src.fetchAudio(item.id, { start: 0, end: 0 }), { bind: false }), false, "replaced: refused");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    forgetBindings();
+  }
+});
+
+// ── Pick-up script: config, CLI, lock, moves ─────────────────────────────
+
+test("pick-up script: the config is checked, the CLI refuses with a fixed text, nothing touches a queue", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-"));
+  try {
+    let n = 0;
+    const cfg = (c) => {
+      const f = path.join(dir, `c${++n}.json`);
+      fs.writeFileSync(f, JSON.stringify(c));
+      return f;
+    };
+    const testRoot = path.join(dir, "_test");
+    const liveRoot = path.join(dir, "queue");
+    const ok = { mode: "test", base: "http://localhost:3299", root: testRoot, credsFile: "zugang.txt", credsLine: 2 };
+    assert.deepEqual(pickup.loadConfig(cfg(ok)), { ...ok, root: path.resolve(testRoot) });
+    assert.equal(pickup.loadConfig(cfg({ ...ok, mode: "live", base: "https://www.typhoon.band/x", root: liveRoot })).base, "https://www.typhoon.band");
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, base: "https://www.typhoon.band" })), /lokales Portal/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, base: "http://192.168.1.5:3000" })), /lokales Portal/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, root: liveRoot })), /nur im Ordner _test/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, mode: "live", root: liveRoot })), /https/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, mode: "live", base: "https://www.typhoon.band" })), /nie im Ordner _test/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, mode: "probe" })), /live oder test/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, credsLine: 0 })), /credsFile/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, base: "kein Link" })), /keine Adresse/);
+    assert.throws(() => pickup.loadConfig(cfg({ ...ok, root: undefined })), /base\/root/);
+    fs.writeFileSync(path.join(dir, "kaputt.json"), "{");
+    assert.throws(() => pickup.loadConfig(path.join(dir, "kaputt.json")), /nicht lesbar/);
+
+    const script = fileURLToPath(new URL("../tools/mixing-handoff/abholung.mjs", import.meta.url));
+    const cli = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8", timeout: 60_000 });
+    const none = cli();
+    assert.equal(none.status, 2, none.stderr);
+    const refused = cli("--config", cfg({ ...ok, base: "https://www.typhoon.band" }));
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.equal(refused.stderr.trim(), "FEHLER: Testmodus nur gegen ein lokales Portal", "fixed text, no stack");
+    assert.equal(refused.stdout, "");
+    assert.equal(fs.existsSync(testRoot), false, "a refused config touches no queue");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pick-up script: one run at a time (owner token, process check, takeover only of a dead run's lock)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-lock-"));
+  try {
+    const lockFile = path.join(dir, "abholung.lock");
+    const mutex = path.join(dir, "abholung.lock.takeover");
+    const h1 = pickup.takeLock(dir);
+    assert.ok(h1);
+    assert.equal(pickup.takeLock(dir), null, "held by a running process");
+    pickup.dropLock({ file: h1.file, token: "fremd" });
+    assert.ok(fs.existsSync(lockFile), "only the owner removes it");
+    pickup.dropLock(h1);
+    assert.ok(!fs.existsSync(lockFile));
+
+    // Left over by a run that is gone: taken over, with a new owner.
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: dead, token: "alt", at: Date.now() }));
+    const h2 = pickup.takeLock(dir);
+    assert.ok(h2, "a dead run's lock is taken over");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, h2.token);
+    assert.ok(!fs.existsSync(mutex), "the takeover folder is gone again");
+    assert.equal(pickup.takeLock(dir), null, "and now it is held again");
+    pickup.dropLock(h2);
+
+    // Another run is taking it over right now: wait for the next run.
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: dead, token: "alt", at: Date.now() }));
+    fs.mkdirSync(mutex);
+    assert.equal(pickup.takeLock(dir), null);
+    fs.rmdirSync(mutex);
+
+    // The previous version's format, by a running process: held. Not a time limit of 15 minutes any more.
+    fs.writeFileSync(lockFile, `${process.pid} ${new Date(Date.now() - 3600_000).toISOString()}`);
+    assert.equal(pickup.takeLock(dir), null);
+    // Being written right now: held; left half-written long ago: taken over.
+    fs.writeFileSync(lockFile, "{");
+    assert.equal(pickup.takeLock(dir), null);
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockFile, old, old);
+    const h3 = pickup.takeLock(dir);
+    assert.ok(h3);
+    pickup.dropLock(h3);
+    assert.ok(!fs.existsSync(lockFile));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pick-up script: moves never overwrite, and a file the queue takes in between stays with the queue", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "abholung-move-"));
+  const unlink = fs.unlinkSync;
+  try {
+    const [inbox, withdrawn, claimed] = ["inbox", "withdrawn", "claimed"].map((f) => path.join(dir, f));
+    for (const f of [inbox, withdrawn, claimed]) fs.mkdirSync(f);
+    fs.writeFileSync(path.join(inbox, "p.json"), "neu");
+    fs.writeFileSync(path.join(withdrawn, "p.json"), "alt");
+    assert.throws(() => pickup.moveNoClobber(path.join(inbox, "p.json"), path.join(withdrawn, "p.json")), /Ziel existiert schon/);
+    assert.equal(fs.readFileSync(path.join(withdrawn, "p.json"), "utf8"), "alt", "never overwritten");
+    assert.equal(fs.readFileSync(path.join(inbox, "p.json"), "utf8"), "neu", "the source stays");
+    fs.rmSync(path.join(withdrawn, "p.json"));
+    assert.equal(pickup.moveNoClobber(path.join(inbox, "p.json"), path.join(withdrawn, "p.json")), true);
+    assert.deepEqual([fs.existsSync(path.join(inbox, "p.json")), fs.readFileSync(path.join(withdrawn, "p.json"), "utf8")], [false, "neu"]);
+    assert.equal(pickup.moveNoClobber(path.join(inbox, "p.json"), path.join(withdrawn, "q.json")), false, "source gone");
+
+    // The queue claims the file between our link and the removal of its old name.
+    fs.writeFileSync(path.join(inbox, "r.json"), "paket");
+    fs.unlinkSync = (p) => {
+      fs.unlinkSync = unlink;
+      fs.renameSync(p, path.join(claimed, "r.json"));
+      return unlink(p);
+    };
+    assert.equal(pickup.moveNoClobber(path.join(inbox, "r.json"), path.join(withdrawn, "r.json")), false);
+    assert.equal(fs.existsSync(path.join(withdrawn, "r.json")), false, "our copy goes again");
+    assert.equal(fs.readFileSync(path.join(claimed, "r.json"), "utf8"), "paket", "the queue keeps it");
+  } finally {
+    fs.unlinkSync = unlink;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

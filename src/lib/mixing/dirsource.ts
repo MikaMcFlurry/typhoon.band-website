@@ -85,7 +85,9 @@ export class DirSource implements Source {
       const body = new Uint8Array(end - start + 1);
       const { bytesRead } = await fh.read(body, 0, body.byteLength, start);
       if (bytesRead !== body.byteLength) throw Error("Short read");
-      return { status: range ? 206 : 200, body, start, end, total, type: "audio/mpeg" };
+      // The file's own time, like Drive's Last-Modified: the playback and
+      // hash binding (catalog.ts) need it, a replaced file gets another one.
+      return { status: range ? 206 : 200, body, start, end, total, type: "audio/mpeg", modified: Math.floor(s.mtimeMs) };
     } finally {
       await fh.close();
     }

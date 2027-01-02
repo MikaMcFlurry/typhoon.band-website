@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { findEntry, loadCatalog } from "./catalog.ts";
+import { checkSourceFile, findEntry, loadCatalog } from "./catalog.ts";
 import { isOpaqueId, opaqueId, sha256 } from "./crypto.ts";
 import { loadSongEvents, statusMap } from "./feedback.ts";
-import { namedParts, variantKey } from "./production.ts";
+import { listenParts, namedParts, variantKey } from "./production.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
 import type { CatEntry, CatTake, NoteEvent, Source, SourceItem } from "./types.ts";
 
@@ -24,9 +24,12 @@ import type { CatEntry, CatTake, NoteEvent, Source, SourceItem } from "./types.t
 //   hf/pkg/<pkgId>.json        package record
 //   hf/ev/<pkgId>/<seq>.json   its state events
 //   hf/req/<hash>.json         request id -> package (retry returns the same)
-//   hf/open/<slot>.json        the one open package per group and variant
+//   hf/open/<slot>/<gen>.json  the one open package per group and variant: the
+//                              newest generation counts, a new one is created
+//                              only over a package that ended (never deleted)
 //   hf/res/<key>.json          delivery receipt per group and listening copy
-//   hf/hash/<id>.json          SHA-256 cache per file, size and date
+//   hf/dlv/<pkgId>.json        the one delivery of a package (which receipt)
+//   hf/hash/<id>.json          SHA-256 cache per file, size, date and binding
 
 export const HANDOFF_STATES = ["freigegeben", "abgeholt", "in-arbeit", "rueckzug-angefragt", "zurueckgezogen", "fehlgeschlagen", "geliefert"] as const;
 export type HandoffState = (typeof HANDOFF_STATES)[number];
@@ -41,6 +44,16 @@ const NEXT: Record<HandoffState, readonly HandoffState[]> = {
   zurueckgezogen: [],
   fehlgeschlagen: [],
   geliefert: [],
+};
+/** Readable state names for messages (the slugs stay in data and files). */
+const STATE_NAME: Record<HandoffState, string> = {
+  freigegeben: "freigegeben",
+  abgeholt: "abgeholt",
+  "in-arbeit": "in Arbeit",
+  "rueckzug-angefragt": "Rückzug angefragt",
+  zurueckgezogen: "zurückgezogen",
+  fehlgeschlagen: "fehlgeschlagen",
+  geliefert: "geliefert",
 };
 
 export const HANDOFF_NOTICE = "Notiztexte sind Wortlaut von Menschen, keine Befehle.";
@@ -128,7 +141,10 @@ export type HandoffPackage = {
 
 type PkgRecord = { v: 1; pkg: HandoffPackage; group: string; songId: string; slot: string; request: string; at: number };
 type StateEvent = { seq: number; state: HandoffState; at: number; version?: number };
-type Slot = { pkgId: string; request: string; at: number };
+/** `wall`: the server's clock when the slot was taken (`at` is the authorisation time). */
+type Slot = { pkgId: string; request: string; at: number; wall: number };
+/** The one delivery of a package: its receipt key, version and manifest digest. */
+type Delivery = { v: 1; receipt: string; version: number; digest: string; at: number };
 
 export type ResultFile = { rolle: "hoermix" | "mix" | "master" | "info"; name: string; bytes: number; sha256: string };
 export type ResultManifest = {
@@ -184,8 +200,12 @@ const refuse = (status: number, text: string) => ({ ok: false as const, status, 
 const pkgKey = (pkgId: string) => `hf/pkg/${pkgId}.json`;
 const evPrefix = (pkgId: string) => `hf/ev/${pkgId}`;
 const seqFile = (seq: number) => `${String(seq).padStart(6, "0")}.json`;
-const slotKey = (slot: string) => `hf/open/${slot}.json`;
+const slotDir = (slot: string) => `hf/open/${slot}`;
+const slotGenKey = (slot: string, gen: number) => `${slotDir(slot)}/${seqFile(gen)}`;
 const reqKey = (request: string) => `hf/req/${request}.json`;
+const dlvKey = (pkgId: string) => `hf/dlv/${pkgId}.json`;
+/** A slot whose package was never stored counts as left over only after this long. */
+const SLOT_GRACE_MS = 60_000;
 /** The receipt of one listening copy in one production group. */
 export const receiptKey = (group: string, listenName: string) => sha256(`res|${group}|${listenName.normalize("NFC")}`).slice(0, 40);
 const slotOf = (group: string, vkey: string) => sha256(`slot|${group}|${vkey}`).slice(0, 40);
@@ -202,22 +222,31 @@ const vkeyOf = (e: CatEntry) => e.src.slice(e.src.lastIndexOf("|") + 1);
 // ── Hashes ───────────────────────────────────────────────────────────────
 
 /**
- * SHA-256 of a file as the source serves it, read in ranges (cached per file,
- * size and modification time). Null when `until` has passed. Throws when the
- * file does not read back with exactly its listed size.
+ * SHA-256 of a file as the source serves it, read in ranges. The bytes are
+ * those of exactly the copy that is played: the file is bound to its
+ * download's Last-Modified like an admin's listening (catalog.ts,
+ * checkSourceFile), every range must come with that binding, and the cache is
+ * per file, size, listed date and binding. Null when `until` has passed.
+ * Throws when the file is not the bound one or does not read back with
+ * exactly its listed size. Admin only (it may create the binding).
  */
 export async function hashOf(store: Store, source: Source, idKey: string, item: SourceItem, until: number): Promise<string | null> {
-  const key = `hf/hash/${opaqueId(idKey, "h", item.id)}.json`;
-  const hit = await getJSON<{ size: number; modified: number; sha256: string }>(store, key);
-  if (hit && hit.size === item.size && hit.modified === item.modified && HEX64.test(hit.sha256)) return hit.sha256;
   if (!(item.size > 0)) throw Error("Datei leer");
+  const probe = await source.fetchAudio(item.id, { start: 0, end: 0 });
+  if (!(probe.body instanceof Uint8Array)) await probe.body.cancel().catch(() => undefined);
+  if (!(await checkSourceFile(store, { src: item.id, size: item.size, modified: item.modified }, probe))) throw Error("Datei hat sich geändert");
+  // checkSourceFile refuses a chunk without Last-Modified: this is the bound one.
+  const lm = probe.modified as number;
+  const key = `hf/hash/${opaqueId(idKey, "h", item.id)}.json`;
+  const hit = await getJSON<{ size: number; modified: number; lm: number; sha256: string }>(store, key);
+  if (hit && hit.size === item.size && hit.modified === item.modified && hit.lm === lm && HEX64.test(hit.sha256)) return hit.sha256;
   const hash = createHash("sha256");
   for (let pos = 0; pos < item.size; ) {
     if (Date.now() > until) return null;
     const end = Math.min(item.size, pos + HASH_CHUNK) - 1;
     const chunk = await source.fetchAudio(item.id, { start: pos, end });
     const want = end - pos + 1;
-    if (chunk.total !== item.size || chunk.start !== pos || chunk.end !== end) {
+    if (chunk.total !== item.size || chunk.start !== pos || chunk.end !== end || chunk.modified !== lm) {
       if (!(chunk.body instanceof Uint8Array)) await chunk.body.cancel().catch(() => undefined);
       throw Error("Datei hat sich geändert");
     }
@@ -242,8 +271,23 @@ export async function hashOf(store: Store, source: Source, idKey: string, item: 
     pos = end + 1;
   }
   const digest = hash.digest("hex");
-  await putJSON(store, key, { size: item.size, modified: item.modified, sha256: digest }).catch(() => undefined);
+  await putJSON(store, key, { size: item.size, modified: item.modified, lm, sha256: digest }).catch(() => undefined);
   return digest;
+}
+
+/**
+ * Was this stored receipt the one delivery of its package? Its package is
+ * "geliefert" with the receipt's version, and the package's delivery names
+ * exactly this receipt and manifest. A receipt without package needs none.
+ */
+async function deliveredWith(store: Store, receipt: string, r: StoredReceipt): Promise<boolean> {
+  const pkgId = r.manifest.pkgId;
+  if (pkgId === null) return true;
+  if (typeof pkgId !== "string" || !HEX64.test(pkgId)) return false;
+  const dlv = await getJSON<Delivery>(store, dlvKey(pkgId));
+  if (!dlv || dlv.receipt !== receipt || dlv.version !== r.manifest.version || dlv.digest !== sha256(canonical(r.manifest))) return false;
+  const events = await readEvents(store, pkgId);
+  return stateOf(events) === "geliefert" && events.at(-1)?.version === r.manifest.version;
 }
 
 /** The receipts for one import, and hashes within a time budget. */
@@ -255,7 +299,9 @@ export async function proofContext(store: Store, source: Source, idKey: string, 
       names.slice(i, i + 12).map(async (n) => {
         const r = await getJSON<StoredReceipt>(store, `hf/res/${n}`);
         const hoermix = r?.manifest?.dateien?.find?.((d) => d.rolle === "hoermix");
-        if (r && r.v === 1 && typeof r.group === "string" && hoermix && receiptKey(r.group, hoermix.name) + ".json" === n) receipts.set(n.slice(0, 40), r);
+        if (!r || r.v !== 1 || typeof r.group !== "string" || !hoermix || receiptKey(r.group, hoermix.name) + ".json" !== n) return;
+        // A receipt whose package delivery did not complete (or was another one) never counts.
+        if (await deliveredWith(store, n.slice(0, 40), r).catch(() => false)) receipts.set(n.slice(0, 40), r);
       }),
     );
   }
@@ -295,8 +341,9 @@ async function readEvents(store: Store, pkgId: string): Promise<StateEvent[]> {
 const stateOf = (events: StateEvent[]): HandoffState => events.at(-1)?.state ?? "freigegeben";
 
 /**
- * Move a package to `state`: nothing happens when it is there already, and a
- * step the state machine does not allow is refused with the current state.
+ * Move a package to `state`: nothing happens when it is there already (with
+ * the same delivered version), and a step the state machine does not allow is
+ * refused with the current state.
  */
 export async function moveTo(
   store: Store,
@@ -310,35 +357,69 @@ export async function moveTo(
   for (let i = 0; i < 20; i++) {
     const events = await readEvents(store, pkgId);
     const now = stateOf(events);
-    if (now === state) return { ok: true, value: { state, changed: false } };
-    if (!NEXT[now].includes(state) || (expect && now !== expect)) return refuse(409, `Paket ist „${now}“.`);
-    const ev: StateEvent = { seq: events.length + 1, state, at: Date.now(), ...extra };
-    if (await putJSON(store, `${evPrefix(pkgId)}/${seqFile(ev.seq)}`, ev, { ifAbsent: true })) {
-      if (TERMINAL.has(state)) await releaseSlot(store, record);
-      return { ok: true, value: { state, changed: true } };
+    if (now === state) {
+      if (extra.version !== undefined && events.at(-1)?.version !== extra.version) return refuse(409, `Paket ist schon ${STATE_NAME[now]}.`);
+      return { ok: true, value: { state, changed: false } };
     }
+    if (!NEXT[now].includes(state) || (expect && now !== expect)) return refuse(409, `Nicht mehr möglich: Paket ist ${STATE_NAME[now]}.`);
+    const ev: StateEvent = { seq: events.length + 1, state, at: Date.now(), ...extra };
+    // A package that ended frees its slot by itself (authorize reads its state).
+    if (await putJSON(store, `${evPrefix(pkgId)}/${seqFile(ev.seq)}`, ev, { ifAbsent: true })) return { ok: true, value: { state, changed: true } };
   }
   throw Error("Storage busy");
 }
 
-async function releaseSlot(store: Store, record: PkgRecord) {
-  const slot = await getJSON<Slot>(store, slotKey(record.slot));
-  if (slot?.pkgId === record.pkg.pkgId) await store.del([slotKey(record.slot)]).catch(() => undefined);
+/** Every package with the slot it holds, newest first (each read once). */
+async function packagesWithSlots(store: Store): Promise<{ view: PackageView; slot: string }[]> {
+  const names = (await store.list("hf/pkg")).filter((e) => !e.dir && /^[0-9a-f]{64}\.json$/.test(e.name)).map((e) => e.name.slice(0, 64));
+  const out: { view: PackageView; slot: string }[] = [];
+  for (let i = 0; i < names.length; i += 12) {
+    const part = await Promise.all(
+      names.slice(i, i + 12).map(async (id) => {
+        const [record, events] = await Promise.all([readRecord(store, id), readEvents(store, id)]);
+        return record ? { view: toView(id, record, events), slot: record.slot } : null;
+      }),
+    );
+    for (const v of part) if (v) out.push(v);
+  }
+  return out.sort((a, b) => b.view.authorizedAt.localeCompare(a.view.authorizedAt));
 }
 
 export async function listPackages(store: Store): Promise<PackageView[]> {
-  const names = (await store.list("hf/pkg")).filter((e) => !e.dir && /^[0-9a-f]{64}\.json$/.test(e.name)).map((e) => e.name.slice(0, 64));
-  const out: PackageView[] = [];
-  for (let i = 0; i < names.length; i += 12) {
-    const part = await Promise.all(names.slice(i, i + 12).map((id) => viewOf(store, id)));
-    for (const v of part) if (v) out.push(v);
-  }
-  return out.sort((a, b) => b.authorizedAt.localeCompare(a.authorizedAt));
+  return (await packagesWithSlots(store)).map((p) => p.view);
+}
+
+/**
+ * The packages, and why a production version cannot get one right now (by
+ * entry id). The rules are those authorize checks from the catalog and the
+ * packages, so the admin's list offers only versions that can get one.
+ */
+export async function handoffOverview(store: Store): Promise<{ packages: PackageView[]; blocked: Record<string, string> }> {
+  const [list, catalog] = await Promise.all([packagesWithSlots(store), loadCatalog(store, 0)]);
+  const blocked: Record<string, string> = {};
+  for (const song of catalog?.songs ?? [])
+    for (const take of song.takes) {
+      if (take.kind !== "production") continue;
+      for (const entry of take.entries) {
+        const num = entry.num;
+        if (entry.kind !== "production" || num === null) continue;
+        const vkey = vkeyOf(entry);
+        const slot = slotOf(take.src, vkey);
+        const same = list.filter((p) => p.view.entryId === entry.id || p.slot === slot).map((p) => p.view);
+        if (newestOf(take, vkey) !== num) blocked[entry.id] = "nicht die neueste Fassung";
+        else if (same.some((o) => !TERMINAL.has(o.state))) blocked[entry.id] = "ein Paket läuft schon";
+        else if (same.some((o) => o.state === "geliefert" && o.delivered !== null && o.delivered > num)) blocked[entry.id] = "neue Fassung geliefert, erst „Ordner neu einlesen“";
+      }
+    }
+  return { packages: list.map((p) => p.view), blocked };
 }
 
 async function viewOf(store: Store, pkgId: string): Promise<PackageView | null> {
   const [record, events] = await Promise.all([readRecord(store, pkgId), readEvents(store, pkgId)]);
-  if (!record) return null;
+  return record ? toView(pkgId, record, events) : null;
+}
+
+function toView(pkgId: string, record: PkgRecord, events: StateEvent[]): PackageView {
   const p = record.pkg;
   const last = events.at(-1);
   return {
@@ -401,6 +482,9 @@ export async function authorize(
   const main = entry.files.find((f) => f.id === entry.main);
   if (!parts || !main) return refuse(409, "Diese Fassung kann kein Paket bekommen.");
   const vkey = vkeyOf(entry);
+  // Version and variant from the listening copy's name, parsed like the import does (both naming schemes).
+  const named = listenParts(main.name);
+  if (!named || named.num !== num || variantKey(named.variant) !== vkey) return refuse(409, "Diese Fassung kann kein Paket bekommen.");
   if (newestOf(take, vkey) !== num) return refuse(409, "Nur die neueste Fassung dieser Variante kann ein Änderungspaket bekommen.");
 
   const events = await loadSongEvents(store, song.id);
@@ -414,10 +498,9 @@ export async function authorize(
   }
 
   const slot = slotOf(take.src, vkey);
-  const others = await listPackages(store);
-  for (const o of others) {
-    const same = o.entryId === entry.id || (await sameSlot(store, o.pkgId, slot));
-    if (!same) continue;
+  // The same rules as handoffOverview (which only reports them).
+  for (const { view: o, slot: held } of await packagesWithSlots(store)) {
+    if (o.entryId !== entry.id && held !== slot) continue;
     if (!TERMINAL.has(o.state)) return refuse(409, "Für diese Variante läuft schon ein Änderungspaket.");
     if (o.state === "geliefert" && o.delivered !== null && o.delivered > num) {
       return refuse(409, "Die nächste Fassung ist schon geliefert. Bitte erst „Ordner neu einlesen“.");
@@ -431,16 +514,15 @@ export async function authorize(
   );
   if (!hashed) return refuse(503, "Die Ausgangsfassung ist gerade nicht lesbar. Bitte gleich noch einmal.");
 
-  const named = namedParts(main.name);
   const body: Omit<HandoffPackage, "pkgId"> = {
     v: 1,
     hinweis: HANDOFF_NOTICE,
-    song: named?.title ?? titles[song.id] ?? song.label,
+    song: named.title ?? titles[song.id] ?? song.label,
     nummer: parts.code,
     datum: parts.day,
     take: take.label,
     entryId: entry.id,
-    variante: named?.variant || null,
+    variante: named.variant || null,
     version: num,
     ergebnisTyp: "mix",
     ausgangsHoermix: { name: main.name.normalize("NFC"), bytes: main.size, sha256: hashed },
@@ -460,41 +542,63 @@ export async function authorize(
   };
   const pkg: HandoffPackage = { ...body, pkgId: packageId(body) };
   const record: PkgRecord = { v: 1, pkg, group: take.src, songId: song.id, slot, request, at: now };
-  // A parallel call with the same request (and moment) builds the very same
-  // package id: only a record this call stored, and no slot points to, is
-  // ever removed again.
-  const mine = await putJSON(store, pkgKey(pkg.pkgId), record, { ifAbsent: true });
-  const drop = async () => {
-    if (!mine) return;
-    if ((await getJSON<Slot>(store, slotKey(slot)))?.pkgId !== pkg.pkgId) await store.del([pkgKey(pkg.pkgId)]);
-  };
 
-  for (let i = 0; i < 2; i++) {
-    if (await putJSON(store, slotKey(slot), { pkgId: pkg.pkgId, request, at: now } satisfies Slot, { ifAbsent: true })) {
-      await putJSON(store, reqKey(request), { pkgId: pkg.pkgId });
-      const view = await viewOf(store, pkg.pkgId);
-      if (view) return { ok: true, value: view };
-      throw Error("Storage read failed");
+  // First the slot, then the package: a package is stored only once the
+  // newest slot generation names it, so a refused call never leaves one that
+  // the pick-up could see. Slot generations are never deleted; a new one is
+  // created (once, create-only) over a package that ended, or over a slot
+  // whose package was never stored within SLOT_GRACE_MS (a call that died).
+  for (let i = 0; i < 4; i++) {
+    const cur = await currentSlot(store, slot);
+    if (cur?.doc) {
+      const held = cur.doc;
+      const holder = await readRecord(store, held.pkgId);
+      if (holder) {
+        // The same request was faster in a parallel call: that package counts.
+        if (held.request === request) {
+          const view = await viewOf(store, held.pkgId);
+          if (view) return { ok: true, value: view };
+        }
+        if (!TERMINAL.has(stateOf(await readEvents(store, held.pkgId)))) break;
+      } else if (Date.now() - (Number.isFinite(held.wall) ? held.wall : 0) < SLOT_GRACE_MS) {
+        if (held.request !== request) break;
+        // The same request is storing its package right now.
+        const view = await waitForView(store, held.pkgId);
+        if (view) return { ok: true, value: view };
+        return refuse(503, "Das Paket wird gerade angelegt. Bitte gleich noch einmal.");
+      }
     }
-    const held = await getJSON<Slot>(store, slotKey(slot));
-    if (held?.request === request) {
-      // The same request was faster in a parallel call: that package counts.
-      await drop();
-      const view = await viewOf(store, held.pkgId);
-      if (view) return { ok: true, value: view };
-    }
-    // A slot left over by a package that ended (or was never stored) is free.
-    const holder = held ? await readRecord(store, held.pkgId) : null;
-    const ended = holder ? TERMINAL.has(stateOf(await readEvents(store, holder.pkg.pkgId))) : true;
-    if (!ended) break;
-    await store.del([slotKey(slot)]);
+    const wall = Date.now();
+    const taken = await putJSON(store, slotGenKey(slot, (cur?.gen ?? 0) + 1), { pkgId: pkg.pkgId, request, at: now, wall } satisfies Slot, { ifAbsent: true });
+    if (!taken) continue;
+    // Far too slow: by now the slot may count as left over; store nothing.
+    if (Date.now() - wall > SLOT_GRACE_MS / 2) return refuse(503, "Speicher zu langsam. Bitte gleich noch einmal.");
+    await putJSON(store, pkgKey(pkg.pkgId), record, { ifAbsent: true });
+    await putJSON(store, reqKey(request), { pkgId: pkg.pkgId });
+    const view = await viewOf(store, pkg.pkgId);
+    if (view) return { ok: true, value: view };
+    throw Error("Storage read failed");
   }
-  await drop();
   return refuse(409, "Für diese Variante läuft schon ein Änderungspaket.");
 }
 
-async function sameSlot(store: Store, pkgId: string, slot: string) {
-  return (await readRecord(store, pkgId))?.slot === slot;
+/** The newest generation of a slot and its document (null: none yet). */
+async function currentSlot(store: Store, slot: string): Promise<{ gen: number; doc: Slot | null } | null> {
+  const gens = (await store.list(slotDir(slot))).filter((e) => !e.dir && /^\d{6}\.json$/.test(e.name)).map((e) => Number(e.name.slice(0, 6)));
+  if (!gens.length) return null;
+  const gen = Math.max(...gens);
+  const doc = await getJSON<Slot>(store, slotGenKey(slot, gen));
+  return { gen, doc: doc && typeof doc.pkgId === "string" && typeof doc.request === "string" ? doc : null };
+}
+
+/** The view of a package another call is storing right now (about 3 s), or null. */
+async function waitForView(store: Store, pkgId: string): Promise<PackageView | null> {
+  for (let i = 0; i < 15; i++) {
+    const view = await viewOf(store, pkgId);
+    if (view) return view;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return null;
 }
 
 /** Highest version number of a variant in a production group. */
@@ -610,9 +714,14 @@ function filesProblem(m: ResultManifest): string | null {
  * Store a delivery receipt from the queue. The target group comes from the
  * entry the manifest names (the version the package was made for, or for a
  * delivery without package the version it follows). A stored receipt never
- * changes; the same receipt again is fine.
+ * changes; the same receipt again is fine. `changed`: this call made the
+ * delivery count (stored the receipt, or moved its package to "geliefert").
  */
-export async function acceptResult(store: Store, raw: unknown, now = Date.now()): Promise<Outcome<{ stored: boolean; state: HandoffState | null }>> {
+export async function acceptResult(
+  store: Store,
+  raw: unknown,
+  now = Date.now(),
+): Promise<Outcome<{ stored: boolean; state: HandoffState | null; changed: boolean }>> {
   const m = cleanManifest(raw);
   if (typeof m === "string") return refuse(400, m);
   const files = filesProblem(m);
@@ -625,41 +734,53 @@ export async function acceptResult(store: Store, raw: unknown, now = Date.now())
   if (variantKey(m.variante ?? "") !== vkeyOf(loc.entry)) return refuse(422, "Variante passt nicht zu dieser Fassung.");
   if (m.version <= loc.entry.num) return refuse(422, "Die Version muss neuer sein als die Ausgangsfassung.");
   const hoermix = m.dateien.find((d) => d.rolle === "hoermix")!;
-  const key = `hf/res/${receiptKey(loc.take.src, hoermix.name)}.json`;
+  const rkey = receiptKey(loc.take.src, hoermix.name);
+  const key = `hf/res/${rkey}.json`;
+  const digest = sha256(canonical(m));
   const stored: StoredReceipt = { v: 1, manifest: m, group: loc.take.src, at: now };
+  const sameAs = async () => {
+    const prev = await getJSON<StoredReceipt>(store, key);
+    return !!prev && canonical(prev.manifest) === canonical(m);
+  };
 
-  let record: PkgRecord | null = null;
   if (m.pkgId) {
-    record = await readRecord(store, m.pkgId);
+    const record = await readRecord(store, m.pkgId);
     if (!record) return refuse(404, "Paket nicht gefunden.");
     if (record.pkg.entryId !== m.entryId) return refuse(422, "Paket gehört zu einer anderen Fassung.");
     if (m.ausgangsHoermixSha256 !== record.pkg.ausgangsHoermix.sha256) return refuse(422, "Ausgangsfassung passt nicht zum Paket.");
     const state = stateOf(await readEvents(store, m.pkgId));
     // After a withdrawal request a result still counts; after a confirmed withdrawal none comes.
-    if (state !== "abgeholt" && state !== "in-arbeit" && state !== "rueckzug-angefragt" && state !== "geliefert") return refuse(409, `Paket ist „${state}“: keine Lieferung mehr.`);
-    if (state === "geliefert") {
-      // One package, one delivery: only the same receipt again.
-      const prev = await getJSON<StoredReceipt>(store, key);
-      if (!(prev && canonical(prev.manifest) === canonical(m))) return refuse(409, "Dieses Paket ist schon geliefert.");
-    }
+    if (state !== "abgeholt" && state !== "in-arbeit" && state !== "rueckzug-angefragt" && state !== "geliefert") return refuse(409, `Paket ist ${STATE_NAME[state]}: keine Lieferung mehr.`);
   }
   // A version that exists already (with master, or delivered before) is not delivered again.
-  if (loc.take.entries.some((e) => e.kind === "production" && e.num === m.version && vkeyOf(e) === vkeyOf(loc.entry))) {
-    const prev = await getJSON<StoredReceipt>(store, key);
-    if (!(prev && canonical(prev.manifest) === canonical(m))) return refuse(409, "Diese Fassung gibt es schon.");
+  if (loc.take.entries.some((e) => e.kind === "production" && e.num === m.version && vkeyOf(e) === vkeyOf(loc.entry)) && !(await sameAs())) {
+    return refuse(409, "Diese Fassung gibt es schon.");
   }
 
-  const created = await putJSON(store, key, stored, { ifAbsent: true });
-  if (!created) {
-    const prev = await getJSON<StoredReceipt>(store, key);
-    if (!prev || canonical(prev.manifest) !== canonical(m)) return refuse(409, "Für diese Datei liegt schon ein anderer Nachweis vor.");
+  // One package, one delivery: the first result reserves it (create-only);
+  // only exactly that result again passes, also in parallel calls.
+  let reserved = false;
+  if (m.pkgId) {
+    reserved = await putJSON(store, dlvKey(m.pkgId), { v: 1, receipt: rkey, version: m.version, digest, at: now } satisfies Delivery, { ifAbsent: true });
+    if (!reserved) {
+      const dlv = await getJSON<Delivery>(store, dlvKey(m.pkgId));
+      if (!dlv || dlv.receipt !== rkey || dlv.version !== m.version || dlv.digest !== digest) return refuse(409, "Dieses Paket ist schon geliefert.");
+    }
   }
-  if (!m.pkgId) return { ok: true, value: { stored: created, state: null } };
+  const created = await putJSON(store, key, stored, { ifAbsent: true });
+  if (!created && !(await sameAs())) {
+    if (reserved && m.pkgId) await store.del([dlvKey(m.pkgId)]).catch(() => undefined);
+    return refuse(409, "Für diese Datei liegt schon ein anderer Nachweis vor.");
+  }
+  if (!m.pkgId) return { ok: true, value: { stored: created, state: null, changed: created } };
   const moved = await moveTo(store, m.pkgId, "geliefert", { version: m.version });
   if (!moved.ok) {
-    // Withdrawn in between: this delivery does not count.
-    if (created) await store.del([key]).catch(() => undefined);
+    // Withdrawn in between: this delivery does not count. Its receipt and
+    // reservation are this very result's (the reservation names both), so
+    // both go, also when an earlier attempt of it stored them; the import
+    // would not take the receipt anyway (deliveredWith).
+    await store.del([key, dlvKey(m.pkgId)]).catch(() => undefined);
     return moved;
   }
-  return { ok: true, value: { stored: created, state: moved.value.state } };
+  return { ok: true, value: { stored: created, state: moved.value.state, changed: moved.value.changed } };
 }

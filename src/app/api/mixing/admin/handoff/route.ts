@@ -1,6 +1,6 @@
 import { readAccess } from "@/lib/mixing/access";
 import { loadTitles } from "@/lib/mixing/catalog";
-import { acceptResult, authorize, listPackages, moveTo, readPackage, withdraw, type HandoffState, type Outcome } from "@/lib/mixing/handoff";
+import { acceptResult, authorize, handoffOverview, moveTo, readPackage, withdraw, type HandoffState, type Outcome } from "@/lib/mixing/handoff";
 import { fail, json, readBody } from "@/lib/mixing/http";
 import { guard } from "@/lib/mixing/runtime";
 
@@ -30,7 +30,7 @@ export async function GET(req: Request) {
       const found = await readPackage(store, pkgId);
       return found ? json(found) : fail(404, "Paket nicht gefunden.");
     }
-    return json({ packages: await listPackages(store) });
+    return json(await handoffOverview(store));
   } catch {
     return fail(503, "Der Speicher ist gerade nicht erreichbar.");
   }
