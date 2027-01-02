@@ -42,7 +42,13 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
           : null;
         const takeOf = (code: string) => {
           // A Hörmix version whose code already says its take ("08b mit Orgel" in "08b") names it once.
-          const sub = inRec?.sub && t.kind === "hoermix" && (code === inRec.sub || code.startsWith(`${inRec.sub} `)) ? null : inRec?.sub;
+          const sub =
+            t.kind === "hoermix" && inRec?.sub
+              ? inRec.sub
+                  .split(" · ")
+                  .filter((p) => code !== p && !code.startsWith(`${p} `))
+                  .join(" · ") || null
+              : inRec?.sub;
           return t.rec && inRec
             ? [`Aufnahme ${t.rec.label}`, inRec.kind, sub].filter(Boolean).join(" · ")
             : t.kind === "production"

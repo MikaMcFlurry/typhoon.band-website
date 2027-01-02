@@ -142,7 +142,9 @@ test("order tool: prints fixed part words and the server's fixed refusals only",
   assert.equal(recLabelShown("29.12. · Take Five"), "29.12. · (part)");
   assert.equal(recLabelShown("29.12. · Teil Geheimtitel"), "29.12. · (part)");
   // Short capitals can be a title too: only one letter or a number of up to two digits.
-  for (const title of ["LET IT BE", "SOS", "Teil AB", "Take 100", "Teil (ABC)"]) assert.equal(recLabelShown(`29.12. · ${title}`), "29.12. · (part)", title);
+  for (const title of ["LET IT BE", "SOS", "Teil AB", "Take 100", "Teil (ABC)", "S O S", "Y M C A", "A", "Take A B C", "Schluss Schluss", "Take A und B und C im Vergleich", "(Take A)"])
+    assert.equal(recLabelShown(`29.12. · ${title}`), "29.12. · (part)", title);
+  for (const ok of ["Teil 2", "Anfang", "Teil A (Ende)", "Take 1 und 2 im Vergleich"]) assert.equal(recLabelShown(`30.12. · ${ok}`), `30.12. · ${ok}`, ok);
   assert.equal(recLabelShown("Geheimtitel"), "(part)");
   assert.equal(recLabelShown(""), null);
   assert.equal(recLabelShown(7), null);

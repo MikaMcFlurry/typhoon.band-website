@@ -305,12 +305,15 @@ async function probeBucket(probe, sha) {
 
 const SOURCE_KEY_RE = /^(main|prod|hm):[0-9A-Z.:+/]{1,20}$/;
 const SOURCE_KEY = String.raw`(?:main|prod|hm):[0-9A-Z.:+/]{1,20}`;
-// The words a take or part may be shown with ("Teil B (Schluss)", "Take A
-// und B im Vergleich"), besides a single capital letter or a number of one
-// or two digits: anything else could be a title ("SOS") and is not printed.
-const PART_WORDS = new Set(["Take", "Teil", "Schnitt", "Schluss", "Anfang", "Ende", "und", "aus", "im", "Vergleich", "+"]);
-const partShown = (part) =>
-  part.length <= 40 && part.split(" ").every((w) => PART_WORDS.has(w.replace(/^\(|\)$/g, "")) || /^\(?(?:[A-Z]|\d{1,2})\)?$/.test(w));
+// The only forms a take or part is printed in, as a whole: "Take A",
+// "Teil 2", "Schluss", "Teil B (Schluss)", "Take A und B im Vergleich",
+// "Schnitt aus Teil A + B" (one capital letter or a number of one or two
+// digits each). Anything else could be a title ("SOS", "S O S") and is not printed.
+const PART_X = String.raw`(?:[A-Z]|\d{1,2})`;
+const PART_NAME = String.raw`(?:Take|Teil) ${PART_X}`;
+const PART_ONE = String.raw`(?:${PART_NAME}|Schluss|Anfang|Ende)`;
+const PART_RE = new RegExp(String.raw`^(?:${PART_ONE}(?: \(${PART_ONE}\))?|${PART_NAME} und ${PART_X} im Vergleich|Schnitt aus ${PART_NAME} \+ ${PART_X})$`);
+const partShown = (part) => PART_RE.test(part);
 /** A recording's day and its take or part ("29.12. · Teil B (Schluss)"), or null: never a title. */
 export function recLabelShown(label) {
   if (typeof label !== "string" || !label) return null;

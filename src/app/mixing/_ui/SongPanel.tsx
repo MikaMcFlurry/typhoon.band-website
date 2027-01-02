@@ -257,9 +257,11 @@ export default function SongPanel({
   // Initial file (no autoplay); from the notes overview at the note's position.
   useEffect(() => {
     load(file?.id ?? null, focusLoc && focus?.pos ? { at: focus.pos } : {});
-    // On a phone the opened song moves to the top, so its versions are not
-    // below the fold or under the player (no animation, a single jump).
-    if (focusLoc || window.matchMedia("(max-width: 640px)").matches) rootRef.current?.closest("li")?.scrollIntoView({ block: "start" });
+    // On a phone an opened song of the song order moves to the top, so its
+    // recordings are not below the fold or under the player (no animation,
+    // a single jump); without an order the list behaves as before.
+    if (focusLoc || (song.ordered && window.matchMedia("(max-width: 640px)").matches))
+      rootRef.current?.closest("li")?.scrollIntoView({ block: "start", behavior: "instant" });
     const a = audioRef.current;
     return () => {
       a?.pause();
@@ -531,6 +533,13 @@ export default function SongPanel({
   useEffect(() => {
     void loadFeedback();
   }, [loadFeedback, visibleKey]);
+  // A closed panel asks for no further group.
+  useEffect(() => {
+    const tickets = fbTicket;
+    return () => {
+      tickets.current++;
+    };
+  }, []);
   // A band member sees notes only on versions listed right now, under the
   // release they were read for, and notes made on the tracks only while the
   // tracks are there. The server filters the same way; this also holds until
@@ -769,7 +778,16 @@ export default function SongPanel({
    * production mix and which one is earlier.
    */
   const sameCode = (x: Located, other: Located) => x.takeId !== other.takeId && x.entry.code === other.entry.code;
-  const abName = (x: Located, other: Located) =>
+  // Two versions still named alike (Take A · V01 on 29.12. and on 30.12.): the recording tells them apart.
+  const abName = (x: Located, other: Located) => {
+    const name = abNameOf(x, other);
+    return x.rec && x.rec !== other.rec && name === abNameOf(other, x) ? `${name} · ${x.rec}` : name;
+  };
+  const abShort = (x: Located, other: Located) => {
+    const name = abShortOf(x, other);
+    return x.rec && x.rec !== other.rec && name === abShortOf(other, x) ? `${x.rec}·${x.entry.code}` : name;
+  };
+  const abNameOf = (x: Located, other: Located) =>
     x.takeCode && x.takeId !== other.takeId
       ? `Take ${x.takeCode} ${x.entry.code}`
       : sameCode(x, other) && x.production !== other.production
@@ -779,7 +797,7 @@ export default function SongPanel({
         : sameCode(x, other) && x.takeShort
           ? `${x.entry.code} · ${x.takeShort}`
           : x.entry.code;
-  const abShort = (x: Located, other: Located) =>
+  const abShortOf = (x: Located, other: Located) =>
     x.takeCode && x.takeId !== other.takeId
       ? `${x.takeCode}·${x.entry.code}`
       : sameCode(x, other) && x.production !== other.production
