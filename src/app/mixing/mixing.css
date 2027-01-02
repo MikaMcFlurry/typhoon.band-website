@@ -271,6 +271,24 @@
   font-size: 0.75rem;
   opacity: 0.8;
 }
+/* A song of the song order: one block per recording (day, take or part). */
+.mx-recs {
+  display: grid;
+  gap: 14px;
+}
+.mx-rec {
+  padding-left: 12px;
+  border-left: 2px solid var(--chalk-3);
+}
+.mx-rec-h {
+  margin-bottom: 6px;
+  color: var(--chalk-2);
+}
+/* Before the stored songs the song order does not name (admin). */
+.mx-songs-sep {
+  margin-top: 28px;
+  color: var(--chalk-2);
+}
 .mx-chip-v {
   font-family: var(--font-mono), ui-monospace, monospace;
   font-stretch: 87.5%;

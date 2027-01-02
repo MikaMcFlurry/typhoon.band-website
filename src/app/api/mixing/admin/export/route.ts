@@ -1,6 +1,7 @@
 import { loadCatalog, loadTitles } from "@/lib/mixing/catalog";
 import { acceptedRows, loadSongEvents, toCsv, toMarkdown } from "@/lib/mixing/feedback";
 import { fail, PRIVATE_HEADERS } from "@/lib/mixing/http";
+import { loadOrder } from "@/lib/mixing/order";
 import { guard } from "@/lib/mixing/runtime";
 import type { FeedbackEvent } from "@/lib/mixing/types";
 
@@ -16,11 +17,11 @@ export async function GET(req: Request) {
   const { ctx } = g;
   const format = new URL(req.url).searchParams.get("format") === "csv" ? "csv" : "md";
   try {
-    const [catalog, titles] = await Promise.all([loadCatalog(ctx.store, 0), loadTitles(ctx.store)]);
+    const [catalog, titles, order] = await Promise.all([loadCatalog(ctx.store, 0), loadTitles(ctx.store), loadOrder(ctx.store)]);
     if (!catalog) return fail(404, "Noch kein Katalog.");
     const bySong = new Map<string, FeedbackEvent[]>();
     await Promise.all(catalog.songs.map(async (s) => bySong.set(s.id, await loadSongEvents(ctx.store, s.id))));
-    const rows = acceptedRows(catalog, titles, bySong);
+    const rows = acceptedRows(catalog, titles, bySong, order);
     const now = new Date();
     const stamp = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" }).format(now);
     const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin" }).format(now);

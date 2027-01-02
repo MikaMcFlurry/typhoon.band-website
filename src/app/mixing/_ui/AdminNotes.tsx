@@ -34,7 +34,7 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
         for (const e of t.entries)
           m.set(e.id, {
             song: `${s.code} ${s.title || s.folderLabel}`,
-            version: `${
+            version: `${t.rec ? `Aufnahme ${t.rec.label} · ` : ""}${
               t.kind === "production"
                 ? "Produktionsmix · "
                 : t.kind === "hoermix"

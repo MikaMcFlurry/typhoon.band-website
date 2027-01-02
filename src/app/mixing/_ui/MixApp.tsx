@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, Role } from "@/lib/mixing/types";
 import AdminAccess from "./AdminAccess";
 import AdminNotes from "./AdminNotes";
@@ -162,11 +162,16 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     setCatalog((c) => (c ? { ...c, songs: c.songs.map((s) => (s.id === songId ? { ...s, title } : s)) } : c));
   }
 
-  /** From the notes overview: open the song at that version and position. */
+  /**
+   * From the notes overview: open the song at that version and position. A
+   * note names its stored song; the song shown may gather several (song
+   * order), so it is found by the version.
+   */
   function openNote(note: ClientNote) {
+    const songId = catalog?.songs.find((s) => s.takes.some((t) => t.entries.some((e) => e.id === note.entryId)))?.id ?? note.songId;
     setTab("mixe");
-    setOpen(note.songId);
-    setFocus((f) => ({ songId: note.songId, entryId: note.entryId, pos: note.pos, n: (f?.n ?? 0) + 1 }));
+    setOpen(songId);
+    setFocus((f) => ({ songId, entryId: note.entryId, pos: note.pos, n: (f?.n ?? 0) + 1 }));
   }
 
   const allEntries = catalog?.songs.flatMap((s) => s.takes.flatMap((t) => t.entries)) ?? [];
@@ -294,51 +299,67 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
               </p>
             )}
 
-            <ul className="mx-songs">
-              {catalog?.songs.map((song) => {
-                const entries = song.takes.flatMap((t) => t.entries);
-                const versions = entries.filter((e) => e.kind === "version" || e.kind === "candidate" || e.kind === "production" || e.kind === "hoermix").length;
-                const production = song.takes.some((t) => t.kind === "production");
-                const hoermix = entries.some((e) => e.newest);
-                const others = entries.length - versions;
-                const current = entries.filter((e) => e.current).map((e) => e.code);
-                const isOpen = open === song.id;
-                const songFocus = focus && focus.songId === song.id ? focus : null;
-                return (
-                  <li key={song.id} className="mx-song" data-open={isOpen ? "yes" : undefined}>
-                    <h2 className="mx-song-h">
-                    <button type="button" className="mx-song-head" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : song.id)}>
-                      <span className="mx-song-code">{song.code}</span>
-                      <span className="min-w-0">
-                        <span className="mx-song-title">{song.title || song.folderLabel}</span>
-                        <span className="mono mx-song-meta">
-                          {versions > 0 ? `${versions} ${versions === 1 ? "Version" : "Versionen"}` : ""}
-                          {others > 0 ? `${versions > 0 ? " · " : ""}${others} ${others === 1 ? "Vergleich" : "Vergleiche"}` : ""}
-                          {current.length ? ` · aktuell ${[...new Set(current)].join(", ")}` : ""}
-                          {hoermix ? " · neuer Hörmix" : production ? " · Produktionsmix" : ""}
-                          {admin ? ` · ${entries.filter((e) => e.shared).length} freigegeben` : ""}
-                        </span>
-                      </span>
-                      <span className="mx-song-arrow" aria-hidden="true">
-                        {isOpen ? "–" : "+"}
-                      </span>
-                    </button>
+            {[false, true].map((unassigned) => {
+              const list = catalog?.songs.filter((s) => !!s.unassigned === unassigned) ?? [];
+              if (!list.length) return null;
+              return (
+                <Fragment key={unassigned ? "rest" : "songs"}>
+                  {unassigned && (
+                    <h2 className="mono-cap mx-songs-sep">
+                      Noch keinem Lied zugeordnet
                     </h2>
-                    {isOpen && (
-                      <SongPanel
-                        key={songFocus ? `${song.id}:${songFocus.n}` : song.id}
-                        song={song}
-                        role={role}
-                        focus={songFocus}
-                        placeholder={placeholder || !!catalog?.placeholder}
-                        onShared={applyShared}
-                        onTitle={applyTitle}
-                      />
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+                  )}
+                  <ul className="mx-songs">
+                    {list.map((song) => {
+                      const entries = song.takes.flatMap((t) => t.entries);
+                      // A song of the song order: the days it was recorded on.
+                      const days = [...new Set(song.takes.map((t) => t.rec?.label.split(" · ")[0]).filter(Boolean))];
+                      const versions = entries.filter((e) => e.kind === "version" || e.kind === "candidate" || e.kind === "production" || e.kind === "hoermix").length;
+                      const production = song.takes.some((t) => t.kind === "production");
+                      const hoermix = entries.some((e) => e.newest);
+                      const others = entries.length - versions;
+                      const current = entries.filter((e) => e.current).map((e) => e.code);
+                      const isOpen = open === song.id;
+                      const songFocus = focus && focus.songId === song.id ? focus : null;
+                      return (
+                        <li key={song.id} className="mx-song" data-open={isOpen ? "yes" : undefined}>
+                          <h2 className="mx-song-h">
+                          <button type="button" className="mx-song-head" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : song.id)}>
+                            <span className="mx-song-code">{song.code}</span>
+                            <span className="min-w-0">
+                              <span className="mx-song-title">{song.title || song.folderLabel}</span>
+                              <span className="mono mx-song-meta">
+                                {days.length ? `Aufnahme ${days.join(" + ")} · ` : ""}
+                                {versions > 0 ? `${versions} ${versions === 1 ? "Version" : "Versionen"}` : ""}
+                                {others > 0 ? `${versions > 0 ? " · " : ""}${others} ${others === 1 ? "Vergleich" : "Vergleiche"}` : ""}
+                                {current.length ? ` · aktuell ${[...new Set(current)].join(", ")}` : ""}
+                                {hoermix ? " · neuer Hörmix" : production ? " · Produktionsmix" : ""}
+                                {admin ? ` · ${entries.filter((e) => e.shared).length} freigegeben` : ""}
+                              </span>
+                            </span>
+                            <span className="mx-song-arrow" aria-hidden="true">
+                              {isOpen ? "–" : "+"}
+                            </span>
+                          </button>
+                          </h2>
+                          {isOpen && (
+                            <SongPanel
+                              key={songFocus ? `${song.id}:${songFocus.n}` : song.id}
+                              song={song}
+                              role={role}
+                              focus={songFocus}
+                              placeholder={placeholder || !!catalog?.placeholder}
+                              onShared={applyShared}
+                              onTitle={applyTitle}
+                            />
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </Fragment>
+              );
+            })}
           </>
         )}
 

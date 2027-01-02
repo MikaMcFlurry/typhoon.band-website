@@ -393,6 +393,110 @@ await check("publish merges: another set leaves the published one as it is", asy
   assert.deepEqual(hoermixOf(await catalogOf(admin)).map((x) => x.entry.id).sort(), [big.id, small.id].sort());
 });
 
+// The song order: titles and which recordings belong together. Titles hold
+// "Geheim", which the tool output must never show (checked at the end).
+const ORDER = join(WORK, "lieder.json");
+await writeFile(
+  ORDER,
+  JSON.stringify({
+    songs: [
+      { nr: "01", title: "Örnek Geheimtitel", recordings: [{ day: "29.12", part: null, sources: ["main:01", "prod:29.12:01", "hm:29.12:01"] }] },
+      {
+        nr: "02",
+        title: "Geheimtitel Zwei",
+        recordings: [
+          { day: "30.12", part: null, sources: ["prod:30.12:03"] },
+          { day: "29.12", part: "Take A", sources: ["main:02/A"] },
+          { day: "29.12", part: "Take B", sources: ["main:02/B"] },
+        ],
+      },
+      { nr: "03", title: "Geheimtitel Drei", recordings: [{ day: "31.12", part: null, sources: ["hm:31.12:40"] }] },
+    ],
+  }),
+);
+await check("song order: admin only; checked, saved and cleared; same versions, notes and shares under the song's title", async () => {
+  const L = "/api/mixing/admin/lieder";
+  assert.equal((await anon.req(L)).status, 401);
+  assert.equal((await band.req(L)).status, 403);
+  assert.equal((await band.req(L, { method: "POST", body: { clear: true } })).status, 403);
+  assert.equal((await admin.req(L, { method: "POST", body: { clear: true }, headers: { "x-mix": "0" } })).status, 403);
+  const badSrc = await admin.req(L, { method: "POST", body: { songs: [{ nr: "01", title: "X", recordings: [{ day: "29.12", sources: ["drive:abc"] }] }] } });
+  assert.equal(badSrc.status, 400);
+  assert.match((await badSrc.json()).error, /Quelle ungültig/);
+  const before = await catalogOf(admin);
+  const ids = (cat) => entriesOf(cat).map((x) => x.entry.id).sort();
+
+  const c = await tool("order", "--order", ORDER, "--check");
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /order: 200 saved=false/);
+  assert.match(c.out, /  01 · 29\.12\.: main\(\d+\) production\(\d+\) hoermix\(2\)/);
+  assert.match(c.out, /  02 · 29\.12\. · Take A: main\(\d+\)\n  02 · 29\.12\. · Take B: main\(\d+\)\n  02 · 30\.12\.: production\(\d+\)/, "by day, though listed last");
+  assert.match(c.out, /  unassigned: 2 stored song\(s\), 2 take\(s\)/);
+  assert.match(c.out, /  sources without a take: hm:31\.12:40/);
+  assert.ok(!(await catalogOf(admin)).songs.some((s) => s.ordered), "a check saves nothing");
+
+  const s = await tool("order", "--order", ORDER);
+  assert.equal(s.code, 0, s.out);
+  assert.match(s.out, /order: 200 saved=true/);
+  const g = await tool("order");
+  assert.equal(g.code, 0, g.out);
+  assert.match(g.out, /  01 · 29\.12\.: main/);
+
+  const cat = await catalogOf(admin);
+  assert.deepEqual(ids(cat), ids(before), "every version once, none lost");
+  assert.deepEqual(
+    cat.songs.map((x) => [x.code, x.title, !!x.ordered, !!x.unassigned]).slice(0, 2),
+    [
+      ["01", "Örnek Geheimtitel", true, false],
+      ["02", "Geheimtitel Zwei", true, false],
+    ],
+  );
+  assert.deepEqual(
+    cat.songs.filter((x) => x.unassigned).map((x) => x.code),
+    ["02", "03"],
+  );
+  const s01 = cat.songs[0];
+  assert.notEqual(s01.id, songId, "a song of the order has an id of its own");
+  assert.ok(s01.takes.every((t) => t.rec?.label === "29.12." && t.songId === songId), "its takes still name their stored song");
+  assert.deepEqual(
+    s01.takes.map((t) => t.kind ?? "main"),
+    ["main", "production", "hoermix"],
+    "earlier versions first, the Hörmix last",
+  );
+  assert.deepEqual(
+    cat.songs[1].takes.map((t) => t.rec.label),
+    ["29.12. · Take A", "29.12. · Take B", "30.12."],
+  );
+  assert.equal(new Set(cat.songs[1].takes.map((t) => t.songId)).size, 2, "song 02 gathers two stored songs");
+  // Notes: read from the stored songs, the old note still there.
+  const stored = [...new Set(cat.songs[1].takes.map((t) => t.songId))];
+  assert.equal((await admin.req(`/api/mixing/feedback?song=${stored.join(",")}`)).status, 200);
+  const fb = await (await admin.req(`/api/mixing/feedback?song=${songId},${songId}`)).json();
+  assert.ok(fb.notes.some((x) => x.id === noteId && x.entryId === big.id));
+  assert.equal((await admin.req(`/api/mixing/feedback?song=${s01.id}`)).status, 404, "no notes kept under the order's id");
+  assert.equal((await admin.req(`/api/mixing/feedback?song=${Array(17).fill(songId).map((x, i) => x.slice(0, 20) + String(i).padStart(2, "0")).join(",")}`)).status, 400);
+  // Band: the shared Hörmix only, under the song's title.
+  const bcat = await catalogOf(band);
+  assert.deepEqual(hoermixOf(bcat).map((x) => x.entry.id), [big.id]);
+  const home = hoermixOf(bcat)[0].song;
+  assert.equal(home.title, "Örnek Geheimtitel");
+  assert.equal(home.ordered, true);
+  assert.ok(!entriesOf(bcat).some((x) => x.entry.id === small.id));
+  const bfb = await band.req(`/api/mixing/feedback?song=${[...new Set(home.takes.map((t) => t.songId))].join(",")}`);
+  assert.equal(bfb.status, 200);
+  assert.ok((await bfb.json()).notes.every((x) => x.entryId !== small.id));
+  // Cleared: the view as before; saved again for the browser check.
+  const off = await admin.req(L, { method: "POST", body: { clear: true } });
+  assert.equal(off.status, 200);
+  const plain = await catalogOf(admin);
+  assert.ok(!plain.songs.some((x) => x.ordered || x.unassigned));
+  assert.deepEqual(plain.songs.map((x) => x.id), before.songs.map((x) => x.id));
+  assert.equal((await tool("order", "--order", ORDER)).code, 0);
+  const bad = await tool("order", "--order", join(WORK, "Geheimordner", "lieder.json"));
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /hoermix: order file unreadable or not valid JSON/);
+});
+
 await check("tool errors name no path or file: missing file, bad plan, wrong key", async () => {
   const gone = join(WORK, "hoermix-gone-plan.json");
   await writeFile(gone, JSON.stringify({ root: join(DIR, "Geheimordner"), sets: [{ key: "05-live2", variants: [{ key: "mit-orgel", label: "mit Orgel", file: "Geheimlied.mp3" }] }] }));

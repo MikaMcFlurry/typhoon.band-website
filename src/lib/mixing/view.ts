@@ -1,6 +1,7 @@
 import { entrySig, stemsSig } from "./catalog.ts";
 import { sha256 } from "./crypto.ts";
-import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, ClientStems, Session } from "./types.ts";
+import { arrange, type ArrangedTake, type SongOrder } from "./order.ts";
+import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, ClientStems, ClientTake, Session } from "./types.ts";
 
 const HM_SRC = "hm:";
 
@@ -118,26 +119,35 @@ export function catalogView(
   placeholder: boolean,
   changed: Set<string> = new Set(),
   stems: StemShares = { live: new Map(), changed: new Set() },
+  order: SongOrder | null = null,
 ): ClientCatalog {
   const admin = session.role === "admin";
+  const visible = (e: CatEntry) => admin || shared.has(e.id);
   const songs: ClientSong[] = [];
-  for (const song of catalog?.songs ?? []) {
-    const visible = (e: CatEntry) => admin || shared.has(e.id);
-    // Earlier versions of a song with a newest Hörmix are marked as such, for
-    // a band member only when that Hörmix is shared with them.
-    const newest = song.takes.some((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest && visible(e)));
-    const superseded = (e: CatEntry) => newest && !(e.kind === "hoermix" && e.newest) && e.kind !== "comparison" && e.kind !== "loose";
-    const takes = song.takes
-      .map((take) => ({
-        id: take.id,
-        ...(take.kind ? { kind: take.kind } : {}),
-        code: take.code,
-        label: take.label,
-        entries: take.entries.filter(visible).map((e) => entryView(e, shared, changed, stems, admin, superseded(e))),
+  for (const song of arrange(catalog, order)) {
+    // Earlier versions are marked as such when their recording (or, for a
+    // stored song, the song) has a newest Hörmix; for a band member only
+    // when that Hörmix is shared with them.
+    const group = (t: ArrangedTake) => t.rec?.key ?? "";
+    const withNewest = new Set(song.takes.filter((t) => t.take.kind === "hoermix" && t.take.entries.some((e) => e.newest && visible(e))).map(group));
+    const superseded = (t: ArrangedTake, e: CatEntry) =>
+      withNewest.has(group(t)) && !(e.kind === "hoermix" && e.newest) && e.kind !== "comparison" && e.kind !== "loose";
+    const takes: ClientTake[] = song.takes
+      .map((t) => ({
+        id: t.take.id,
+        ...(t.take.kind ? { kind: t.take.kind } : {}),
+        code: t.take.code,
+        label: t.take.label,
+        songId: t.songId,
+        ...(t.rec ? { rec: { key: t.rec.key, label: t.rec.label } } : {}),
+        entries: t.take.entries.filter(visible).map((e) => entryView(e, shared, changed, stems, admin, superseded(t, e))),
       }))
       .filter((t) => t.entries.length > 0);
     if (!takes.length) continue;
-    songs.push({ id: song.id, code: song.code, title: titles[song.id] ?? "", folderLabel: song.label, takes });
+    const out: ClientSong = { id: song.id, code: song.code, title: song.ordered ? song.title : (titles[song.id] ?? ""), folderLabel: song.label, takes };
+    if (song.ordered) out.ordered = true;
+    if (song.unassigned) out.unassigned = true;
+    songs.push(out);
   }
   const view: ClientCatalog = {
     role: session.role,

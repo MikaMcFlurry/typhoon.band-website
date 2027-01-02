@@ -8,19 +8,22 @@ import { guard } from "@/lib/mixing/runtime";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Notes and ratings of one song. Band members only see and write feedback
+const MAX_SONGS = 16;
+
+// Notes and ratings of one or more stored songs ("song=<id>,<id>": a song of
+// the song order gathers several). Band members only see and write feedback
 // for versions that are shared right now; they never see note statuses.
 export async function GET(req: Request) {
   const g = await guard(req);
   if (g instanceof Response) return g;
   const { ctx, session } = g;
-  const songId = new URL(req.url).searchParams.get("song") ?? "";
-  if (!isOpaqueId(songId)) return fail(400, "Ungültige Anfrage.");
+  const ids = [...new Set((new URL(req.url).searchParams.get("song") ?? "").split(","))];
+  if (!ids.length || ids.length > MAX_SONGS || !ids.every(isOpaqueId)) return fail(400, "Ungültige Anfrage.");
   try {
     const catalog = await catalogFor(ctx.store, session.role);
-    const song = catalog?.songs.find((s) => s.id === songId);
-    if (!song) return fail(404, "Nicht gefunden.");
-    const byId = new Map(song.takes.flatMap((t) => t.entries.map((e) => [e.id, e] as const)));
+    const songs = ids.map((id) => catalog?.songs.find((s) => s.id === id)).filter((s) => s !== undefined);
+    if (!songs.length) return fail(404, "Nicht gefunden.");
+    const byId = new Map(songs.flatMap((song) => song.takes.flatMap((t) => t.entries.map((e) => [e.id, e] as const))));
     let visible = (id: string) => byId.has(id);
     let stemsVisible: (id: string, rev: string | undefined) => boolean = () => true;
     if (session.role !== "admin") {
@@ -33,7 +36,8 @@ export async function GET(req: Request) {
         return !!entry && !!rev && stems.has(id) && stemsSig(entry) === rev;
       };
     }
-    const events = await loadSongEvents(ctx.store, songId);
+    // Each song's log in its own order; an entry's events are all in one log.
+    const events = (await Promise.all(songs.map((s) => loadSongEvents(ctx.store, s.id)))).flat();
     return json({ notes: viewNotes(events, session, visible, stemsVisible), ratings: viewRatings(events, session, visible) });
   } catch {
     return fail(503, "Feedback gerade nicht erreichbar.");
