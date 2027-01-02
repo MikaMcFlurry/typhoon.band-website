@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
 import { fmtClock, fmtDate, getJson, send, timeoutSignal } from "./api";
+import HoermixDownload from "./HoermixDownload";
 import StemPanel from "./stems/StemPanel";
 import { preloadEngine, useStems } from "./stems/useStems";
 
@@ -27,6 +28,7 @@ const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
   candidate: "T3-Kandidat",
   production: "Produktionsmix",
+  hoermix: "Hörmix",
   // The code already says what these are.
   comparison: null,
   loose: null,
@@ -41,7 +43,8 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
 
 type ShareResult = { shared: Record<string, number>; changed: string[]; stems: Record<string, number>; stemsChanged: string[] };
 
-type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean };
+/** takeShort: a Hörmix group's take or part ("Take 1"), to tell two groups apart. */
+type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean; takeShort: string | null };
 
 /** A file label without the version code it starts with ("V1 ohne Orgel · gleich laut" → "gleich laut"). */
 const withoutCode = (label: string, code: string) => (label.startsWith(`${code} · `) ? label.slice(code.length + 3) : label);
@@ -49,7 +52,7 @@ const withoutCode = (label: string, code: string) => (label.startsWith(`${code} 
 const playable = (e: ClientEntry) => !!(e.main || e.compare);
 
 function pickDefault(entries: ClientEntry[]): ClientEntry | undefined {
-  return entries.find((e) => e.current && playable(e)) ?? [...entries].reverse().find((e) => e.kind === "version" && playable(e)) ?? entries[0];
+  return entries.find((e) => e.newest && playable(e)) ?? entries.find((e) => e.current && playable(e)) ?? [...entries].reverse().find((e) => e.kind === "version" && playable(e)) ?? entries[0];
 }
 
 /** Which file plays for an entry in a mode (or an explicitly chosen extra). */
@@ -85,22 +88,30 @@ export default function SongPanel({
       song.takes.flatMap((t) =>
         t.entries.map((entry) =>
           t.kind === "production"
-            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label, production: true }
-            : {
-                entry,
-                takeId: t.id,
-                takeCode: t.code && t.code !== "A/B" ? t.code : null,
-                takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "",
-                production: false,
-              },
+            ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label, production: true, takeShort: null }
+            : t.kind === "hoermix"
+              ? { entry, takeId: t.id, takeCode: null, takeLabel: t.label, production: false, takeShort: t.code || t.label }
+              : {
+                  entry,
+                  takeId: t.id,
+                  takeCode: t.code && t.code !== "A/B" ? t.code : null,
+                  takeLabel: t.code && t.code !== "A/B" ? `Take ${t.code}` : "",
+                  production: false,
+                  takeShort: null,
+                },
         ),
       ),
     [song],
   );
   const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
-  // The production mix opens first; the earlier versions stay one tap away.
-  const hasProduction = song.takes.some((t) => t.kind === "production");
-  const firstTake = song.takes.find((t) => t.kind === "production") ?? song.takes.find((t) => t.entries.some((e) => e.current)) ?? song.takes[0];
+  // The newest Hörmix opens first, then the production mix; the earlier
+  // versions stay one tap away.
+  const hasProduction = song.takes.some((t) => t.kind === "production" || t.kind === "hoermix");
+  const firstTake =
+    song.takes.find((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest)) ??
+    song.takes.find((t) => t.kind === "production") ??
+    song.takes.find((t) => t.entries.some((e) => e.current)) ??
+    song.takes[0];
   const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
   const [entryId, setEntryId] = useState(() => focusLoc?.entry.id ?? pickDefault(firstTake.entries)?.id ?? "");
   const [prevId, setPrevId] = useState<string | null>(null);
@@ -700,13 +711,17 @@ export default function SongPanel({
         ? x.production
           ? `Produktionsmix ${x.entry.code}`
           : `${x.entry.code} (bisher)`
-        : x.entry.code;
+        : sameCode(x, other) && x.takeShort
+          ? `${x.entry.code} · ${x.takeShort}`
+          : x.entry.code;
   const abShort = (x: Located, other: Located) =>
     x.takeCode && x.takeId !== other.takeId
       ? `${x.takeCode}·${x.entry.code}`
       : sameCode(x, other) && x.production !== other.production
         ? `${x.production ? "Produktion" : "Bisher"}·${x.entry.code}`
-        : x.entry.code;
+        : sameCode(x, other) && x.takeShort
+          ? `${x.takeShort}·${x.entry.code}`
+          : x.entry.code;
 
   return (
     <div className="mx-panel" ref={rootRef}>
@@ -747,7 +762,11 @@ export default function SongPanel({
                 <button key={t.id} type="button" className="mx-chip" aria-pressed={t.id === take.id} onClick={() => chooseTake(t.id)}>
                   {t.kind === "production"
                     ? "Produktionsmix"
-                    : t.code
+                    : t.kind === "hoermix"
+                      ? t.entries.some((e) => e.newest)
+                        ? "Neuer Hörmix"
+                        : "Hörmix"
+                      : t.code
                       ? t.code === "A/B"
                         ? "A/B-Vergleich"
                         : `Take ${t.code}`
@@ -795,9 +814,20 @@ export default function SongPanel({
               {KIND_LABEL[entry.kind] && <span className="mono-cap mx-badge">{KIND_LABEL[entry.kind]}</span>}
               {entry.kind !== "loose" && <span className="mono-cap mx-badge">{entry.mix}</span>}
               {entry.current && <span className="mono-cap mx-badge mx-badge-strong">Aktuelle Version</span>}
+              {entry.newest && <span className="mono-cap mx-badge mx-badge-strong">Neueste Hörfassung</span>}
+              {entry.superseded && <span className="mono-cap mx-badge">Frühere Fassung</span>}
               {loc.takeLabel && <span className="mono-cap mx-badge">{loc.takeLabel}</span>}
             </div>
             <p className="mt-2 text-chalk">{entry.label}</p>
+            {admin && entry.kind === "hoermix" && entry.main?.sha256 && (
+              // The name also says which recording and take ("08b · Aufnahme 29.12. · Take 1" without the version).
+              // A song of its own has the recording in its folder label too: named once only.
+              <HoermixDownload
+                key={entry.main.id}
+                file={entry.main}
+                name={`${song.code} ${song.title || song.folderLabel.replace(/ · Aufnahme [^·]*$/, "")} ${entry.code} ${loc.takeLabel.split(" · ").slice(1).join(" ")}`}
+              />
+            )}
             {admin && (
               <div className="mx-share mt-3">
                 <p className="mono text-chalk-2">
@@ -887,9 +917,11 @@ export default function SongPanel({
                 ? "Du hörst eine weitere Datei dieser Version."
                 : !onlyFile
                   ? "Zu dieser Version gibt es keine Hördatei."
-                  : onlyFile.role === "compare"
-                    ? "Pegelgleiche Vergleichsdatei – Lautheit bereits angeglichen."
-                    : "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."}
+                  : entry.kind === "hoermix"
+                    ? "Vor dem Mastering, nicht pegelgleich – kann leiser klingen als gemasterte Fassungen."
+                    : onlyFile.role === "compare"
+                      ? "Pegelgleiche Vergleichsdatei – Lautheit bereits angeglichen."
+                      : "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."}
             </p>
           )}
 

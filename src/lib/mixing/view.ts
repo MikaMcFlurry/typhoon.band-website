@@ -2,6 +2,8 @@ import { entrySig, stemsSig } from "./catalog.ts";
 import { sha256 } from "./crypto.ts";
 import type { Catalog, CatEntry, CatFile, ClientCatalog, ClientEntry, ClientFile, ClientSong, ClientStems, Session } from "./types.ts";
 
+const HM_SRC = "hm:";
+
 // Role-filtered catalog for the client. Built field by field (never spread)
 // so source ids and file names cannot leak by accident. Band members only get
 // entries that are shared right now; songs and takes without a shared entry
@@ -19,6 +21,8 @@ export function mixLabel(entry: CatEntry): string {
   if (!main) return "Keine Hördatei";
   if (/rohmix/i.test(entry.label) || main.role === "rohmix") return "Rohmix (ungemastert)";
   if (main.role === "master") return "Master";
+  // The take button already says "Hörmix"; the badge only adds what is new.
+  if (entry.kind === "hoermix") return "MP3 · nicht gemastert";
   // Production mixes: say what the file is called, nothing more.
   if (entry.kind === "production") return /Hörmix$/.test(main.label) ? "Hörmix (MP3)" : "Hörkopie (MP3)";
   if (main.role === "hoerkopie") return "Hörkopie des Masters";
@@ -63,7 +67,19 @@ function stemsView(entry: CatEntry, stems: StemShares, admin: boolean, sharedAt:
   return out;
 }
 
-function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<string>, stems: StemShares, admin: boolean): ClientEntry {
+/** Admin only: the sha256 of an uploaded Hörmix file (its download checks it). */
+function withHash(f: ClientFile | null, src: string | undefined, admin: boolean): ClientFile | null {
+  return f && admin && src?.startsWith(HM_SRC) ? { ...f, sha256: src.slice(HM_SRC.length) } : f;
+}
+
+function entryView(
+  entry: CatEntry,
+  shared: Map<string, number>,
+  changed: Set<string>,
+  stems: StemShares,
+  admin: boolean,
+  superseded = false,
+): ClientEntry {
   const compare = entry.files.find((f) => f.id === entry.compare);
   // When only a level-matched file exists it is not offered as "original".
   const main = entry.main !== entry.compare ? entry.files.find((f) => f.id === entry.main) : undefined;
@@ -73,15 +89,18 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     kind: entry.kind,
     code: entry.code,
     label: entry.label,
-    current: entry.current,
+    // A newer Hörmix of the song is what counts now, not the Hörindex mark.
+    current: entry.current && !superseded,
     mix: mixLabel(entry),
-    main: file(main),
+    main: withHash(file(main), main?.src, admin),
     compare: file(compare),
     extras: extras.map((f) => file(f)!),
     hasInfo: entry.info.length > 0 || !!entry.qc,
     gen: entryGen(entry, admin, shared.get(entry.id)),
     stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
+  if (entry.kind === "hoermix" && entry.newest) out.newest = true;
+  if (superseded) out.superseded = true;
   if (admin) {
     out.shared = shared.has(entry.id);
     out.sharedAt = shared.get(entry.id) ?? null;
@@ -103,13 +122,18 @@ export function catalogView(
   const admin = session.role === "admin";
   const songs: ClientSong[] = [];
   for (const song of catalog?.songs ?? []) {
+    const visible = (e: CatEntry) => admin || shared.has(e.id);
+    // Earlier versions of a song with a newest Hörmix are marked as such, for
+    // a band member only when that Hörmix is shared with them.
+    const newest = song.takes.some((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest && visible(e)));
+    const superseded = (e: CatEntry) => newest && !(e.kind === "hoermix" && e.newest) && e.kind !== "comparison" && e.kind !== "loose";
     const takes = song.takes
       .map((take) => ({
         id: take.id,
-        ...(take.kind === "production" ? { kind: "production" as const } : {}),
+        ...(take.kind ? { kind: take.kind } : {}),
         code: take.code,
         label: take.label,
-        entries: take.entries.filter((e) => admin || shared.has(e.id)).map((e) => entryView(e, shared, changed, stems, admin)),
+        entries: take.entries.filter(visible).map((e) => entryView(e, shared, changed, stems, admin, superseded(e))),
       }))
       .filter((t) => t.entries.length > 0);
     if (!takes.length) continue;

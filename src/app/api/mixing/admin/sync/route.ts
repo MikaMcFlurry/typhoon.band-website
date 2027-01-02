@@ -1,5 +1,6 @@
 import { housekeeping, readAccess, readSourceConfig } from "@/lib/mixing/access";
 import { liveShares, shareDocs, syncCatalog } from "@/lib/mixing/catalog";
+import { LIST_INVALID } from "@/lib/mixing/hoermix";
 import { fail, json } from "@/lib/mixing/http";
 import { readProductionConfig } from "@/lib/mixing/production";
 import { guard } from "@/lib/mixing/runtime";
@@ -22,12 +23,12 @@ export async function POST(req: Request) {
       readProductionConfig(ctx.store),
     ]);
     if (!access || !source) return fail(503, "Nicht eingerichtet.");
-    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production);
+    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production, ctx.audio);
   } catch (error) {
     // Logs and the admin see only a fixed cause, never ids or file names.
     const cause = syncFailure(error);
     console.error("mixing sync failed:", cause.log);
-    return fail(502, cause.text);
+    return fail(cause.status ?? 502, cause.text);
   }
   if (!result.ok) return fail(409, "Der Abgleich läuft bereits.");
 
@@ -57,9 +58,18 @@ export async function POST(req: Request) {
 }
 
 /** Fixed texts and log classes only: no error text from outside reaches them. */
-function syncFailure(error: unknown): { log: string; text: string } {
+function syncFailure(error: unknown): { log: string; text: string; status?: number } {
   const message = error instanceof Error ? error.message : "";
   const name = (error as { name?: unknown } | null)?.name;
+  if (message === LIST_INVALID) {
+    return { log: "hoermix-list", status: 409, text: "Die Hörmix-Liste ist ungültig. Nichts eingelesen, der bisherige Stand bleibt erhalten." };
+  }
+  if (message === "Audio bucket is public") {
+    return { log: "bucket-public", status: 409, text: "Der Hörmix-Speicher ist öffentlich. Nichts eingelesen, der bisherige Stand bleibt erhalten." };
+  }
+  if (message === "Audio bucket missing") {
+    return { log: "bucket-missing", status: 409, text: "Der Hörmix-Speicher fehlt. Nichts eingelesen, der bisherige Stand bleibt erhalten." };
+  }
   if (message === 'Ordner "Mixing & Mastering" nicht gefunden') {
     return {
       log: "folder-missing",

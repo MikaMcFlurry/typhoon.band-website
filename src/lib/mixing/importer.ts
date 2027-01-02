@@ -340,7 +340,7 @@ export async function importCatalog(
   };
 
   const sortEntries = (entries: CatEntry[]) => {
-    const rank: Record<EntryKind, number> = { production: 0, version: 0, candidate: 1, comparison: 2, loose: 3 };
+    const rank: Record<EntryKind, number> = { hoermix: 0, production: 0, version: 0, candidate: 1, comparison: 2, loose: 3 };
     return entries.sort(
       (a, b) => rank[a.kind] - rank[b.kind] || (a.num ?? 0) - (b.num ?? 0) || a.code.localeCompare(b.code) || a.label.localeCompare(b.label),
     );

@@ -1,4 +1,6 @@
 import { isOpaqueId, sha256 } from "./crypto.ts";
+import { assertPrivate, type AudioStore } from "./audio-store.ts";
+import { importHoermix, readHoermix } from "./hoermix.ts";
 import { importCatalog, parseQc, sanitizeInfo } from "./importer.ts";
 import { importProduction, type ProductionOptions } from "./production.ts";
 import { delTree, getJSON, putJSON, type Store } from "./store.ts";
@@ -42,6 +44,7 @@ export async function syncCatalog(
   root: string,
   idKey: string,
   production: ProductionOptions | null = null,
+  audio: AudioStore | null = null,
 ) {
   const now = Date.now();
   const lock = await getJSON<{ at: number }>(store, SYNC_LOCK);
@@ -49,8 +52,15 @@ export async function syncCatalog(
   await putJSON(store, SYNC_LOCK, { at: now });
   try {
     const prev = await getJSON<Catalog>(store, CATALOG_KEY);
+    // Read before the folders: a store that cannot be read, or a stored
+    // Hörmix list that is not valid, stops the sync before anything is saved,
+    // instead of dropping the uploaded Hörmixe (and where they were) from the
+    // catalog. So does an audio bucket that is public or missing.
+    const hoermix = await readHoermix(store);
+    if (audio && hoermix.manifest?.sets.length) await assertPrivate(audio);
     const { catalog, gaps } = await importCatalog(source, root, idKey, prev, now);
     await importProduction(source, production, idKey, prev, catalog, gaps);
+    importHoermix(hoermix.manifest, hoermix.verified, idKey, catalog, prev);
     await putJSON(store, CATALOG_KEY, catalog);
     cache = { at: Date.now(), data: catalog };
     const before = new Set(prev ? allEntries(prev).map((x) => x.entry.id) : []);

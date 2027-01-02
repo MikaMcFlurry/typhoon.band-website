@@ -297,8 +297,9 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
             <ul className="mx-songs">
               {catalog?.songs.map((song) => {
                 const entries = song.takes.flatMap((t) => t.entries);
-                const versions = entries.filter((e) => e.kind === "version" || e.kind === "candidate" || e.kind === "production").length;
+                const versions = entries.filter((e) => e.kind === "version" || e.kind === "candidate" || e.kind === "production" || e.kind === "hoermix").length;
                 const production = song.takes.some((t) => t.kind === "production");
+                const hoermix = entries.some((e) => e.newest);
                 const others = entries.length - versions;
                 const current = entries.filter((e) => e.current).map((e) => e.code);
                 const isOpen = open === song.id;
@@ -314,7 +315,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                           {versions > 0 ? `${versions} ${versions === 1 ? "Version" : "Versionen"}` : ""}
                           {others > 0 ? `${versions > 0 ? " · " : ""}${others} ${others === 1 ? "Vergleich" : "Vergleiche"}` : ""}
                           {current.length ? ` · aktuell ${[...new Set(current)].join(", ")}` : ""}
-                          {production ? " · Produktionsmix" : ""}
+                          {hoermix ? " · neuer Hörmix" : production ? " · Produktionsmix" : ""}
                           {admin ? ` · ${entries.filter((e) => e.shared).length} freigegeben` : ""}
                         </span>
                       </span>

@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -121,17 +121,21 @@ export class FileStore implements Store {
   async put(key: string, data: string | Uint8Array, opts?: { ifAbsent?: boolean }) {
     const p = this.path(key);
     await mkdir(dirname(p), { recursive: true });
+    const tmp = p + "." + randomBytes(6).toString("hex") + ".tmp";
+    await writeFile(tmp, data);
     if (opts?.ifAbsent) {
+      // Written in full first, then linked into place only if the name is
+      // free: nobody ever reads a half-written record.
       try {
-        await writeFile(p, data, { flag: "wx" });
+        await link(tmp, p);
         return true;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
         throw e;
+      } finally {
+        await rm(tmp, { force: true });
       }
     }
-    const tmp = p + "." + randomBytes(6).toString("hex") + ".tmp";
-    await writeFile(tmp, data);
     await rename(tmp, p);
     return true;
   }

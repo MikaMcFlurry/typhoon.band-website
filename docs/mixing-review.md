@@ -496,6 +496,95 @@ when the part of the listing that did arrive shows it renamed) and nothing new i
 from it; the admin sees a warning.
 The main import is unaffected either way.
 
+## Hörmixe (uploaded listening exports)
+
+Finished listening exports of a recording day ("Live-2", "08b", with and without
+organ) are MP3s on the studio PC, not in Drive. They are uploaded straight into a
+**private** audio bucket of the same Supabase project (`mix-audio`, created once by the
+admin's `prepare`: `public: false`, 40 MiB per file, `audio/mpeg` only; an existing
+bucket is never changed). No storage policies, no public or signed read links: every
+read goes through the auth-checked audio route, like the Drive files, so login, share,
+binding and feedback work unchanged.
+
+The bucket's state is read fresh before anything stores, checks, lists, publishes,
+imports or plays a Hörmix (a "private" answer is reused for one minute). Public or
+missing: all of that stops with a clear error (409), the sync keeps the last catalog,
+and `status` says which it is. `status` and `remove` work in any state.
+
+Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin session):
+
+1. `ticket` – the server stores a ticket record (file, size, expiry; 2 h) under a
+   fresh random upload id and hands out a signed upload URL for that id's staging
+   object `u/<upload id>.mp3` only (no overwrite), never for a file's own place. The
+   bytes go from the PC to the bucket; they never pass through Vercel.
+2. `verify` with the ticket – the server first creates the ticket's check marker
+   `hoermix/tu/<ticket>.json` (create-only: a ticket is checked once, whatever the
+   outcome, also when two requests come at the same time; the marker stays until the
+   ticket has expired). A check starts only with at least 10 min of its ticket left.
+   It reads the staged object in full and hashes it. Only when sha256 and size are the
+   announced ones does it move the object to `h/<sha256>.mp3`, read the size back there
+   and write the check `hoermix/ok/<sha>-<size>-<time>.json` into the private store.
+   Then the staging object is deleted, and only after it the ticket record, either way:
+   while the check runs, the upload URL cannot overwrite the staged object and the sweep
+   leaves it alone. A signed upload URL stays usable until it expires, but what it
+   writes after its ticket is used is never checked or moved; staging objects without a
+   live ticket are swept (after 10 min) on the next `ticket`.
+   `verify` without a ticket re-checks a file already in its place; a missing or other
+   file takes its check (and the object) with it.
+3. `publish` – a small list (`config/hoermix.json`: day, number, title, take, version,
+   newest, note, variants with sha256, size and name) is checked field by field and
+   merged into the stored one: a set of the same day, number, take and version is
+   replaced, every other stored set stays (`--replace`: the given sets become the whole
+   list). The server saves it only when every given file has its check and is in its
+   place with that size (else 409, nothing saved; the tool refuses before that already).
+   One publish at a time: it holds the list lock while it checks the files and reads,
+   merges and writes the list. Everything that deletes a check or a file (`remove`, a
+   void check at `ticket` or `verify`) holds the same lock, so nothing a publish relies
+   on goes meanwhile. A second request meanwhile gets 409 and tries again.
+   The lock has one generation per holder, `hoermix/lk/<n>.json` (create-only). A
+   request reads the highest one and creates the next only when that one is marked
+   done, older than 2 min (left by a request that died; requests end after 60 s) or
+   not readable; of all requests that read the same one, only the one that creates the
+   next holds the lock. The holder marks its own generation done; it stays, so the
+   numbers only grow and none is created twice. Nothing deletes a lock another request
+   may hold: a later holder deletes generations below its own an hour on. A request
+   that died blocks the next for 2 min only, however often it happens.
+   Then the catalog is read in again. Only verified files are imported.
+
+A stored list that is not valid (broken JSON or a field) stops the sync before
+anything is saved: the last catalog stays with its Hörmixe. `status` says so, and
+only a `publish --replace` repairs it.
+
+Each set becomes a group ("Hörmix 08b · Aufnahme 29.12.") in front of the song that
+has the production group of the same day and number, else the main song with the same
+number and title, else a song of its own (sets with the same `song` key share one).
+Once placed, a group stays in its song (notes are stored per song) unless the list
+sets `join`: also when its `song` key changes or its song is missing from an import
+(then a song of its own with the same id, number and name stands in until it is back).
+Entry ids depend on day, number, take, version and variant, not on the file: a
+replaced file keeps the notes of its version, but an earlier share no longer fits (new
+fingerprint). Nothing is shared by the import. A song with a newest Hörmix marks its
+other versions as "Frühere Fassung" (display only; for a band member only once that
+Hörmix is shared with them).
+
+The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts through
+the audio route and saves it only when size and sha256 match the check. A 206 answer
+from the bucket must be exactly the part asked for, or the read fails.
+
+The tool prints no titles, takes, keys, file names, paths, hashes, tickets or tokens:
+each file is named by its place in the plan (`S3/V2`: set 3, variant 2, the same with
+or without `--only`), a placement by its day, number, song number and counts (a take
+only as "(take)"), server warnings by their count (the admin page shows them), each
+server refusal by a fixed reason (`ticket`, `missing`, `size`, `hash`) or fixed text,
+and unexpected errors by their kind only.
+`check` fails when a planned file is not in the catalog, when the bucket is not
+private, or when a direct read of the bucket without the service key is not refused
+(also when the answer is unclear).
+
+Local runs use `MIXING_AUDIO_DIR` (a folder) and a local upload stand-in
+(`PUT /api/mixing/hoermix-upload/<upload id>`, one-use token for one staging path,
+404 on Vercel).
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,
@@ -574,12 +663,20 @@ Tests:
   the visibility of notes on the tracks.
 
   Both test files refuse to run against non-localhost URLs.
+- Hörmixe: `tests/mixing-hoermix.test.mjs` (list checks, placement, visibility, local
+  audio store, admin actions against a stand-in bucket: one-use tickets, private
+  bucket, merge and replace, broken list); the `hoermix` stage of the local check runs the real tool against a
+  local server (`tests/mixing-hoermix-e2e.mjs`: upload, swapped file refused, import,
+  band access, seek past 3 MiB, full download, timestamp note, share and unshare) and
+  then the browser view (`tests/mixing-hoermix-ui.mjs`). The test MP3s are silent
+  frames made by the test.
 
 ## Files
 
 | | |
 |---|---|
 | `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css`; `_ui/stems/` is the multitrack player (`engine.ts` audio engine, `useStems.ts`, `StemPanel.tsx`) |
-| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production}` |
-| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter) |
+| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production,hoermix}`, `hoermix-upload/[tid]` (local only) |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter), `hoermix.ts` (Hörmix list and import), `hoermix-admin.ts` (the admin's Hörmix actions), `audio-store.ts` / `audio-supabase.ts` (private audio bucket) |
+| `tools/mixing-hoermix/` | upload tool for Hörmix exports (run on the studio PC) |
 | `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |

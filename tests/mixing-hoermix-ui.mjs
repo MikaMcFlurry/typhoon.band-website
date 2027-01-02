@@ -1,0 +1,156 @@
+// Headless browser check of the Hörmix view on a LOCAL server, after
+// tests/mixing-hoermix-e2e.mjs has published the two test files and shared
+// the larger one (run via tests/mixing-local-check.sh hoermix).
+// Args: <base> <adminPw> <bandPw> <outDir> <dir with node_modules/playwright-core> <work dir of the e2e>
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const [, , BASE, ADMIN_PW, BAND_PW, OUT, PW_DIR, WORK] = process.argv;
+if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(BASE ?? "")) throw Error("Only for local servers");
+mkdirSync(OUT, { recursive: true });
+const pw = createRequire(path.join(PW_DIR, "x.js"))("playwright-core");
+const browser = await pw.chromium.launch({ headless: true, executablePath: process.env.PW_EXE || undefined, args: ["--autoplay-policy=no-user-gesture-required", "--mute-audio"] });
+const BIG = readFileSync(path.join(WORK, "hoermix-export", "Testlied-08b.mp3"));
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+
+const results = [];
+let failures = 0;
+async function check(name, fn) {
+  try {
+    await fn();
+    results.push("ok   " + name);
+  } catch (e) {
+    failures++;
+    results.push("FAIL " + name + " — " + String(e?.message ?? e).split("\n")[0]);
+  }
+}
+const assert = (c, m) => {
+  if (!c) throw Error(m);
+};
+const shot = (page, name) => page.screenshot({ path: path.join(OUT, `hoermix-${name}.png`), fullPage: false });
+
+async function login(page, role, pass, name) {
+  await page.goto(BASE + "/mixing");
+  if (role === "admin") await page.locator("label.st-chip", { hasText: "Admin" }).click();
+  else await page.fill("#mx-name", name);
+  await page.fill("#mx-pw", pass);
+  await page.getByRole("button", { name: "Anmelden" }).click();
+  await page.getByRole("button", { name: "Abmelden" }).waitFor({ timeout: 15000 });
+}
+async function openSong(page, code) {
+  const s = page.locator(".mx-song").filter({ has: page.locator(".mx-song-code", { hasText: new RegExp(`^${code}$`) }) });
+  await s.locator(".mx-song-head").click();
+  const panel = page.locator(".mx-song[data-open]");
+  await panel.getByRole("group", { name: "Versionen" }).waitFor({ timeout: 15000 });
+  return panel;
+}
+async function overflow(page) {
+  return page.evaluate(() => {
+    const w = document.documentElement.clientWidth;
+    const bad = [];
+    for (const el of document.querySelectorAll("body *")) {
+      const r = el.getBoundingClientRect();
+      if (r.width && (r.right > w + 1 || r.left < -1) && getComputedStyle(el).position !== "fixed" && !el.closest("[aria-hidden=true]"))
+        bad.push(`${el.tagName.toLowerCase()}.${String(el.className).slice(0, 40)}`);
+    }
+    return { scroll: document.documentElement.scrollWidth, w, bad: bad.slice(0, 5) };
+  });
+}
+
+// ── Admin, desktop ────────────────────────────────────────────────────────
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
+  const page = await ctx.newPage();
+  await login(page, "admin", ADMIN_PW);
+  const panel = await openSong(page, "01");
+  await check("admin: the new Hörmix opens first, marked newest and not mastered", async () => {
+    const takes = panel.getByRole("group", { name: "Take" });
+    assert((await takes.getByRole("button", { name: /Neuer Hörmix/ }).getAttribute("aria-pressed")) === "true", "Hörmix take not selected");
+    const versions = panel.getByRole("group", { name: "Versionen" });
+    assert((await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).getAttribute("aria-pressed")) === "true", "08b mit Orgel not selected");
+    await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).waitFor();
+    await panel.getByText("Neueste Hörfassung", { exact: true }).waitFor();
+    await panel.getByText("MP3 · nicht gemastert", { exact: true }).waitFor();
+    await panel.getByText(/Vor dem Mastering, nicht pegelgleich/).waitFor();
+    await shot(page, "admin-desktop");
+  });
+  await check("admin: plays and seeks past the first 3 MiB", async () => {
+    await panel.getByRole("button", { name: "Abspielen", exact: true }).click();
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && !a.paused && a.currentTime > 0.3;
+    }, null, { timeout: 20000 });
+    // 128 kbit/s: 210 s lie at about 3.4 MB.
+    await page.evaluate(() => {
+      document.querySelector(".mx-song[data-open] audio").currentTime = 210;
+    });
+    await page.waitForFunction(() => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return a && !a.paused && a.currentTime > 210.5 && a.currentTime < 230;
+    }, null, { timeout: 20000 });
+    await panel.getByRole("button", { name: "Pause", exact: true }).click().catch(() => undefined);
+  });
+  await check("admin: download is complete and checked (size and sha256)", async () => {
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), panel.getByRole("button", { name: "Herunterladen" }).click()]);
+    assert(/ 08b mit Orgel Aufnahme \d.* \(Hörmix, nicht gemastert\)\.mp3$/.test(dl.suggestedFilename()), "file name " + dl.suggestedFilename());
+    const file = path.join(OUT, "download.mp3");
+    await dl.saveAs(file);
+    const got = readFileSync(file);
+    assert(got.length === BIG.length && sha(got) === sha(BIG), "downloaded bytes differ");
+    await panel.getByText("Vollständig geladen und geprüft (Größe und Prüfsumme).").waitFor();
+    await shot(page, "admin-download");
+  });
+  await check("admin: the production mix is still there, marked as earlier", async () => {
+    await panel.getByRole("group", { name: "Take" }).getByRole("button", { name: /Produktionsmix/ }).click();
+    await panel.getByText("Frühere Fassung", { exact: true }).first().waitFor();
+    await shot(page, "admin-earlier");
+  });
+  await ctx.close();
+}
+
+// ── Admin, phone ──────────────────────────────────────────────────────────
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  await login(page, "admin", ADMIN_PW);
+  await openSong(page, "01");
+  await check("admin phone: no sideways overflow", async () => {
+    const o = await overflow(page);
+    assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w} ${o.bad.join(" | ")}`);
+    await shot(page, "admin-phone");
+  });
+  await check("admin small phone (320 px): no sideways overflow", async () => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.waitForTimeout(300);
+    const o = await overflow(page);
+    assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w} ${o.bad.join(" | ")}`);
+    await shot(page, "admin-phone-320");
+  });
+  await ctx.close();
+}
+
+// ── Band, phone: only the shared variant, no download ─────────────────────
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  await login(page, "band", BAND_PW, "Band Test");
+  const panel = await openSong(page, "01");
+  await check("band: the shared Hörmix only, no download button", async () => {
+    const versions = panel.getByRole("group", { name: "Versionen" });
+    await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).waitFor();
+    assert((await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).count()) === 0, "unshared variant visible");
+    assert((await panel.getByRole("button", { name: "Herunterladen" }).count()) === 0, "download offered to the band");
+    await panel.getByText("Neueste Hörfassung", { exact: true }).waitFor();
+    const o = await overflow(page);
+    assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w}`);
+    await shot(page, "band-phone");
+  });
+  await ctx.close();
+}
+
+await browser.close();
+console.log(results.join("\n"));
+console.log(failures ? `\n${failures} FAILED` : "\nall ok");
+process.exit(failures ? 1 : 0);
