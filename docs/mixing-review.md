@@ -344,7 +344,8 @@ sessions and notes, are never read.
   the panel shows the full notice). A stereo stop reason stays after the catalog
   reads that follow it, also a late answer from before the stop, until the
   listener starts again (play button or a note's time) or picks another
-  version. If the player
+  version. Such a late answer may load the withdrawn source again; the
+  server's refusal of it does not replace the reason either. If the player
   code itself cannot be downloaded, the panel says so; the next tap tries again,
   and leaving the track view clears the message.
   If only the

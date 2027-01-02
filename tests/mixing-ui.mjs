@@ -298,7 +298,9 @@ await check("a version withdrawn while the band plays it: stops, never plays on 
 // then Mika changes the share: the player must stop on its own check.
 // lateOld: back in view, the first catalog answer is one from before the
 // change (a read that was under way), and a second read follows it.
-async function hiddenStereoStop(change, text, { lateOld = false } = {}) {
+// gone: the change took the version away, so that old answer loads a source
+// the server now refuses.
+async function hiddenStereoStop(change, text, { lateOld = false, gone = false } = {}) {
   const panel = song(ap, "01");
   await panel.getByRole("group", { name: "Versionen" }).getByRole("button", { name: "V02", exact: true }).click();
   const shareBtn = panel.getByRole("button", { name: "Für Band freigeben" });
@@ -314,6 +316,7 @@ async function hiddenStereoStop(change, text, { lateOld = false } = {}) {
     if (a) a.loop = true;
     return !!a && !a.paused && a.currentTime > 0.3;
   }, null, { timeout: 15000 });
+  const oldSrc = (await audioState(bp)).src.split("#")[0];
   const oldCatalog = lateOld ? await bp.evaluate(async () => (await fetch("/api/mixing/catalog", { cache: "no-store" })).text()) : null;
   // The tab counts as hidden: the page reads no catalog any more.
   await bp.evaluate(() => Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" }));
@@ -337,38 +340,95 @@ async function hiddenStereoStop(change, text, { lateOld = false } = {}) {
   // Back in view the page reads the catalog and loads what is chosen now;
   // the reason for the stop stays until the next start.
   const isCatalog = (u) => u.pathname === "/api/mixing/catalog";
+  const reason = bPanel.locator(".mx-now[data-alert]", { hasText: text });
+  if (!oldCatalog) {
+    const answers = [];
+    const onRes = (r) => {
+      if (isCatalog(new URL(r.url()))) answers.push(r.status());
+    };
+    bp.on("response", onRes);
+    try {
+      await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      for (let i = 0; i < 100 && answers.length < 1; i++) await sleep(100);
+      assert(answers[0] === 200, "catalog answer when back in view: " + answers.join(","));
+    } finally {
+      bp.off("response", onRes);
+    }
+    await sleep(500);
+    assert((await reason.count()) === 1, "stop reason kept after the catalog read");
+    await bp.reload();
+    return;
+  }
+  // lateOld: the first read is held until the player has asked again, then
+  // answered with the catalog from before the change. The second read (asked
+  // for meanwhile, sent only after the first answer) is held until that old
+  // answer has loaded the old source again (gone: until that source failed
+  // with the server's refusal), then goes through to the server.
+  const gate = () => {
+    let open;
+    const p = new Promise((r) => (open = r));
+    return { p, open };
+  };
+  const first = gate();
+  const second = gate();
+  let served = 0;
   const answers = [];
   const onRes = (r) => {
-    if (isCatalog(new URL(r.url()))) answers.push(r.status());
+    if (!isCatalog(new URL(r.url()))) return;
+    answers.push(r.text().then((body) => ({ status: r.status(), body }), () => ({ status: r.status(), body: "" })));
   };
-  let served = 0;
-  const late = async (route) => {
-    if (++served > 1) return route.continue();
-    await sleep(600);
-    await route.fulfill({ status: 200, contentType: "application/json", body: oldCatalog });
+  const held = async (route) => {
+    const n = ++served;
+    if (n === 1) {
+      await first.p;
+      return route.fulfill({ status: 200, contentType: "application/json", body: oldCatalog });
+    }
+    if (n === 2) await second.p;
+    return route.continue();
   };
+  const v02 = (cat) => cat.songs.find((s) => s.code === "01")?.takes.flatMap((t) => t.entries).find((e) => e.code === "V02") ?? null;
   bp.on("response", onRes);
-  if (oldCatalog) await bp.route(isCatalog, late);
+  await bp.route(isCatalog, held);
   try {
     await bp.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    // While the late answer is on its way the player asks again.
-    if (oldCatalog) {
-      await sleep(150);
-      await bp.evaluate(() => window.dispatchEvent(new Event("mix:stale")));
-    }
-    const want = oldCatalog ? 2 : 1;
-    for (let i = 0; i < 100 && answers.length < want; i++) await sleep(100);
-    assert(answers.length >= want, `catalog answers when back in view: ${answers.length} of ${want}`);
+    for (let i = 0; i < 50 && served < 1; i++) await sleep(100);
+    assert(served === 1, "one catalog read under way when back in view: " + served);
+    // While it is under way the player asks again.
+    await bp.evaluate(() => window.dispatchEvent(new Event("mix:stale")));
+    await sleep(300);
+    assert(served === 1, "the second read waits for the first: " + served);
+    first.open();
+    for (let i = 0; i < 50 && served < 2; i++) await sleep(100);
+    assert(served === 2, "the second read follows the late old answer: " + served);
+    // The old answer loaded the old source again (gone: and it failed) ...
+    await bp.waitForFunction(({ src, gone }) => {
+      const a = document.querySelector(".mx-song[data-open] audio");
+      return !!a && (a.getAttribute("src") || "").split("#")[0] === src && (!gone || !!a.error);
+    }, { src: oldSrc, gone }, { timeout: 10000 });
+    await sleep(300);
+    // ... and the reason for the stop is still the one shown.
+    assert((await reason.count()) === 1, "stop reason kept after the late old answer" + (gone ? " and the failure of its source" : ""));
+    second.open();
+    for (let i = 0; i < 100 && answers.length < 2; i++) await sleep(100);
+    assert(answers.length >= 2, "catalog answers: " + answers.length);
+    const [a1, a2] = await Promise.all(answers.slice(0, 2));
+    assert(a1.status === 200 && a2.status === 200, `both catalog answers 200: ${a1.status}, ${a2.status}`);
+    const was = v02(JSON.parse(a1.body));
+    const now = v02(JSON.parse(a2.body));
+    assert(was, "the late old answer still lists V02");
+    if (gone) assert(!now, "the new answer lists no V02");
+    else assert(now && now.gen !== was.gen, "the new answer names another release of V02");
   } finally {
+    first.open();
+    second.open();
     bp.off("response", onRes);
-    if (oldCatalog) await bp.unroute(isCatalog, late);
+    await bp.unroute(isCatalog, held);
   }
   await sleep(500);
-  assert((await bPanel.locator(".mx-now[data-alert]", { hasText: text }).count()) === 1, "stop reason kept after the catalog read" + (oldCatalog ? "s (late old answer, then the new one)" : ""));
-  if (oldCatalog) {
-    const st = await audioState(bp);
-    assert(st && st.paused, "still stopped");
-  }
+  assert((await reason.count()) === 1, "stop reason kept after the late old answer and the new one");
+  const st = await audioState(bp);
+  assert(st && st.paused, "still stopped");
+  if (gone) assert(st.src.split("#")[0] !== oldSrc, "the withdrawn source is not held: " + st.src);
   await bp.reload();
 }
 const withdraw = async (panel) => {
@@ -395,6 +455,12 @@ if (canSkipAudio) {
     }, "neu freigegeben", { lateOld: true }),
   );
   await check("stereo in a hidden tab: a withdrawal stops it without any catalog read", () => hiddenStereoStop(withdraw, "nicht mehr freigegeben"));
+  // The late old answer loads the withdrawn source again; the server refuses
+  // it (404) before the second read: that error must not replace the reason.
+  // (Leaves V02 withdrawn, as the check before it did.)
+  await check("stereo stop after a withdrawal: a late old answer and its refused source keep the reason", () =>
+    hiddenStereoStop(withdraw, "nicht mehr freigegeben", { lateOld: true, gone: true }),
+  );
 }
 
 // ── Multitrack player: synthetic stems of the placeholder candidate T3-B ──

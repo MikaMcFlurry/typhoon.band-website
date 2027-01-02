@@ -1023,7 +1023,9 @@ export default function SongPanel({
             onError={() => {
               setWaiting(false);
               setPlaying(false);
-              if (loaded.current) setAudioError("Audio nicht verfügbar. Seite neu laden – eventuell wurde die Freigabe zurückgenommen.");
+              // A held stop reason stays: a late old catalog answer may load the
+              // refused source again, and its error must not replace the reason.
+              if (loaded.current && !stopKept.current) setAudioError("Audio nicht verfügbar. Seite neu laden – eventuell wurde die Freigabe zurückgenommen.");
             }}
           />
 
