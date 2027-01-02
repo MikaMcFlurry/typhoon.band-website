@@ -1,14 +1,27 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteStatus, Role } from "@/lib/mixing/types";
+import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
-import { fmtClock, fmtDate, getJson, send } from "./api";
+import { fmtClock, fmtDate, getJson, send, timeoutSignal } from "./api";
+import StemPanel from "./stems/StemPanel";
+import { preloadEngine, useStems } from "./stems/useStems";
 
 type Mode = "matched" | "original";
+type Playback = "stereo" | "stems";
 
 /** Where the admin wants the player to start (from the notes overview). */
 export type PlayerFocus = { songId: string; entryId: string; pos: number | null };
+
+// The band's stereo playback asks the server on its own (see the effect).
+const STEREO_CHECK_MS = 12_000;
+const CHECK_TIMEOUT_MS = 8_000;
+const STEREO_OFFLINE_MS = 90_000;
+const OFFLINE_MSG = "Keine Verbindung – Wiedergabe angehalten.";
+const GONE_MSG = "Diese Fassung ist nicht mehr freigegeben.";
+const CHANGED_MSG = "Diese Fassung wurde geändert oder neu freigegeben – Wiedergabe angehalten.";
+/** Asks MixApp to read the catalog again now (a version changed or is gone). */
+const catalogStale = () => window.dispatchEvent(new Event("mix:stale"));
 
 const KIND_LABEL: Record<ClientEntry["kind"], string | null> = {
   version: "Mix-Version",
@@ -25,6 +38,8 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
   abgelehnt: "Abgelehnt",
   erledigt: "Erledigt",
 };
+
+type ShareResult = { shared: Record<string, number>; changed: string[]; stems: Record<string, number>; stemsChanged: string[] };
 
 type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean };
 
@@ -52,13 +67,16 @@ export default function SongPanel({
   song,
   role,
   focus,
+  placeholder = false,
   onShared,
   onTitle,
 }: {
   song: ClientSong;
   role: Role;
   focus?: PlayerFocus | null;
-  onShared: (shared: Record<string, number>, changed: string[]) => void;
+  /** Test mode: enables the multitrack test hooks. */
+  placeholder?: boolean;
+  onShared: (shared: Record<string, number>, changed: string[], stems?: Record<string, number>, stemsChanged?: string[]) => void;
   onTitle: (songId: string, title: string) => void;
 }) {
   const admin = role === "admin";
@@ -99,19 +117,54 @@ export default function SongPanel({
   // ── Audio element ──────────────────────────────────────────────────────
   const rootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  // What the audio element holds: file id and the release of its version
+  // ("id#gen"). The same file under a new release (new import, or for a band
+  // member hidden and shared again) counts as another source.
   const loaded = useRef<string | null>(null);
+  const fileKeys = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const x of all) for (const f of [x.entry.main, x.entry.compare, ...x.entry.extras]) if (f) m.set(f.id, `${f.id}#${x.entry.gen}`);
+    return m;
+  }, [all]);
+  const fileKeysRef = useRef(fileKeys);
+  fileKeysRef.current = fileKeys;
   const pendingSeek = useRef<number | null>(null);
+  const stereoBtn = useRef<HTMLButtonElement>(null);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [waiting, setWaiting] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
+  // A stop that emptied the player keeps its reason until the listener starts
+  // again or loads something else, whatever catalog reads come in between
+  // (also a late answer that still shows the state before the stop).
+  const stopKept = useRef(false);
+
+  // ── Tracks ("Spuren"): the multitrack player of this version ───────────
+  const [playback, setPlayback] = useState<Playback>("stereo");
+  const st = useStems(entry?.id, entry?.stems, { debug: placeholder });
+  const stemsOn = playback === "stems" && !!entry?.stems;
+  // Stems withdrawn while they were chosen: back to stereo.
+  const hasStems = !!entry?.stems;
+  useEffect(() => {
+    if (!hasStems && playback === "stems") setPlayback("stereo");
+  }, [hasStems, playback]);
+  // A failed track view may rest on an old state of the version: read the
+  // catalog again now, so a changed or withdrawn version closes the player
+  // (see useStems) instead of failing again on "Erneut versuchen".
+  const stemsFailed = st.snap?.phase === "error";
+  useEffect(() => {
+    if (stemsFailed) catalogStale();
+  }, [stemsFailed]);
 
   /** Load a file; keeps the position and the play state (A/B switching). */
-  const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean } = {}) => {
+  const load = useCallback((fileId: string | null, opts: { keep?: boolean; at?: number; autoplay?: boolean; keepError?: boolean } = {}) => {
     const a = audioRef.current;
     if (!a) return;
-    setAudioError(null);
+    if (!opts.keepError) {
+      setAudioError(null);
+      stopKept.current = false;
+    }
     if (!fileId) {
       a.pause();
       a.removeAttribute("src");
@@ -123,7 +176,8 @@ export default function SongPanel({
     }
     const wasPlaying = !a.paused && !a.ended;
     const t = opts.at ?? (opts.keep ? a.currentTime : 0);
-    if (loaded.current === fileId) {
+    const key = fileKeysRef.current.get(fileId) ?? fileId;
+    if (loaded.current === key) {
       if (opts.at !== undefined) {
         a.currentTime = opts.at;
         setTime(opts.at);
@@ -131,7 +185,7 @@ export default function SongPanel({
       if (opts.autoplay && a.paused) a.play().catch(() => undefined);
       return;
     }
-    loaded.current = fileId;
+    loaded.current = key;
     pendingSeek.current = t > 0.05 ? t : null;
     const url = `/api/mixing/audio/${fileId}`;
     a.src = t > 0.05 ? `${url}#t=${t.toFixed(2)}` : url;
@@ -152,16 +206,160 @@ export default function SongPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The chosen version was withdrawn, or its files or its release changed
+  // (catalog refresh; the file id can stay the same): the stereo player must
+  // never go on with a source that is no longer the chosen one, nor play it
+  // under another version's name. Stop and load what is chosen now, from the
+  // start, without playing. While the tracks play, the stereo element waits
+  // paused; a source no listed release has any more is dropped there too, so
+  // going back to stereo (or to that version later) loads it fresh.
+  const fileId = file?.id ?? null;
+  const wantKey = fileId ? (fileKeys.get(fileId) ?? fileId) : null;
+  const shownId = entry?.id;
+  const shownTake = loc?.takeId;
+  useEffect(() => {
+    if (stemsOn) {
+      const held = loaded.current;
+      if (held && ![...fileKeys.values()].includes(held)) load(null);
+      return;
+    }
+    if (loaded.current === wantKey) return;
+    audioRef.current?.pause();
+    setPlaying(false);
+    // After a stop that emptied the player, its reason stays until the next start.
+    load(fileId, { keepError: stopKept.current });
+    if (shownId && shownId !== entryId) {
+      setEntryId(shownId);
+      if (shownTake) setTakeId(shownTake);
+    }
+  }, [wantKey, fileId, fileKeys, stemsOn, shownId, shownTake, entryId, load]);
+
+  // A band member's stereo playback asks the server itself, independent of
+  // the catalog reads and also in a hidden tab, where a fully buffered file
+  // would otherwise play on: at every start and then every 12 s it asks for
+  // the first byte of the file (8 s time limit). The answer names the
+  // version's release (X-Mix-Entry-Gen); any other value than the one the
+  // file was loaded under (new import, hide and re-share), or a refusal,
+  // stops the player and empties it. The last confirmed answer is kept per
+  // loaded source across pauses: without any answer for 90 s it pauses, and
+  // a new start after that owes an answer within the time limit. A start that
+  // still owes one (paused before it came) stops the next start at once; its
+  // check runs on, and an answer lets the start after that play.
+  // Answers count for the source they were asked about. A yes counts only when
+  // no newer answer for it came first, and from when it was asked. A refusal,
+  // another release or a sign-out counts whenever it comes, even after a newer
+  // yes: the server may check requests in any order, and a refused source never
+  // becomes valid again (a new share is a new release). Answers count also
+  // after a pause or a forced stop: a yes then lets the next start play, a
+  // refusal or another release still empties the player.
+  const stereoOk = useRef<{ key: string | null; at: number; owed: boolean; seen: number }>({ key: null, at: 0, owed: false, seen: 0 });
+  const stereoAsk = useRef(0);
+  useEffect(() => {
+    if (admin || stemsOn || !playing || !fileId) return;
+    let over = false;
+    let busy = false;
+    const halt = (msg: string, drop: boolean) => {
+      over = true;
+      audioRef.current?.pause();
+      setPlaying(false);
+      if (drop) {
+        load(null);
+        stopKept.current = true;
+        // The next Play needs the new state of this version, not the one held here.
+        catalogStale();
+      }
+      setAudioError(msg);
+    };
+    const check = async (start: boolean) => {
+      const held = loaded.current;
+      if (busy || over || !held || !held.startsWith(`${fileId}#`)) return;
+      if (stereoOk.current.key !== held) stereoOk.current = { key: held, at: Date.now(), owed: false, seen: 0 };
+      if (start && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) {
+        if (stereoOk.current.owed) halt(OFFLINE_MSG, false);
+        stereoOk.current.owed = true;
+      }
+      busy = true;
+      const n = ++stereoAsk.current;
+      const asked = Date.now();
+      try {
+        const res = await fetch(`/api/mixing/audio/${fileId}`, {
+          headers: { Range: "bytes=0-0" },
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: timeoutSignal(CHECK_TIMEOUT_MS),
+        });
+        await res.body?.cancel().catch(() => undefined);
+        const refused = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409 || res.status === 410;
+        if (res.ok || refused) {
+          if (loaded.current !== held || stereoOk.current.key !== held) return;
+          if (res.ok && res.headers.get("X-Mix-Entry-Gen") === held.slice(fileId.length + 1)) {
+            if (n < stereoOk.current.seen) return;
+            stereoOk.current = { key: held, at: asked, owed: false, seen: n };
+            setAudioError((e) => (e === OFFLINE_MSG ? null : e));
+            return;
+          }
+          stereoOk.current.seen = Math.max(stereoOk.current.seen, n);
+          if (res.ok) return halt(CHANGED_MSG, true);
+          if (res.status === 401) {
+            halt("Abgemeldet.", true);
+            window.dispatchEvent(new Event("mix:signed-out"));
+            return;
+          }
+          return halt(GONE_MSG, true);
+        }
+      } catch {
+        // No answer: counts as none (time limit below).
+      } finally {
+        busy = false;
+      }
+      if (!over && stereoOk.current.key === held && Date.now() - stereoOk.current.at > STEREO_OFFLINE_MS) halt(OFFLINE_MSG, false);
+    };
+    void check(true);
+    const id = setInterval(() => void check(false), STEREO_CHECK_MS);
+    return () => {
+      over = true;
+      clearInterval(id);
+    };
+  }, [admin, stemsOn, playing, fileId, load]);
+
   function select(nextId: string, opts: { at?: number; autoplay?: boolean } = {}) {
     const next = all.find((x) => x.entry.id === nextId);
     if (!next) return;
+    if (nextId === entryId && stemsOn) return;
+    // Another version plays in stereo again, from where the tracks were.
+    const fromStems = stemsOn ? { at: st.now(), autoplay: !!st.snap?.playing } : {};
+    if (stemsOn) st.close();
+    setPlayback("stereo");
     if (nextId !== entryId) {
       setPrevId(entryId);
       setEntryId(nextId);
       setTakeId(next.takeId);
     }
     setExtraId(null);
-    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep: true, ...opts });
+    load(fileFor(next.entry, mode, null).file?.id ?? null, { keep: true, ...fromStems, ...opts });
+  }
+
+  /** Stereo file or the tracks; the position carries over. */
+  function choosePlayback(p: Playback) {
+    if (!entry?.stems || p === playback) return;
+    const a = audioRef.current;
+    if (p === "stems") {
+      const at = a?.currentTime ?? time;
+      const was = !!a && !a.paused && !a.ended;
+      a?.pause();
+      setPlayback("stems");
+      void preloadEngine().catch(() => undefined);
+      if (st.engine) st.load({ at, play: was });
+      else st.seek(at);
+    } else {
+      const at = st.now();
+      const was = !!st.snap?.playing;
+      // Also cancels a start that is still waiting for the engine code, so
+      // the tracks can never begin on top of the stereo file.
+      st.close();
+      setPlayback("stereo");
+      load(file?.id ?? null, { at, autoplay: was });
+    }
   }
 
   function chooseTake(id: string) {
@@ -184,14 +382,20 @@ export default function SongPanel({
   }
 
   function togglePlay() {
+    if (stemsOn) return st.toggle();
     const a = audioRef.current;
     if (!a || !file) return;
     if (!loaded.current) load(file.id);
-    if (a.paused) a.play().catch(() => setAudioError("Wiedergabe nicht möglich."));
-    else a.pause();
+    if (a.paused) {
+      // A kept stop reason goes with the new start (the offline notice clears on the server's answer).
+      stopKept.current = false;
+      setAudioError((e) => (e === OFFLINE_MSG ? e : null));
+      a.play().catch(() => setAudioError("Wiedergabe nicht möglich."));
+    } else a.pause();
   }
 
   function seekTo(t: number) {
+    if (stemsOn) return st.seek(Math.max(0, t));
     const a = audioRef.current;
     if (!a) return;
     const max = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - 0.05 : t;
@@ -202,8 +406,15 @@ export default function SongPanel({
   /** Jump to a note: right version, right place, and play. */
   function playNote(n: ClientNote) {
     const at = n.pos ?? 0;
-    if (n.entryId === entry?.id) {
-      seekTo(at);
+    if (n.entryId === entry?.id && stemsOn) {
+      st.seek(at);
+      st.play();
+    } else if (n.entryId === entry?.id) {
+      // Like the play button: an emptied player loads again, a kept stop reason goes.
+      if (!loaded.current && file) load(file.id, { at });
+      else seekTo(at);
+      stopKept.current = false;
+      setAudioError((e) => (e === OFFLINE_MSG ? e : null));
       audioRef.current?.play().catch(() => undefined);
     } else {
       select(n.entryId, { at, autoplay: true });
@@ -215,19 +426,50 @@ export default function SongPanel({
   const [ratings, setRatings] = useState<ClientRatings>({});
   const [fbError, setFbError] = useState<string | null>(null);
   // keepError: reading back after a failed write keeps that error visible.
+  // Only the answer to the latest request is applied (an older answer may
+  // still show what was withdrawn in between).
+  const fbTicket = useRef(0);
+  // The release of every listed version (stereo files and tracks) when the
+  // notes on screen were asked for. A band member sees a version's notes only
+  // while it is still the same release, so a re-share or new tracks under the
+  // same version hide the old notes at once, also when reading them again
+  // fails, until a fresh answer arrives.
+  const releaseOf = useMemo(
+    () => new Map<string, string>(all.map((x): [string, string] => [x.entry.id, `${x.entry.gen}:${x.entry.stems?.gen ?? "-"}`])),
+    [all],
+  );
+  const releaseRef = useRef(releaseOf);
+  releaseRef.current = releaseOf;
+  const [notesFor, setNotesFor] = useState<Map<string, string>>(() => new Map());
   const loadFeedback = useCallback(async (keepError = false) => {
+    const ticket = ++fbTicket.current;
+    const asked = releaseRef.current;
     try {
       const data = await getJson<{ notes: ClientNote[]; ratings: ClientRatings }>(`/api/mixing/feedback?song=${song.id}`);
+      if (ticket !== fbTicket.current) return;
       setNotes(data.notes);
+      setNotesFor(asked);
       setRatings(data.ratings);
       if (!keepError) setFbError(null);
     } catch (e) {
+      if (ticket !== fbTicket.current) return;
       setFbError(e instanceof Error ? e.message : "Feedback nicht ladbar.");
     }
   }, [song.id]);
+  // What may be seen changes with every share (catalog refresh): read the
+  // notes again, so withdrawn ones disappear without reloading the page.
+  const visibleKey = useMemo(() => [...releaseOf].map(([id, r]) => `${id}:${r}`).join("|"), [releaseOf]);
   useEffect(() => {
     void loadFeedback();
-  }, [loadFeedback]);
+  }, [loadFeedback, visibleKey]);
+  // A band member sees notes only on versions listed right now, under the
+  // release they were read for, and notes made on the tracks only while the
+  // tracks are there. The server filters the same way; this also holds until
+  // it answers and when reading the notes again fails.
+  const withStems = useMemo(() => new Set(all.filter((x) => x.entry.stems).map((x) => x.entry.id)), [all]);
+  const seenNotes = admin
+    ? notes
+    : notes.filter((n) => releaseOf.has(n.entryId) && notesFor.get(n.entryId) === releaseOf.get(n.entryId) && (n.mode !== "stems" || withStems.has(n.entryId)));
 
   const rating = entry ? ratings[entry.id] : undefined;
   // A tap shows at once; quick taps are sent one after another, so the last
@@ -259,7 +501,7 @@ export default function SongPanel({
   const [cat, setCat] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const nowPos = () => audioRef.current?.currentTime ?? time;
+  const nowPos = () => (stemsOn ? st.now() : (audioRef.current?.currentTime ?? time));
   function capturePin() {
     if (pinAt !== null || text.trim()) return;
     const t = nowPos();
@@ -268,6 +510,41 @@ export default function SongPanel({
       setWithTime(true);
     }
   }
+  /** What was actually playing (a version with only a level-matched file is "matched"). */
+  function noteMode(): NoteMode {
+    if (!entry) return null;
+    if (stemsOn) {
+      if (st.snap?.view !== "master") return "stems";
+      const m = entry.stems?.master;
+      return !m ? null : m.id === entry.compare?.id ? "matched" : "original";
+    }
+    return extraId || !file ? null : file.id === entry.compare?.id ? "matched" : "original";
+  }
+
+  // The listener's fader settings as a note for Mika (never applied anywhere).
+  const [suggest, setSuggest] = useState<"idle" | "saving" | "saved">("idle");
+  // Shown next to the button: the general feedback error sits far below.
+  const [suggestError, setSuggestError] = useState<string | null>(null);
+  const stMix = st.mix;
+  const curEntryId = entry?.id;
+  useEffect(() => {
+    setSuggest("idle");
+    setSuggestError(null);
+  }, [stMix, curEntryId]);
+  async function saveSuggestion(textValue: string) {
+    if (!entry || suggest !== "idle") return;
+    setSuggest("saving");
+    setSuggestError(null);
+    try {
+      await send("/api/mixing/feedback", { entryId: entry.id, kind: "note", text: textValue, pos: null, cat: "Balance & Raum", mode: "stems" });
+      setSuggest("saved");
+      await loadFeedback();
+    } catch (err) {
+      setSuggest("idle");
+      setSuggestError(err instanceof Error ? err.message : "Nicht gespeichert.");
+    }
+  }
+
   async function addNote(e: React.FormEvent) {
     e.preventDefault();
     if (!entry || saving || text.trim().length < 2) return;
@@ -280,8 +557,7 @@ export default function SongPanel({
         text,
         pos: withTime ? (pinAt ?? nowPos()) : null,
         cat: cat || null,
-        // What was actually playing (a version with only a level-matched file is "matched").
-        mode: extraId || !file ? null : file.id === entry.compare?.id ? "matched" : "original",
+        mode: noteMode(),
       });
       setText("");
       setPinAt(null);
@@ -320,8 +596,13 @@ export default function SongPanel({
   }
 
   const [noteScope, setNoteScope] = useState<"entry" | "all">("entry");
-  const shownNotes = notes.filter((n) => noteScope === "all" || n.entryId === entry?.id);
-  const markers = duration > 0 ? notes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= duration) : [];
+  const shownNotes = seenNotes.filter((n) => noteScope === "all" || n.entryId === entry?.id);
+  // What the transport shows: the stereo file or the tracks.
+  const curTime = stemsOn ? st.time : time;
+  const curDuration = stemsOn ? (st.snap?.duration ?? entry?.stems?.duration ?? 0) : duration;
+  const curPlaying = stemsOn ? !!st.snap?.playing : playing;
+  const curWaiting = stemsOn ? !!st.snap?.waiting : waiting;
+  const markers = curDuration > 0 ? seenNotes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
   const codeOf = (id: string) => all.find((x) => x.entry.id === id)?.entry.code ?? "?";
 
   // ── Admin: share + title ───────────────────────────────────────────────
@@ -332,11 +613,27 @@ export default function SongPanel({
     setShareBusy(true);
     setAdminError(null);
     try {
-      const res = await send<{ shared: Record<string, number>; changed: string[] }>(
+      const res = await send<ShareResult>(
         "/api/mixing/admin/share",
         entry.shared ? { entryId: entry.id, shared: false } : { entryId: entry.id, shared: true, rev: entry.rev },
       );
-      onShared(res.shared, res.changed);
+      onShared(res.shared, res.changed, res.stems, res.stemsChanged);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+  async function toggleStemsShare() {
+    if (!entry?.stems || shareBusy) return;
+    setShareBusy(true);
+    setAdminError(null);
+    try {
+      const res = await send<ShareResult>(
+        "/api/mixing/admin/share",
+        entry.stems.shared ? { entryId: entry.id, stems: false } : { entryId: entry.id, stems: true, stemsRev: entry.stems.rev },
+      );
+      onShared(res.shared, res.changed, res.stems, res.stemsChanged);
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Nicht gespeichert.");
     } finally {
@@ -379,6 +676,14 @@ export default function SongPanel({
 
   if (!entry) return null;
   const hasBoth = !!(entry.main && entry.compare);
+  const stemView = st.snap?.view ?? "stems";
+  const masterPending = !!st.snap?.wantMaster && stemView !== "master";
+  const masterPct = st.snap?.master.total ? Math.floor((st.snap.master.loaded / st.snap.master.total) * 100) : 0;
+  const canPlay = stemsOn ? st.snap?.phase !== "error" : !!file;
+  // Why playback stopped or cannot start, also in the dock while the panel is
+  // scrolled away. The tracks' only notice is their offline pause; the dock
+  // gives it in short, the panel in full.
+  const nowAlert = stemsOn ? (st.snap?.error ?? (st.snap?.notice ? OFFLINE_MSG : null) ?? st.codeError) : audioError;
   const onlyFile = entry.main ?? entry.compare;
   const ratingHint = `rs-${song.id}`;
 
@@ -507,10 +812,58 @@ export default function SongPanel({
                 </button>
               </div>
             )}
+            {admin && entry.stems && (
+              <div className="mx-share mt-2">
+                <p className="mono text-chalk-2">
+                  {entry.stems.shared
+                    ? `Spuren für die Band freigegeben seit ${fmtDate(entry.stems.sharedAt)}`
+                    : entry.stems.changed
+                      ? "Spuren seit der Freigabe geändert – für die Band verborgen. Neu anhören, dann erneut freigeben."
+                      : entry.shared
+                        ? "Spuren nicht freigegeben – die Band hört nur Stereo."
+                        : "Spuren: erst die Version freigeben, dann die Spuren extra."}
+                </p>
+                {(entry.shared || entry.stems.shared) && (
+                  <button type="button" className={entry.stems.shared ? "btn-line btn-sm" : "btn-tape btn-sm"} onClick={toggleStemsShare} disabled={shareBusy}>
+                    {entry.stems.shared ? "Spuren-Freigabe zurücknehmen" : "Spuren freigeben"}
+                  </button>
+                )}
+              </div>
+            )}
             {adminError && <p className="st-field-error mt-2">{adminError}</p>}
           </div>
 
-          {hasBoth ? (
+          {entry.stems && (
+            <div className="mx-seg mt-5" role="group" aria-label="Wiedergabe">
+              <button type="button" ref={stereoBtn} aria-pressed={!stemsOn} onClick={() => choosePlayback("stereo")}>
+                Stereo
+              </button>
+              <button type="button" aria-pressed={stemsOn} onClick={() => choosePlayback("stems")} onPointerEnter={() => void preloadEngine().catch(() => undefined)}>
+                Spuren · {entry.stems.tracks.length}
+              </button>
+            </div>
+          )}
+
+          {st.stale && (
+            <p className="mx-hint mx-warn mt-3" role="status" data-testid="stems-stale">
+              Die Spuren wurden geändert oder sind nicht mehr freigegeben.{entry.stems ? " Zum Weiterhören neu laden." : ""}
+            </p>
+          )}
+
+          {stemsOn && entry.stems ? (
+            <StemPanel
+              stems={entry.stems}
+              st={st}
+              onExit={() => {
+                choosePlayback("stereo");
+                // The panel with the focused button goes away.
+                stereoBtn.current?.focus();
+              }}
+              onSuggest={(t) => void saveSuggestion(t)}
+              suggest={suggest}
+              suggestError={suggestError}
+            />
+          ) : hasBoth ? (
             <>
               <div className="mx-seg mt-5" role="group" aria-label="Lautstärke-Abgleich">
                 <button type="button" aria-pressed={mode === "matched" && !extraId} onClick={() => chooseMode("matched")}>
@@ -540,7 +893,7 @@ export default function SongPanel({
             </p>
           )}
 
-          {entry.extras.length > 0 && (
+          {!stemsOn && entry.extras.length > 0 && (
             <div className="mt-4">
               <h3 className="mono-cap text-chalk-2">Weitere Dateien</h3>
               <div className="mx-row mt-2">
@@ -561,16 +914,32 @@ export default function SongPanel({
           <div className="mx-transport" role="region" aria-label={`Player ${song.code}`}>
             <div className="shell mx-transport-inner">
               <div className="mx-transport-row">
-                <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!file} aria-label={playing ? "Pause" : "Abspielen"}>
-                  {playing ? <PauseIcon /> : <PlayIcon />}
+                <button type="button" className="ctl ctl-play" onClick={togglePlay} disabled={!canPlay} aria-label={curPlaying ? "Pause" : "Abspielen"}>
+                  {curPlaying ? <PauseIcon /> : <PlayIcon />}
                 </button>
-                <button type="button" className="ctl" onClick={() => seekTo(time - 5)} disabled={!file} aria-label="5 Sekunden zurück">
+                <button type="button" className="ctl" onClick={() => seekTo(nowPos() - 5)} disabled={!canPlay} aria-label="5 Sekunden zurück">
                   <span className="mono">−5</span>
                 </button>
-                <button type="button" className="ctl" onClick={() => seekTo(time + 5)} disabled={!file} aria-label="5 Sekunden vor">
+                <button type="button" className="ctl" onClick={() => seekTo(nowPos() + 5)} disabled={!canPlay} aria-label="5 Sekunden vor">
                   <span className="mono">+5</span>
                 </button>
-                {canAB && (
+                {stemsOn && entry.stems?.master ? (
+                  <button
+                    type="button"
+                    className="mx-ab"
+                    // While the master still loads, a second tap stays with the tracks.
+                    onClick={() => st.setView(masterPending || stemView === "master" ? "stems" : "master")}
+                    disabled={!st.snap || st.snap.phase === "error" || st.snap.master.state === "unusable"}
+                    aria-label={
+                      masterPending
+                        ? "Stereo-Master lädt – tippen, um bei den Spuren zu bleiben"
+                        : `Zwischen Spuren-Summe und Stereo-Master umschalten, jetzt: ${stemView === "master" ? "Stereo-Master" : "Spuren"}`
+                    }
+                  >
+                    <span className="mono-cap">A/B</span>
+                    <span className="mono">{masterPending ? `Master ${masterPct} %` : stemView === "master" ? "Master ⇄ Spuren" : "Spuren ⇄ Master"}</span>
+                  </button>
+                ) : !stemsOn && canAB && (
                   <button
                     type="button"
                     className="mx-ab"
@@ -595,31 +964,42 @@ export default function SongPanel({
               </div>
               <div className="mx-seekwrap">
                 <span className="mono mx-time" aria-hidden="true">
-                  {fmtClock(time)}
+                  {fmtClock(curTime)}
                 </span>
                 <div className="mx-seek">
                   <input
                     type="range"
                     min={0}
-                    max={duration || 0}
+                    max={curDuration || 0}
                     step={0.1}
-                    value={Math.min(time, duration || 0)}
+                    value={Math.min(curTime, curDuration || 0)}
                     onChange={(e) => seekTo(Number(e.target.value))}
-                    disabled={!duration}
+                    disabled={!curDuration || !canPlay}
                     aria-label="Position"
-                    aria-valuetext={`${fmtClock(time)} von ${fmtClock(duration)}`}
-                    style={{ "--fill": duration ? `${(time / duration) * 100}%` : "0%" } as React.CSSProperties}
+                    aria-valuetext={`${fmtClock(curTime)} von ${fmtClock(curDuration)}`}
+                    style={{ "--fill": curDuration ? `${(curTime / curDuration) * 100}%` : "0%" } as React.CSSProperties}
                   />
                   {markers.map((n) => (
-                    <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / duration) * 100}%` }} aria-hidden="true" />
+                    <span key={n.id} className="mx-tick" style={{ left: `${((n.pos ?? 0) / curDuration) * 100}%` }} aria-hidden="true" />
                   ))}
                 </div>
                 <span className="mono mx-time" aria-hidden="true">
-                  {fmtClock(duration || null)}
+                  {fmtClock(curDuration || null)}
                 </span>
               </div>
-              <p className="mx-hint mx-now" aria-live="polite">
-                {audioError ?? (waiting ? "Lädt …" : file ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}` : "Keine Hördatei")}
+              <p className="mx-hint mx-now" aria-live="polite" data-alert={nowAlert ? "yes" : undefined}>
+                {nowAlert ??
+                  (stemsOn
+                    ? curWaiting
+                      ? "Lädt …"
+                      : masterPending
+                        ? "Stereo-Master lädt …"
+                        : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`
+                    : waiting
+                      ? "Lädt …"
+                      : file
+                        ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}`
+                        : "Keine Hördatei")}
               </p>
             </div>
           </div>
@@ -643,7 +1023,9 @@ export default function SongPanel({
             onError={() => {
               setWaiting(false);
               setPlaying(false);
-              if (loaded.current) setAudioError("Audio nicht verfügbar. Seite neu laden – eventuell wurde die Freigabe zurückgenommen.");
+              // A held stop reason stays: a late old catalog answer may load the
+              // refused source again, and its error must not replace the reason.
+              if (loaded.current && !stopKept.current) setAudioError("Audio nicht verfügbar. Seite neu laden – eventuell wurde die Freigabe zurückgenommen.");
             }}
           />
 
@@ -720,12 +1102,12 @@ export default function SongPanel({
                 }}
               />
               <span>
-                An Stelle <span className="mono">{fmtClock(pinAt ?? time)}</span> anheften
+                An Stelle <span className="mono">{fmtClock(pinAt ?? curTime)}</span> anheften
               </span>
             </label>
-            {withTime && pinAt !== null && Math.abs(time - pinAt) >= 1 && (
+            {withTime && pinAt !== null && Math.abs(curTime - pinAt) >= 1 && (
               <button type="button" className="mx-linkbtn" onClick={() => setPinAt(nowPos())}>
-                Auf jetzt setzen ({fmtClock(time)})
+                Auf jetzt setzen ({fmtClock(curTime)})
               </button>
             )}
             <fieldset className="st-choices mt-3">

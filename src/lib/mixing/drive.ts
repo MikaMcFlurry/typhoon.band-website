@@ -126,13 +126,18 @@ export class DriveSource implements Source {
       await res.body?.cancel().catch(() => undefined);
       throw Error("Drive audio unavailable");
     }
+    // Drive sends the file's modification time (whole seconds); it matches
+    // the listing's time, so a file replaced after the import is recognised
+    // even when its size stayed the same.
+    const lm = Date.parse(res.headers.get("last-modified") ?? "");
+    const modified = Number.isFinite(lm) ? lm : undefined;
     if (res.status === 206) {
       const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
       if (!m) {
         await res.body.cancel().catch(() => undefined);
         throw Error("Drive range missing");
       }
-      return { status: 206, body: res.body, start: Number(m[1]), end: Number(m[2]), total: Number(m[3]), type };
+      return { status: 206, body: res.body, start: Number(m[1]), end: Number(m[2]), total: Number(m[3]), type, modified };
     }
     const total = Number(res.headers.get("content-length") ?? 0);
     if (range || !Number.isSafeInteger(total) || total <= 0) {
@@ -141,6 +146,6 @@ export class DriveSource implements Source {
       await res.body.cancel().catch(() => undefined);
       throw Error("Drive range ignored");
     }
-    return { status: 200, body: res.body, start: 0, end: total - 1, total, type };
+    return { status: 200, body: res.body, start: 0, end: total - 1, total, type, modified };
   }
 }

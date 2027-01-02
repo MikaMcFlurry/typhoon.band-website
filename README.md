@@ -216,6 +216,8 @@ WEBSITE_FROM_EMAIL                # must be a Resend-verified domain
 MIXING_STORE_DIR                  # LOCAL ONLY: enables /mixing with file storage
 MIXING_SOURCE                     # LOCAL ONLY: placeholder (default) | drive
 MIXING_SETUP_TOKEN_SHA256         # LOCAL ONLY: digest of a local setup token
+MIXING_STEM_FIXTURES              # LOCAL ONLY: synthetic multitrack fixtures folder
+MIXING_PLACEHOLDER_REPLACED       # LOCAL TESTS ONLY: JSON list of placeholder ids served as replaced
 ```
 
 Production `/mixing` needs no new variables (see
@@ -539,6 +541,12 @@ folder's own link sharing is unchanged: whoever has the Drive link can still ope
 directly (see the known limit in the docs). Data
 lives in a private Supabase bucket `mix-review` that only the service role can reach.
 Vercel previews keep the area disabled. Locally it uses placeholder tones.
+
+Versions whose audio owner delivered separately exported tracks (a `Spuren` folder with a
+`Spuren.json` manifest) also get a multitrack player. All tracks play sample-exact from
+one audio clock, with mute, solo, per-track level, pan and A/B against the unchanged
+stereo master. Fader settings are only the listener's own view. The band gets the
+tracks only through their own share, which is bound to the version share.
 
 Finished production mixes can come from a second, separate Drive folder. Mika names it
 once through an admin-only route, and only finished sets are imported. Each one shows up

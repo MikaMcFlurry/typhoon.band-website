@@ -70,7 +70,7 @@ async function catalog() {
   return { src, catalog };
 }
 
-function session(role, name = role === "admin" ? "Mika" : "Jonas") {
+function session(role, name = role === "admin" ? "Mika" : "Bandtest") {
   return { role, name, nameKey: "k-" + name.toLowerCase(), created: 0, expires: Date.now() + 1e6, hash: "h" };
 }
 
@@ -407,7 +407,7 @@ test("sessions: role bound to the server record, band sessions can be ended", as
   const store = new MemoryStore();
   await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: BAND_PW, root: "r" });
   const acc = await readAccess(store);
-  const b = await createSession(store, "band", "Jonas", acc);
+  const b = await createSession(store, "band", "Bandtest", acc);
   const a = await createSession(store, "admin", "Mika", acc);
   assert.equal((await readSession(store, b.cookie)).role, "band");
   assert.equal((await readSession(store, a.cookie)).role, "admin");
@@ -438,7 +438,7 @@ test("band sessions are capped; stale ones are pruned first", async () => {
   const store = new MemoryStore();
   await initAccess(store, { adminPassword: ADMIN_PW, bandPassword: BAND_PW, root: "r" });
   const acc = await readAccess(store);
-  for (let i = 0; i < BAND_SESSION_CAP; i++) await createSession(store, "band", "Jonas", acc);
+  for (let i = 0; i < BAND_SESSION_CAP; i++) await createSession(store, "band", "Bandtest", acc);
   assert.equal(await sessionRoom(store, "band"), false, "cap reached");
   assert.equal(await sessionRoom(store, "admin"), true, "admin login is never blocked by band sessions");
   assert.equal((await listSessions(store, "band")).length, BAND_SESSION_CAP);
@@ -468,7 +468,7 @@ test("housekeeping removes old markers within its time budget", async () => {
 });
 
 test("names and login rate limit", async () => {
-  assert.equal(cleanName("  Jonas  "), "Jonas");
+  assert.equal(cleanName("  Bandtest  "), "Bandtest");
   assert.equal(cleanName("Ö"), null);
   assert.equal(cleanName("<script>"), null);
   assert.equal(cleanName("x".repeat(41)), null);
@@ -778,7 +778,7 @@ test("reading a long feedback log returns every event, also past the cache size"
   const store = new MemoryStore();
   const total = 50001;
   for (let i = 1; i <= total; i++) {
-    const ev = { id: "n" + i, songId: song.id, entryId: e.id, seq: i, at: i, by: "Jonas", byRole: "band", byKey: "k-jonas", t: "note", text: "x" + i, pos: null, cat: null, mode: null };
+    const ev = { id: "n" + i, songId: song.id, entryId: e.id, seq: i, at: i, by: "Bandtest", byRole: "band", byKey: "k-bandtest", t: "note", text: "x" + i, pos: null, cat: null, mode: null };
     await putJSON(store, `fb/${song.id}/${String(i).padStart(10, "0")}.json`, ev);
   }
   const events = await loadSongEvents(store, song.id);

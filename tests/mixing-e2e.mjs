@@ -111,7 +111,7 @@ if (phase === "phase1") {
   });
 
   await login(admin, "admin", ADMIN_PW);
-  await login(band, "band", BAND_PW, "Jonas Test");
+  await login(band, "band", BAND_PW, "Band Test");
 
   await check("admin import: all versions in admin view, all hidden", async () => {
     const sync = await admin.req("/api/mixing/admin/sync", { method: "POST", body: {} });
@@ -197,7 +197,7 @@ if (phase === "phase1") {
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: v01.entry.id, kind: "rating", value: 9 } })).status, 400);
     const fb = await json(await band.req(`/api/mixing/feedback?song=${songId}`));
     assert.equal(fb.notes.length, 1);
-    assert.equal(fb.notes[0].by, "Jonas Test");
+    assert.equal(fb.notes[0].by, "Band Test");
     assert.equal(fb.notes[0].status, undefined);
     assert.equal(fb.ratings[v01.entry.id].mine, 4);
   });
@@ -227,8 +227,210 @@ if (phase === "phase1") {
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: v01.entry.id, kind: "rating", value: 2 } })).status, 404);
   });
 
+  // The placeholder source serves the ids in this file as replaced in the
+  // folder after the import (same name and size, new Last-Modified).
+  const REPLACED = process.env.MIXING_E2E_REPLACED ?? "";
+  const { writeFileSync: writeReplaced } = await import("node:fs");
+  const replace = (ids) => writeReplaced(REPLACED, JSON.stringify(ids));
+
+  await check("a file replaced in the folder after the import is refused until read in again", async () => {
+    assert.ok(REPLACED, "MIXING_E2E_REPLACED not set (the server needs MIXING_PLACEHOLDER_REPLACED)");
+    // V01 was shared and listened to before, so its files are bound.
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true, rev: v01.entry.rev } })).status, 200);
+    const get = (c) => c.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=0-1023" } });
+    const before = await get(band);
+    assert.equal(before.status, 206);
+    const tag = before.headers.get("x-mix-file");
+    assert.match(tag ?? "", /^[0-9a-f]{16}$/, "file tag header");
+    await before.arrayBuffer();
+    replace(["ph-s1-v01-c"]);
+    try {
+      assert.equal((await get(band)).status, 409, "band");
+      assert.equal((await get(admin)).status, 409, "admin");
+      assert.equal((await band.req(`/api/mixing/audio/${v01.entry.compare.id}`, { headers: { range: "bytes=4096-" } })).status, 409, "also later ranges");
+      // Sharing again binds nothing new: the replaced file blocks the share.
+      const again = await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: true, rev: v01.entry.rev } });
+      assert.equal(again.status, 409, "share refused while a file is replaced");
+      assert.match((await again.json()).error ?? "", /ersetzt/);
+    } finally {
+      replace([]);
+    }
+    const after = await get(band);
+    assert.equal(after.status, 206, "the original file plays again");
+    assert.equal(after.headers.get("x-mix-file"), tag);
+    await after.arrayBuffer();
+    // V02: listened to by the admin, replaced, then shared -> refused.
+    const v02get = await admin.req(`/api/mixing/audio/${v02.entry.main.id}`, { headers: { range: "bytes=0-1023" } });
+    assert.equal(v02get.status, 206);
+    await v02get.arrayBuffer();
+    replace(["ph-s1-v02-m"]);
+    try {
+      assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true, rev: v02.entry.rev } })).status, 409);
+      assert.ok(!entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === v02.entry.id), "V02 stays hidden");
+    } finally {
+      replace([]);
+    }
+    assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v01.entry.id, shared: false } })).status, 200);
+  });
+
+  // A share stored before source bindings existed (no `bound` mark) is no
+  // approval: nothing the admin does without sharing again (listening binds
+  // the file as it is now) may reach the band under it.
+  await check("a share from before source bindings is not valid until shared again", async () => {
+    const STORE = process.env.MIXING_E2E_STORE ?? "";
+    assert.ok(STORE, "MIXING_E2E_STORE not set");
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    // A version nobody fetched yet (no binding for its files).
+    const legacy = entries(await adminCatalog()).find((x) => x.song.code === "02" && x.entry.main && !x.entry.shared);
+    assert.ok(legacy, "unfetched version in song 02");
+    mkdirSync(join(STORE, "share"), { recursive: true });
+    const doc = join(STORE, "share", `${legacy.entry.id}.json`);
+    writeFileSync(doc, JSON.stringify({ at: Date.now(), sig: legacy.entry.rev }));
+    const listed = async () => entries(await json(await band.req("/api/mixing/catalog"))).some((x) => x.entry.id === legacy.entry.id);
+    try {
+      assert.equal(await listed(), false, "band: not listed");
+      const get = (c) => c.req(`/api/mixing/audio/${legacy.entry.main.id}`, { headers: { range: "bytes=0-1023" } });
+      assert.equal((await get(band)).status, 404, "band: hidden");
+      const ae = entries(await adminCatalog()).find((x) => x.entry.id === legacy.entry.id).entry;
+      assert.equal(ae.shared, false, "admin: not shared");
+      assert.equal(ae.changed, true, "admin: shown as changed since the approval");
+      const a = await get(admin);
+      assert.equal(a.status, 206, "admin listens (this binds the file)");
+      await a.arrayBuffer();
+      assert.equal((await get(band)).status, 404, "band: still hidden after the admin listened");
+      assert.equal(await listed(), false);
+      // Sharing again makes it a valid approval.
+      assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: legacy.entry.id, shared: true, rev: legacy.entry.rev } })).status, 200);
+      assert.equal(await listed(), true, "band: listed after sharing again");
+      const b = await get(band);
+      assert.equal(b.status, 206, "band: plays after sharing again");
+      await b.arrayBuffer();
+    } finally {
+      await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: legacy.entry.id, shared: false } });
+      rmSync(doc, { force: true });
+    }
+  });
+
   await check("leave V02 shared for the restart check", async () => {
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: v02.entry.id, shared: true, rev: v02.entry.rev } })).status, 200);
+  });
+
+  // Multitrack: the synthetic stems of the placeholder candidate T3-B
+  // (served only when the server runs with MIXING_STEM_FIXTURES).
+  let t3bId = "";
+  let stemId = "";
+  await check("stems: band gets them only through their own share, bound to the version share", async () => {
+    const t3b = entries(await adminCatalog()).find((x) => x.song.code === "01" && x.entry.code === "T3-B");
+    assert.ok(t3b?.entry.stems, "candidate with stems imported (server needs MIXING_STEM_FIXTURES)");
+    const st = t3b.entry.stems;
+    t3bId = t3b.entry.id;
+    stemId = st.tracks[0].id;
+    assert.equal(st.tracks.length, 4);
+    assert.equal(st.shared, false);
+    assert.match(st.rev ?? "", /^[0-9a-f]{32}$/);
+    assert.ok(st.master?.id, "stereo master named");
+    const share = (body) => admin.req("/api/mixing/admin/share", { method: "POST", body });
+    const stem = (c, id = stemId) => c.req(`/api/mixing/audio/${id}`, { headers: { range: "bytes=0-1023" } });
+    const bandEntry = async () => entries(await json(await band.req("/api/mixing/catalog"))).find((x) => x.entry.id === t3bId)?.entry;
+
+    assert.equal((await stem(admin)).status, 206, "admin reviews hidden stems");
+    assert.equal((await stem(band)).status, 404);
+    assert.equal((await stem(anon)).status, 401);
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 409, "version not shared yet");
+    assert.equal((await share({ entryId: t3bId, shared: true, stems: true, rev: t3b.entry.rev })).status, 400, "one change per request");
+    assert.equal((await share({ entryId: t3bId, shared: true, rev: t3b.entry.rev })).status, 200);
+    assert.equal((await bandEntry()).stems, null, "version shared, stems not yet");
+    assert.equal((await stem(band)).status, 404, "stem audio still hidden");
+    assert.equal((await stem(band, st.master.id)).status, 206, "the version's own master is shared");
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: "0".repeat(32) })).status, 409, "stale fingerprint");
+    assert.equal((await band.req("/api/mixing/admin/share", { method: "POST", body: { entryId: t3bId, stems: true, stemsRev: st.rev } })).status, 403);
+
+    const ok = await share({ entryId: t3bId, stems: true, stemsRev: st.rev });
+    assert.equal(ok.status, 200);
+    assert.ok((await ok.json()).stems[t3bId] > 0);
+    const be = await bandEntry();
+    assert.deepEqual(be.stems.tracks.map((t) => t.id), st.tracks.map((t) => t.id));
+    assert.equal(be.stems.shared, undefined, "band gets no share flags");
+    assert.equal(be.stems.rev, undefined);
+    for (const t of st.tracks) {
+      const a = await band.req(`/api/mixing/audio/${t.id}`, { headers: { range: "bytes=0-65535" } });
+      assert.equal(a.status, 206);
+      assert.match(a.headers.get("content-type") ?? "", /audio\/mpeg/);
+      assert.match(a.headers.get("cache-control") ?? "", /no-store/);
+      // Every track answer names the release it is given under: the catalog's gen.
+      assert.equal(a.headers.get("x-mix-gen"), be.stems.gen, "band: release of the track answer");
+      assert.equal((await a.arrayBuffer()).byteLength, 65536);
+    }
+    const genOf = async (c, id = stemId) => {
+      const r = await stem(c, id);
+      await r.arrayBuffer();
+      return r.headers.get("x-mix-gen");
+    };
+    assert.equal(await genOf(admin), st.gen, "admin: release of the track answer");
+    assert.notEqual(be.stems.gen, st.gen, "the band's release includes its shares");
+    assert.equal(await genOf(band, st.master.id), null, "no release on a version file");
+    // A file of the version names the version's release instead: the catalog's gen.
+    const entryGenOf = async (c, id) => {
+      const r = await stem(c, id);
+      await r.arrayBuffer();
+      return r.headers.get("x-mix-entry-gen");
+    };
+    assert.equal(await entryGenOf(band, st.master.id), be.gen, "band: release of a version file");
+    assert.equal(await entryGenOf(admin, st.master.id), t3b.entry.gen, "admin: release of a version file");
+    assert.notEqual(be.gen, t3b.entry.gen, "the band's version release includes its share");
+    assert.equal(await entryGenOf(band, stemId), null, "no version release on a track answer");
+    const note = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Mix-Vorschlag aus dem Spuren-Mixer: Bass +2 dB", cat: "Balance & Raum", mode: "stems" } });
+    assert.equal(note.status, 201, "a mixer suggestion is a normal note");
+    const stemsNoteId = (await note.json()).id;
+    const bandSees = async () => (await json(await band.req(`/api/mixing/feedback?song=${songId}`))).notes.some((n) => n.id === stemsNoteId);
+    const adminSees = async () => (await json(await admin.req(`/api/mixing/feedback?song=${songId}`))).notes.some((n) => n.id === stemsNoteId);
+    assert.equal(await bandSees(), true, "band sees its note on the shared stems");
+
+    // A stem replaced in the folder: refused for everyone, also for a new stems share.
+    replace(["ph-sp-1"]);
+    try {
+      assert.equal((await stem(band)).status, 409, "band: replaced stem");
+      assert.equal((await stem(admin)).status, 409, "admin: replaced stem");
+      assert.equal((await stem(band, st.tracks[1].id)).status, 206, "the other stems are unchanged");
+      assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 409, "no new stems share over a replaced stem");
+    } finally {
+      replace([]);
+    }
+    assert.equal((await stem(band)).status, 206, "back as imported");
+
+    // Hidden and shared again in between: same files, but a new release, so
+    // an open player with the old one stops at its next check.
+    const before = await genOf(band);
+    assert.equal((await share({ entryId: t3bId, stems: false })).status, 200);
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 200);
+    const after = await genOf(band);
+    assert.ok(after && after !== before, "re-share: new release in the track answer");
+    assert.equal(after, (await bandEntry()).stems.gen, "and the same as in the catalog");
+    assert.equal(await genOf(admin), st.gen, "the admin's release does not change by sharing");
+
+    // Hiding the stems: audio gone at once, the version stays.
+    assert.equal((await share({ entryId: t3bId, stems: false })).status, 200);
+    assert.equal((await stem(band)).status, 404);
+    assert.equal((await stem(band, st.master.id)).status, 206);
+    // Notes on the stems go with them; the admin keeps seeing them.
+    assert.equal(await bandSees(), false, "stems note hidden with the stems");
+    assert.equal(await adminSees(), true, "admin still sees it");
+    const late = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Spuren-Notiz ohne Freigabe", mode: "stems" } });
+    assert.equal(late.status, 404, "no stems note while the stems are hidden");
+    const plain = await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: t3bId, kind: "note", text: "Notiz zur Version", pos: 3 } });
+    assert.equal(plain.status, 201, "notes on the version still work");
+    // Hiding the version hides its stems; sharing it again does not bring them back.
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 200);
+    assert.equal((await stem(band)).status, 206);
+    assert.equal(await bandSees(), true, "same stems shared again: the note is back");
+    assert.equal((await share({ entryId: t3bId, shared: false })).status, 200);
+    assert.equal((await stem(band)).status, 404);
+    assert.equal((await share({ entryId: t3bId, shared: true, rev: t3b.entry.rev })).status, 200);
+    assert.equal((await stem(band)).status, 404, "stems need a new share");
+    assert.equal((await bandEntry()).stems, null);
+    // Leave version and stems shared for the restart check.
+    assert.equal((await share({ entryId: t3bId, stems: true, stemsRev: st.rev })).status, 200);
   });
 
   await check("Mika's own notes and ratings stay admin-only on a shared version", async () => {
@@ -296,8 +498,9 @@ if (phase === "phase1") {
     assert.match(info.text, /Produktionsmix V1/);
     assert.match(info.text, /Änderungsbericht/);
     assert.doesNotMatch(info.text, /\.txt|example\.invalid/);
+    // Shared before: V02 and the stems candidate (left shared for the restart check).
     const bc = await json(await band.req("/api/mixing/catalog"));
-    assert.deepEqual(entries(bc).map((x) => x.entry.id), [v02.entry.id], "band: still only V02");
+    assert.deepEqual(entries(bc).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId].sort(), "band: still only V02 and T3-B");
     assert.equal((await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } })).status, 404);
     assert.equal((await band.req(`/api/mixing/info/${prodEntry.id}`)).status, 404);
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: prodEntry.id, kind: "rating", value: 5 } })).status, 404);
@@ -307,7 +510,7 @@ if (phase === "phase1") {
     assert.ok(prodEntry, "production entry");
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: prodEntry.id, shared: true, rev: prodEntry.rev } })).status, 200);
     const bc = await json(await band.req("/api/mixing/catalog"));
-    assert.deepEqual(entries(bc).map((x) => x.entry.id).sort(), [v02.entry.id, prodEntry.id].sort());
+    assert.deepEqual(entries(bc).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId, prodEntry.id].sort());
     const t = bc.songs[0].takes.find((x) => x.kind === "production");
     assert.deepEqual(t.entries.map((e) => e.code), ["V1 Originalorgel"]);
     const a = await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } });
@@ -315,7 +518,7 @@ if (phase === "phase1") {
     await a.arrayBuffer();
     assert.equal((await band.req("/api/mixing/feedback", { method: "POST", body: { entryId: prodEntry.id, kind: "rating", value: 5 } })).status, 201);
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { entryId: prodEntry.id, shared: false } })).status, 200);
-    assert.deepEqual(entries(await json(await band.req("/api/mixing/catalog"))).map((x) => x.entry.id), [v02.entry.id]);
+    assert.deepEqual(entries(await json(await band.req("/api/mixing/catalog"))).map((x) => x.entry.id).sort(), [v02.entry.id, t3bId].sort());
     assert.equal((await band.req(`/api/mixing/audio/${prodEntry.main.id}`, { headers: { range: "bytes=0-99" } })).status, 404);
     const fa = await json(await admin.req(`/api/mixing/feedback?song=${songId}`));
     assert.equal(fa.ratings[prodEntry.id]?.count, 1, "the rating stays after the revoke");
@@ -355,7 +558,7 @@ if (phase === "phase1") {
 
   // Persist session cookies for phase 2.
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(process.env.MIXING_E2E_STATE ?? ".mixing-data/e2e-state.json", JSON.stringify({ admin: admin.cookie, band: band.cookie, v01: v01.entry.id, v02: v02.entry.id, v02file: v02.entry.main.id }));
+  writeFileSync(process.env.MIXING_E2E_STATE ?? ".mixing-data/e2e-state.json", JSON.stringify({ admin: admin.cookie, band: band.cookie, v01: v01.entry.id, v02: v02.entry.id, v02file: v02.entry.main.id, t3b: t3bId, stem: stemId }));
 } else {
   const { readFileSync } = await import("node:fs");
   const state = JSON.parse(readFileSync(process.env.MIXING_E2E_STATE ?? ".mixing-data/e2e-state.json", "utf8"));
@@ -363,8 +566,10 @@ if (phase === "phase1") {
   band.cookie = state.band;
   await check("after restart: sessions, shares and feedback persisted", async () => {
     const bc = await json(await band.req("/api/mixing/catalog"));
-    assert.deepEqual(entries(bc).map((x) => x.entry.id), [state.v02]);
+    assert.deepEqual(entries(bc).map((x) => x.entry.id), [state.v02, state.t3b]);
     assert.equal((await band.req(`/api/mixing/audio/${state.v02file}`, { headers: { range: "bytes=0-99" } })).status, 206);
+    assert.ok(entries(bc).find((x) => x.entry.id === state.t3b).entry.stems, "stems share persisted");
+    assert.equal((await band.req(`/api/mixing/audio/${state.stem}`, { headers: { range: "bytes=0-99" } })).status, 206);
     const notes = await json(await admin.req("/api/mixing/admin/notes"));
     assert.equal(notes.notes.find((n) => n.status === "akzeptiert")?.text, "=Gesang bei 0:12 zu leise");
   });
@@ -372,6 +577,7 @@ if (phase === "phase1") {
     assert.equal((await admin.req("/api/mixing/admin/share", { method: "POST", body: { revokeAll: true } })).status, 200);
     assert.deepEqual((await json(await band.req("/api/mixing/catalog"))).songs, []);
     assert.equal((await band.req(`/api/mixing/audio/${state.v02file}`, { headers: { range: "bytes=0-99" } })).status, 404);
+    assert.equal((await band.req(`/api/mixing/audio/${state.stem}`, { headers: { range: "bytes=0-99" } })).status, 404);
   });
   await check("band password change ends band sessions", async () => {
     const res = await admin.req("/api/mixing/admin/access", { method: "POST", body: { action: "band-password", password: "local-Band-Fixture-NEW-24", current: ADMIN_PW } });

@@ -10,6 +10,7 @@ import SongPanel, { type PlayerFocus } from "./SongPanel";
 type Tab = "mixe" | "notizen" | "zugang";
 const TAB_LABEL: Record<Tab, string> = { mixe: "Mixe", notizen: "Notizen & Export", zugang: "Zugang" };
 const AUTO_SYNC_AFTER = 15 * 60 * 1000;
+const POLL_MS = 45_000;
 
 export default function MixApp({ role, name, placeholder }: { role: Role; name: string; placeholder: boolean }) {
   const admin = role === "admin";
@@ -68,6 +69,51 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     return () => window.removeEventListener("mix:signed-out", onOut);
   }, [admin, load, runSync]);
 
+  // Shares and imports change on the server (the admin, another device): read
+  // the catalog again now and then while the page is visible, so a version or
+  // stems that are gone or changed stop here as well. A failed poll keeps
+  // what is shown (a signed-out session reloads the page via api.ts). A read
+  // without an answer gives up after 15 s, so one hanging request never
+  // stops the polls after it. A call while a read is under way (the player
+  // found a change just then) reads once more after it: that read may have
+  // been answered before the change.
+  useEffect(() => {
+    let busy = false;
+    let again = false;
+    let over = false;
+    const poll = async () => {
+      if (over || document.visibilityState !== "visible") return;
+      if (busy) {
+        again = true;
+        return;
+      }
+      busy = true;
+      try {
+        const cat = await getJson<ClientCatalog>("/api/mixing/catalog", { timeoutMs: 15_000 });
+        if (!over) setCatalog(cat);
+      } catch {
+        // keep the last state
+      } finally {
+        busy = false;
+      }
+      if (again) {
+        again = false;
+        void poll();
+      }
+    };
+    const id = setInterval(() => void poll(), POLL_MS);
+    const onVisible = () => void poll();
+    document.addEventListener("visibilitychange", onVisible);
+    // The player found a version changed or gone: read again now, not in 45 s.
+    window.addEventListener("mix:stale", onVisible);
+    return () => {
+      over = true;
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("mix:stale", onVisible);
+    };
+  }, []);
+
   async function logout() {
     try {
       await send("/api/mixing/session", {}, "DELETE");
@@ -87,8 +133,9 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
     }
   }
 
-  function applyShared(shared: Record<string, number>, changed: string[]) {
+  function applyShared(shared: Record<string, number>, changed: string[], stems: Record<string, number> = {}, stemsChanged: string[] = []) {
     const changedSet = new Set(changed);
+    const stemsChangedSet = new Set(stemsChanged);
     setCatalog((c) =>
       c
         ? {
@@ -97,7 +144,13 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
               ...s,
               takes: s.takes.map((t) => ({
                 ...t,
-                entries: t.entries.map((e) => ({ ...e, shared: e.id in shared, sharedAt: shared[e.id] ?? null, changed: changedSet.has(e.id) })),
+                entries: t.entries.map((e) => ({
+                  ...e,
+                  shared: e.id in shared,
+                  sharedAt: shared[e.id] ?? null,
+                  changed: changedSet.has(e.id),
+                  stems: e.stems ? { ...e.stems, shared: e.id in stems, sharedAt: stems[e.id] ?? null, changed: stemsChangedSet.has(e.id) } : e.stems,
+                })),
               })),
             })),
           }
@@ -276,6 +329,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                         song={song}
                         role={role}
                         focus={songFocus}
+                        placeholder={placeholder || !!catalog?.placeholder}
                         onShared={applyShared}
                         onTitle={applyTitle}
                       />
