@@ -313,9 +313,8 @@ const partShown = (part) =>
 /** A recording's day and its take or part ("29.12. · Teil B (Schluss)"), or null: never a title. */
 export function recLabelShown(label) {
   if (typeof label !== "string" || !label) return null;
-  if (label === "ohne Datum") return label;
-  // "29.12.", "29.12. · Take A", or only the part when the day is not known.
-  const m = /^(?:(\d{2}\.\d{2}\.)(?: · (.+))?|(.+))$/.exec(label);
+  // "29.12.", "29.12. · Take A", "ohne Datum · Schluss", or (an older server) only the part.
+  const m = /^(?:(\d{2}\.\d{2}\.|ohne Datum)(?: · (.+))?|(.+))$/.exec(label);
   const day = m[1];
   const part = m[2] ?? m[3];
   if (part === undefined) return label;

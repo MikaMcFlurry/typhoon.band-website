@@ -62,7 +62,7 @@ async function overflow(page) {
 
 // The e2e left a song order saved: song 01 holds one recording (29.12.).
 const TITLE = "Örnek Geheimtitel";
-const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12." });
+const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exact: true });
 
 // ── Admin, desktop ────────────────────────────────────────────────────────
 {
@@ -78,11 +78,22 @@ const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12." });
     await page.getByRole("heading", { name: "Noch keinem Lied zugeordnet" }).waitFor();
     await shot(page, "admin-lieder");
   });
-  await check("admin: a song of the order shows its recordings by day, earlier versions first", async () => {
+  await check("admin: a song of the order shows its recordings by day, takes under their day, the latest open", async () => {
     const two = await openSong(page, "02");
-    const recs = await two.locator(".mx-rec-h").allTextContents();
-    assert(recs.join("|") === "Aufnahme 29.12. · Take A|Aufnahme 29.12. · Take B|Aufnahme 30.12.", "recordings: " + recs.join("|"));
+    const days = await two.locator(".mx-rec-h").allTextContents();
+    assert(days.join("|") === "Aufnahme 29.12.|Aufnahme 30.12.", "days: " + days.join("|"));
+    const parts = await two.getByRole("group", { name: "Aufnahme 29.12.", exact: true }).locator(".mx-rec-sub").allTextContents();
+    assert(parts.join("|") === "Take A|Take B", "takes of 29.12.: " + parts.join("|"));
+    // Two recordings: every take button says its recording; only earlier mixes there, so no "Bisherige".
+    const a = two.getByRole("button", { name: "Aufnahme 29.12. · Take A: Mix-Versionen" });
+    await a.waitFor();
+    const latest = two.getByRole("button", { name: "Aufnahme 30.12.: Produktionsmix" });
+    assert((await latest.getAttribute("aria-pressed")) === "true", "the latest recording opens");
+    await two.getByRole("heading", { name: "Version wählen · Aufnahme 30.12." }).waitFor();
+    await two.locator(".mx-now", { hasText: /^02 · \S+ · 30\.12\. · / }).waitFor();
     await shot(page, "admin-lieder-aufnahmen");
+    await a.click();
+    await two.getByRole("heading", { name: "Version wählen · Aufnahme 29.12. · Take A" }).waitFor();
     await two.locator(".mx-song-head").click();
   });
   const panel = await openSong(page, "01");

@@ -271,7 +271,11 @@
   font-size: 0.75rem;
   opacity: 0.8;
 }
-/* A song of the song order: one block per recording (day, take or part). */
+/* On the pink of a selected chip the small text needs its full contrast. */
+.mx-chip[aria-pressed="true"] .mx-chip-sub {
+  opacity: 1;
+}
+/* A song of the song order: one block per recording day, its takes or parts under it. */
 .mx-recs {
   display: grid;
   gap: 14px;
@@ -284,9 +288,24 @@
   margin-bottom: 6px;
   color: var(--chalk-2);
 }
-/* Before the stored songs the song order does not name (admin). */
+.mx-rec-part + .mx-rec-part {
+  margin-top: 10px;
+}
+.mx-rec-sub {
+  margin-bottom: 4px;
+  font-size: 0.75rem;
+  color: var(--chalk-2);
+}
+/* Before the stored songs the song order does not name (admin): apart from
+   the songs above, close to its own list, titles quieter. */
 .mx-songs-sep {
-  margin-top: 28px;
+  margin-top: 40px;
+  color: var(--chalk-2);
+}
+.mx-songs-sep + .mx-songs {
+  margin-top: 10px;
+}
+.mx-songs-rest .mx-song-title {
   color: var(--chalk-2);
 }
 .mx-chip-v {
@@ -456,6 +475,9 @@
   opacity: 0.5;
   cursor: default;
 }
+.mx-ab-narrow {
+  display: none;
+}
 /* 320 px phones: keep the whole A/B label readable. */
 @media (max-width: 359px) {
   .mx-ab {
@@ -463,6 +485,12 @@
   }
   .mx-transport-row {
     gap: 2px;
+  }
+  .mx-ab-long {
+    display: none;
+  }
+  .mx-ab-narrow {
+    display: inline;
   }
 }
 .mx-seekwrap {

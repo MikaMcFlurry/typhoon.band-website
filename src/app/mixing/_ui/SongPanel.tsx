@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientEntry, ClientFile, ClientNote, ClientRatings, ClientSong, ClientTake, NoteMode, NoteStatus, Role } from "@/lib/mixing/types";
 import { NOTE_CATEGORIES } from "@/lib/mixing/types";
+import { recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send, timeoutSignal } from "./api";
 import HoermixDownload from "./HoermixDownload";
 import StemPanel from "./stems/StemPanel";
@@ -45,8 +46,11 @@ const STATUS_LABEL: Record<NoteStatus, string> = {
 
 type ShareResult = { shared: Record<string, number>; changed: string[]; stems: Record<string, number>; stemsChanged: string[] };
 
-/** takeShort: a Hörmix group's take or part ("Take 1"), to tell two groups apart. */
-type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean; takeShort: string | null };
+/**
+ * takeShort: a Hörmix group's take or part ("Take 1"), to tell two groups apart.
+ * rec: in a song of the song order, the recording ("29.12. · Take A").
+ */
+type Located = { entry: ClientEntry; takeId: string; takeCode: string | null; takeLabel: string; production: boolean; takeShort: string | null; rec: string | null };
 
 /** A file label without the version code it starts with ("V1 ohne Orgel · gleich laut" → "gleich laut"). */
 const withoutCode = (label: string, code: string) => (label.startsWith(`${code} · `) ? label.slice(code.length + 3) : label);
@@ -87,29 +91,35 @@ export default function SongPanel({
   const admin = role === "admin";
   const all = useMemo<Located[]>(
     () =>
-      song.takes.flatMap((t) =>
-        t.entries.map((entry): Located => {
-          // In a song of the song order the recording says where a take belongs ("Aufnahme 29.12. · Teil A").
-          const rec = t.rec ? `Aufnahme ${t.rec.label}` : null;
-          return t.kind === "production"
-            ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: true, takeShort: null }
-            : t.kind === "hoermix"
-              ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: false, takeShort: t.rec?.label ?? (t.code || t.label) }
-              : {
-                  entry,
-                  takeId: t.id,
-                  takeCode: t.code && t.code !== "A/B" && !t.rec ? t.code : null,
-                  takeLabel: rec ?? (t.code && t.code !== "A/B" ? `Take ${t.code}` : ""),
-                  production: false,
-                  takeShort: t.rec?.label ?? null,
-                };
-        }),
-      ),
+      song.takes.flatMap((t) => {
+        // In a song of the song order the recording says where a take belongs ("Aufnahme 29.12. · Teil A");
+        // two earlier takes of one recording also name their take.
+        const rec = t.rec ? `Aufnahme ${t.rec.label}` : null;
+        const own = t.rec && !t.kind ? recTake(t, t.rec.label, song.takes.filter((o) => o.rec?.key === t.rec?.key)).sub : null;
+        const where = t.rec?.label ?? null;
+        return t.entries.map(
+          (entry): Located =>
+            t.kind === "production"
+              ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: true, takeShort: null, rec: where }
+              : t.kind === "hoermix"
+                ? { entry, takeId: t.id, takeCode: null, takeLabel: rec ?? t.label, production: false, takeShort: t.rec?.label ?? (t.code || t.label), rec: where }
+                : {
+                    entry,
+                    takeId: t.id,
+                    takeCode: t.code && t.code !== "A/B" && (!t.rec || own) ? t.code : null,
+                    takeLabel: rec ? [rec, own].filter(Boolean).join(" · ") : t.code && t.code !== "A/B" ? `Take ${t.code}` : "",
+                    production: false,
+                    takeShort: t.rec?.label ?? null,
+                    rec: where,
+                  },
+        );
+      }),
     [song],
   );
   // The stored songs whose notes this panel shows (one, or several for a song of the song order).
   const songIds = useMemo(() => [...new Set(song.takes.map((t) => t.songId))].join(","), [song]);
-  // The recordings of a song of the song order, in order, each with its takes.
+  // The recordings of a song of the song order, in order, each with its takes;
+  // recordings of the same day under one day ("29.12." with Take A and Take B).
   const recs = useMemo(() => {
     if (!song.ordered) return null;
     const out: { key: string; label: string; takes: ClientTake[] }[] = [];
@@ -121,13 +131,30 @@ export default function SongPanel({
     }
     return out;
   }, [song]);
+  const days = useMemo(() => {
+    const out: { day: string; parts: { key: string; part: string; label: string; takes: ClientTake[] }[] }[] = [];
+    for (const r of recs ?? []) {
+      const [day, ...rest] = r.label.split(" · ");
+      const part = { key: r.key, part: rest.join(" · "), label: r.label, takes: r.takes };
+      const at = out.find((d) => d.day === day);
+      if (at) at.parts.push(part);
+      else out.push({ day, parts: [part] });
+    }
+    return out;
+  }, [recs]);
+  // More than one recording: versions are named with their recording.
+  const manyRecs = (recs?.length ?? 0) > 1;
+  /** A version as the notes and headings name it: with its take and recording where the song has several. */
+  const nameOf = (x: Located) => [song.ordered && x.takeCode ? `Take ${x.takeCode}` : null, x.entry.code, manyRecs ? x.rec : null].filter(Boolean).join(" · ");
   const focusLoc = focus && focus.songId === song.id ? all.find((x) => x.entry.id === focus.entryId) : undefined;
   // The newest Hörmix opens first, then the production mix; the earlier
-  // versions stay one tap away.
+  // versions stay one tap away. A song of the song order opens on its latest
+  // recording (the recordings run oldest first).
   const hasProduction = song.takes.some((t) => t.kind === "production" || t.kind === "hoermix");
+  const lookIn = song.ordered ? [...song.takes].reverse() : song.takes;
   const firstTake =
-    song.takes.find((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest)) ??
-    song.takes.find((t) => t.kind === "production") ??
+    lookIn.find((t) => t.kind === "hoermix" && t.entries.some((e) => e.newest)) ??
+    lookIn.find((t) => t.kind === "production") ??
     song.takes.find((t) => t.entries.some((e) => e.current)) ??
     song.takes[0];
   const [takeId, setTakeId] = useState(() => focusLoc?.takeId ?? firstTake.id);
@@ -641,7 +668,12 @@ export default function SongPanel({
   const curPlaying = stemsOn ? !!st.snap?.playing : playing;
   const curWaiting = stemsOn ? !!st.snap?.waiting : waiting;
   const markers = curDuration > 0 ? seenNotes.filter((n) => n.entryId === entry?.id && n.pos !== null && n.pos <= curDuration) : [];
-  const codeOf = (id: string) => all.find((x) => x.entry.id === id)?.entry.code ?? "?";
+  const codeOf = (id: string) => {
+    const x = all.find((y) => y.entry.id === id);
+    return x ? nameOf(x) : "?";
+  };
+  // The version playing, named with its recording where the song has several.
+  const here = loc ? nameOf(loc) : (entry?.code ?? "");
 
   // ── Admin: share + title ───────────────────────────────────────────────
   const [shareBusy, setShareBusy] = useState(false);
@@ -750,19 +782,18 @@ export default function SongPanel({
           ? `${x.takeShort}·${x.entry.code}`
           : x.entry.code;
 
-  /** A take's button. Under a recording of the song order it only says what kind of versions it holds. */
+  /**
+   * A take's button. Under a recording of the song order it only says what kind
+   * of versions it holds (and which take, where a recording has two); with
+   * several recordings its name for assistive tech also says the recording.
+   */
   const takeChip = (t: ClientTake) => {
     const hoermixName = t.entries.some((e) => e.newest) ? "Neuer Hörmix" : "Hörmix";
-    const name = t.rec
-      ? t.kind === "production"
-        ? "Produktionsmix"
-        : t.kind === "hoermix"
-          ? hoermixName
-          : t.code === "A/B"
-            ? "A/B-Vergleich"
-            : t.entries.every((e) => e.kind === "loose")
-              ? "Lose Dateien"
-              : "Bisherige Versionen"
+    const inRec = t.rec ? recTake(t, t.rec.label, song.takes.filter((o) => o.rec?.key === t.rec?.key)) : null;
+    const name = inRec
+      ? t.kind === "hoermix"
+        ? hoermixName
+        : inRec.kind
       : t.kind === "production"
         ? "Produktionsmix"
         : t.kind === "hoermix"
@@ -774,10 +805,17 @@ export default function SongPanel({
             : hasProduction
               ? "Bisherige Versionen"
               : "Song";
-    // Under a recording: the Hörmix version only ("Live-2"); the recording is named above.
-    const sub = t.rec ? (t.kind === "hoermix" ? t.label.split(" · ")[0] : null) : t.label && t.code !== "A/B" ? t.label : null;
+    // Under a recording: the Hörmix version ("Live-2") or the take; the recording is named above.
+    const sub = inRec ? inRec.sub : t.label && t.code !== "A/B" ? t.label : null;
     return (
-      <button key={t.id} type="button" className="mx-chip" aria-pressed={t.id === take.id} onClick={() => chooseTake(t.id)}>
+      <button
+        key={t.id}
+        type="button"
+        className="mx-chip"
+        aria-pressed={t.id === take.id}
+        aria-label={manyRecs && t.rec ? `Aufnahme ${t.rec.label}: ${[name, sub].filter(Boolean).join(" ")}` : undefined}
+        onClick={() => chooseTake(t.id)}
+      >
         {name}
         {sub ? <span className="mx-chip-sub">{sub}</span> : null}
       </button>
@@ -819,12 +857,23 @@ export default function SongPanel({
       <div className="mx-grid">
         <section aria-label="Versionen und Player" className="min-w-0">
           {recs ? (
-            // A song of the song order: its recordings by day (and take or part), oldest first.
+            // A song of the song order: its recording days, oldest first; takes or parts of a day under it.
             <div className="mx-recs">
-              {recs.map((r) => (
-                <div key={r.key} className="mx-rec" role="group" aria-label={`Aufnahme ${r.label}`}>
-                  <p className="mono-cap mx-rec-h">Aufnahme {r.label}</p>
-                  <div className="mx-row">{r.takes.map(takeChip)}</div>
+              {days.map((d) => (
+                <div key={d.day} className="mx-rec" role="group" aria-label={`Aufnahme ${d.day}`}>
+                  <p className="mono-cap mx-rec-h">Aufnahme {d.day}</p>
+                  {d.parts.map((p) =>
+                    p.part ? (
+                      <div key={p.key} className="mx-rec-part" role="group" aria-label={`Aufnahme ${p.label}`}>
+                        <p className="mono mx-rec-sub">{p.part}</p>
+                        <div className="mx-row">{p.takes.map(takeChip)}</div>
+                      </div>
+                    ) : (
+                      <div key={p.key} className="mx-row mx-rec-part">
+                        {p.takes.map(takeChip)}
+                      </div>
+                    ),
+                  )}
                 </div>
               ))}
             </div>
@@ -836,7 +885,7 @@ export default function SongPanel({
             )
           )}
 
-          <h3 className="mono-cap mt-5 text-chalk-2">Version wählen</h3>
+          <h4 className="mono-cap mt-5 text-chalk-2">Version wählen{manyRecs && take.rec ? ` · Aufnahme ${take.rec.label}` : ""}</h4>
           <div className="mx-row mt-2" role="group" aria-label="Versionen">
             {take.entries.map((e) => (
               <button
@@ -988,7 +1037,7 @@ export default function SongPanel({
 
           {!stemsOn && entry.extras.length > 0 && (
             <div className="mt-4">
-              <h3 className="mono-cap text-chalk-2">Weitere Dateien</h3>
+              <h4 className="mono-cap text-chalk-2">Weitere Dateien</h4>
               <div className="mx-row mt-2">
                 <button type="button" className="mx-chip" aria-pressed={!extraId} onClick={() => chooseExtra(null)}>
                   {fileFor(entry, mode, null).file?.label ?? "Hauptdatei"}
@@ -1050,7 +1099,11 @@ export default function SongPanel({
                         </span>
                       </span>
                     ) : (
-                      <span className="mono">andere Version wählen</span>
+                      <span className="mono">
+                        {/* 320 px phones: a shorter word, never cut off. */}
+                        <span className="mx-ab-long">andere Version wählen</span>
+                        <span className="mx-ab-narrow">andere wählen</span>
+                      </span>
                     )}
                   </button>
                 )}
@@ -1087,11 +1140,11 @@ export default function SongPanel({
                       ? "Lädt …"
                       : masterPending
                         ? "Stereo-Master lädt …"
-                        : `${song.code} · ${entry.code} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`
+                        : `${song.code} · ${here} · ${stemView === "master" ? "Stereo-Master" : `Spuren (${entry.stems?.tracks.length ?? 0})`}`
                     : waiting
                       ? "Lädt …"
                       : file
-                        ? `${song.code} · ${entry.code} · ${withoutCode(file.label, entry.code)}`
+                        ? `${song.code} · ${here} · ${withoutCode(file.label, entry.code)}`
                         : "Keine Hördatei")}
               </p>
             </div>
@@ -1146,7 +1199,7 @@ export default function SongPanel({
 
         <section aria-label="Bewertung und Notizen" className="min-w-0">
           <div className="mx-box">
-            <h3 className="mono-cap text-chalk-2">Bewertung {entry.code}</h3>
+            <h4 className="mono-cap text-chalk-2">Bewertung {here}</h4>
             <div className="mx-stars mt-2" role="group" aria-label="Bewertung 1 bis 5" aria-describedby={ratingHint}>
               {[1, 2, 3, 4, 5].map((v) => (
                 <button key={v} type="button" aria-pressed={rating?.mine === v} aria-label={`${v} von 5`} onClick={() => rate(v)} data-on={rating?.mine && v <= rating.mine ? "yes" : undefined}>
@@ -1168,7 +1221,7 @@ export default function SongPanel({
 
           <form className="mx-box mt-4" onSubmit={addNote}>
             <div className="st-field">
-              <label htmlFor={`n-${song.id}`}>Notiz zu {entry.code}</label>
+              <label htmlFor={`n-${song.id}`}>Notiz zu {here}</label>
               <textarea
                 id={`n-${song.id}`}
                 value={text}
@@ -1225,7 +1278,7 @@ export default function SongPanel({
 
           <div className="mt-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="mono-cap text-chalk-2">Notizen</h3>
+              <h4 className="mono-cap text-chalk-2">Notizen</h4>
               <div className="mx-seg mx-seg-sm" role="group" aria-label="Welche Notizen">
                 <button type="button" aria-pressed={noteScope === "entry"} onClick={() => setNoteScope("entry")}>
                   {entry.code}

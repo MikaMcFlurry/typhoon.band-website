@@ -611,14 +611,21 @@ the admin (a stored song's log may hold notes on a take shown under another song
 A production group or Hörmix source belongs to the recording of its own day: a
 recording without a day, or of another day, refuses it; days must be real calendar
 days. With an order the list shows
-the ordered songs by number, under each its recordings by day (earlier versions, then
-the production mix, then the Hörmixe, the newest last). A newest Hörmix marks the
+the ordered songs by number, under each its recording days; two takes or parts of one
+day ("Take A", "Teil B", "Schluss") stand under that day, a source without a day under
+"ohne Datum". Within a recording: the mix versions (called "Bisherige Versionen" once a
+production mix or Hörmix follows them), the production mix, then the Hörmixe, the
+newest last. A chip names what the take holds and, where two of one recording share
+it, the take; never the recording twice. A song opens on its latest recording, and
+with more than one recording the version heading, the player line, the rating and the
+note name it. A newest Hörmix marks the
 other versions of **its recording** as earlier ones, not those of another day. A take
 no source names is never guessed into a song: it stays in its stored song, listed
 after the ordered ones under "Noch keinem Lied zugeordnet". Each source belongs to one
 recording only. Without an order (or with one that no longer passes the checks) the
 view is as before. A band member sees a song of the order only with a version shared
-with them, under the order's title. The export names song and recording the same way.
+with them, under the order's title. The export and the admin note list name song,
+recording and take the same way (`src/lib/mixing/recname.ts`).
 
 `node tools/mixing-hoermix/hoermix.mjs order` shows where every take goes;
 `--order <file> --check` checks a list without saving it, `--order <file>` saves it

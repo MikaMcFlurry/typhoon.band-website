@@ -209,7 +209,8 @@ export function arrange(catalog: Catalog | null, order: SongOrder | null): Arran
       .sort((a, b) => monthDay(a.r.day).localeCompare(monthDay(b.r.day)) || a.ri - b.ri);
     const takes: ArrangedTake[] = [];
     for (const { r, ri } of recs) {
-      const label = [r.day ? `${r.day}.` : null, r.part].filter(Boolean).join(" · ") || "ohne Datum";
+      // The day first, always ("Aufnahme ohne Datum · Schluss", never "Aufnahme Schluss").
+      const label = [r.day ? `${r.day}.` : "ohne Datum", r.part].filter(Boolean).join(" · ");
       const key = `${s.nr}|${ri}`;
       const list = buckets[si][ri].sort(
         (a, b) =>

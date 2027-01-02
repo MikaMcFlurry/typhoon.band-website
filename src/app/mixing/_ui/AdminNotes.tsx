@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, NoteStatus } from "@/lib/mixing/types";
+import { recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
 const STATUSES: NoteStatus[] = ["offen", "akzeptiert", "abgelehnt", "erledigt"];
@@ -30,20 +31,27 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
   const where = useMemo(() => {
     const m = new Map<string, { song: string; version: string }>();
     for (const s of catalog?.songs ?? [])
-      for (const t of s.takes)
-        for (const e of t.entries)
-          m.set(e.id, {
-            song: `${s.code} ${s.title || s.folderLabel}`,
-            version: `${t.rec ? `Aufnahme ${t.rec.label} · ` : ""}${
-              t.kind === "production"
-                ? "Produktionsmix · "
-                : t.kind === "hoermix"
-                  ? `Hörmix · ${t.code ? `${t.code} · ` : ""}`
-                  : t.code && t.code !== "A/B"
-                    ? `Take ${t.code} · `
-                    : ""
-            }${e.code}`,
-          });
+      for (const t of s.takes) {
+        // Under a recording: the recording once, then what the take holds (as the panel and the export say it).
+        const inRec = t.rec
+          ? recTake(
+              t,
+              t.rec.label,
+              s.takes.filter((o) => o.rec?.key === t.rec?.key),
+            )
+          : null;
+        const take =
+          t.rec && inRec
+            ? [`Aufnahme ${t.rec.label}`, inRec.kind, inRec.sub].filter(Boolean).join(" · ")
+            : t.kind === "production"
+              ? "Produktionsmix"
+              : t.kind === "hoermix"
+                ? ["Hörmix", t.code].filter(Boolean).join(" · ")
+                : t.code && t.code !== "A/B"
+                  ? `Take ${t.code}`
+                  : "";
+        for (const e of t.entries) m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [take, e.code].filter(Boolean).join(" · ") });
+      }
     return m;
   }, [catalog]);
 

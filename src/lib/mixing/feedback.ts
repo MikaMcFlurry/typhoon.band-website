@@ -1,5 +1,6 @@
 import { isOpaqueId, token } from "./crypto.ts";
 import { arrange, type SongOrder } from "./order.ts";
+import { recTake } from "./recname.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
 import {
   NOTE_CATEGORIES,
@@ -270,7 +271,15 @@ export function acceptedRows(
     for (const { take, rec } of song.takes) {
       const kind =
         take.kind === "production" ? `Produktionsmix · ${take.label}` : take.kind === "hoermix" ? `Hörmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
-      const takeName = rec ? [`Aufnahme ${rec.label}`, take.kind ? kind : take.code === "A/B" ? "A/B-Vergleich" : "bisherige Versionen"].join(" · ") : kind;
+      // Under a recording: what the take holds, never the recording twice (the same words as the panel).
+      const inRec = rec
+        ? recTake(
+            take,
+            rec.label,
+            song.takes.filter((x) => x.rec?.key === rec.key).map((x) => x.take),
+          )
+        : null;
+      const takeName = rec && inRec ? [`Aufnahme ${rec.label}`, inRec.kind, inRec.sub].filter(Boolean).join(" · ") : kind;
       for (const e of take.entries) place.set(e.id, { song: name, code: song.code, take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999 });
     }
   }

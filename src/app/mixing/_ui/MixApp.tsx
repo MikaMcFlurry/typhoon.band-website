@@ -304,12 +304,13 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
               if (!list.length) return null;
               return (
                 <Fragment key={unassigned ? "rest" : "songs"}>
-                  {unassigned && (
-                    <h2 className="mono-cap mx-songs-sep">
-                      Noch keinem Lied zugeordnet
-                    </h2>
+                  {/* Each list under its own heading, the songs one level below. */}
+                  {unassigned ? (
+                    <h2 className="mono-cap mx-songs-sep">Noch keinem Lied zugeordnet</h2>
+                  ) : (
+                    <h2 className="sr-only">{list.some((s) => s.ordered) ? "Lieder" : "Songs"}</h2>
                   )}
-                  <ul className="mx-songs">
+                  <ul className={unassigned ? "mx-songs mx-songs-rest" : "mx-songs"}>
                     {list.map((song) => {
                       const entries = song.takes.flatMap((t) => t.entries);
                       // A song of the song order: the days it was recorded on.
@@ -318,12 +319,21 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                       const production = song.takes.some((t) => t.kind === "production");
                       const hoermix = entries.some((e) => e.newest);
                       const others = entries.length - versions;
-                      const current = entries.filter((e) => e.current).map((e) => e.code);
+                      // The listed current version; with several days, of which day. A newest Hörmix says enough.
+                      const current = hoermix
+                        ? []
+                        : [
+                            ...new Set(
+                              song.takes.flatMap((t) =>
+                                t.entries.filter((e) => e.current).map((e) => (days.length > 1 && t.rec ? `${e.code} (${t.rec.label.split(" · ")[0]})` : e.code)),
+                              ),
+                            ),
+                          ];
                       const isOpen = open === song.id;
                       const songFocus = focus && focus.songId === song.id ? focus : null;
                       return (
                         <li key={song.id} className="mx-song" data-open={isOpen ? "yes" : undefined}>
-                          <h2 className="mx-song-h">
+                          <h3 className="mx-song-h">
                           <button type="button" className="mx-song-head" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : song.id)}>
                             <span className="mx-song-code">{song.code}</span>
                             <span className="min-w-0">
@@ -332,7 +342,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                                 {days.length ? `Aufnahme ${days.join(" + ")} · ` : ""}
                                 {versions > 0 ? `${versions} ${versions === 1 ? "Version" : "Versionen"}` : ""}
                                 {others > 0 ? `${versions > 0 ? " · " : ""}${others} ${others === 1 ? "Vergleich" : "Vergleiche"}` : ""}
-                                {current.length ? ` · aktuell ${[...new Set(current)].join(", ")}` : ""}
+                                {current.length ? ` · aktuell ${current.join(", ")}` : ""}
                                 {hoermix ? " · neuer Hörmix" : production ? " · Produktionsmix" : ""}
                                 {admin ? ` · ${entries.filter((e) => e.shared).length} freigegeben` : ""}
                               </span>
@@ -341,7 +351,7 @@ export default function MixApp({ role, name, placeholder }: { role: Role; name: 
                               {isOpen ? "–" : "+"}
                             </span>
                           </button>
-                          </h2>
+                          </h3>
                           {isOpen && (
                             <SongPanel
                               key={songFocus ? `${song.id}:${songFocus.n}` : song.id}

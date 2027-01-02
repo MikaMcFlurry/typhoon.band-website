@@ -14,6 +14,7 @@ import { catalogView } from "../src/lib/mixing/view.ts";
 import { importHoermix, parseManifest } from "../src/lib/mixing/hoermix.ts";
 import { acceptedRows, addNote, addStatus, cleanNoteInput, loadSongEvents } from "../src/lib/mixing/feedback.ts";
 import { arrange, loadOrder, ORDER_KEY, orderedSongId, orderReport, parseOrder, saveOrder, takeSources } from "../src/lib/mixing/order.ts";
+import { ownParts, recTake } from "../src/lib/mixing/recname.ts";
 import { orderErrorShown, recLabelShown } from "../tools/mixing-hoermix/hoermix.mjs";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
@@ -123,8 +124,9 @@ test("order: checked field by field", () => {
 test("order tool: prints fixed part words and the server's fixed refusals only", () => {
   assert.equal(recLabelShown("29.12."), "29.12.");
   assert.equal(recLabelShown("ohne Datum"), "ohne Datum");
-  for (const ok of ["29.12. · Take A", "29.12. · Teil B (Schluss)", "29.12. · Take A und B im Vergleich", "29.12. · Schnitt aus Teil A + B", "30.12. · Take 1", "Take 2"])
+  for (const ok of ["29.12. · Take A", "29.12. · Teil B (Schluss)", "29.12. · Take A und B im Vergleich", "29.12. · Schnitt aus Teil A + B", "30.12. · Take 1", "ohne Datum · Schluss", "Take 2"])
     assert.equal(recLabelShown(ok), ok);
+  assert.equal(recLabelShown("ohne Datum · Geheimtitel"), "ohne Datum · (part)");
   assert.equal(recLabelShown("29.12. · Take Five"), "29.12. · (part)");
   assert.equal(recLabelShown("29.12. · Teil Geheimtitel"), "29.12. · (part)");
   assert.equal(recLabelShown("Geheimtitel"), "(part)");
@@ -337,6 +339,25 @@ test("view with an order: the band sees only shared versions, under the song's t
   assert.equal(band2.songs[0].takes[0].entries[0].superseded, true);
 });
 
+test("names under a recording: what a take holds, the take where two share a recording, never the recording twice", () => {
+  const e = (kind = "version") => ({ kind });
+  const prod = { kind: "production", code: "01", label: "Aufnahme 29.12.", entries: [e("production")] };
+  const hm = { kind: "hoermix", code: "Take A", label: "08b · Aufnahme 29.12. · Take A", entries: [e("hoermix")] };
+  const a = { code: "A", label: "Take A", entries: [e()] };
+  const b = { code: "B", label: "Take B", entries: [e()] };
+  const ab = { code: "A/B", label: "", entries: [e("comparison")] };
+  const loose = { code: "", label: "", entries: [e("loose")] };
+  assert.deepEqual(ownParts("08b · Aufnahme 29.12. · Take A", "29.12. · Take A"), ["08b"]);
+  assert.deepEqual(recTake(prod, "29.12.", [prod, a]), { kind: "Produktionsmix", sub: null });
+  assert.deepEqual(recTake(hm, "29.12. · Take A", [a, hm]), { kind: "Hörmix", sub: "08b" });
+  assert.deepEqual(recTake(a, "29.12. · Take A", [a, hm]), { kind: "Bisherige Versionen", sub: null }, "the recording says the take");
+  assert.deepEqual(recTake(a, "29.12.", [a, b]), { kind: "Mix-Versionen", sub: "Take A" }, "two takes, nothing later");
+  assert.deepEqual(recTake(b, "29.12.", [a, b, prod]), { kind: "Bisherige Versionen", sub: "Take B" });
+  assert.deepEqual(recTake(a, "29.12.", [a]), { kind: "Mix-Versionen", sub: null });
+  assert.deepEqual(recTake(ab, "29.12.", [a, ab]), { kind: "A/B-Vergleich", sub: null });
+  assert.deepEqual(recTake(loose, "29.12.", [a, loose]), { kind: "Lose Dateien", sub: null });
+});
+
 test("export with an order: accepted notes under the song and recording, kept per stored song", async () => {
   const cat = await build();
   const o = order();
@@ -353,11 +374,12 @@ test("export with an order: accepted notes under the song and recording, kept pe
     [main.song.id, await loadSongEvents(store, main.song.id)],
   ]);
   const rows = acceptedRows(cat, {}, events, o);
+  // The recording once, then what the take holds (as the panel names it).
   assert.deepEqual(
-    rows.map((r) => [r.song, r.take.split(" · ").slice(0, 2).join(" · "), r.text]),
+    rows.map((r) => [r.song, r.take, r.text]),
     [
-      ["02 – Zweites Lied", "Aufnahme 29.12. · bisherige Versionen", "Gesang vorne"],
-      ["02 – Zweites Lied", "Aufnahme 30.12. · Hörmix", "Bass lauter"],
+      ["02 – Zweites Lied", "Aufnahme 29.12. · Mix-Versionen", "Gesang vorne"],
+      ["02 – Zweites Lied", "Aufnahme 30.12. · Hörmix · Live-2", "Bass lauter"],
     ],
   );
   // Without the order: as before.
