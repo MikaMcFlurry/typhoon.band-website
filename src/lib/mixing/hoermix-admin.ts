@@ -39,8 +39,10 @@ import type { Catalog } from "./types.ts";
 // are deleted either way. No upload can ever write a file's own place.
 // Staging objects without a live ticket are swept on the next ticket.
 //
-// Publish ("manifest") saves only files the server has checked and holds the
-// list lock while it reads, merges and writes the list (see listLock).
+// Publish ("manifest") holds the list lock while it checks the given files
+// (checked by the server and in their place), reads, merges and writes the
+// list. Everything that deletes a check or a file ("remove", a void check)
+// holds the same lock, so nothing a publish relies on goes meanwhile.
 
 export type AdminBody = { action?: unknown; sha256?: unknown; size?: unknown; ticket?: unknown; manifest?: unknown; mode?: unknown; usage?: unknown };
 export type AdminResult = { status: number; body: Record<string, unknown> };
@@ -109,10 +111,13 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
       return ok({ bucket: await audio.ensure() });
     case "remove": {
       if (!sha) return bad("sha256 ungültig.");
-      const oks = await okNames(sha);
-      if (oks.length) await store.del(oks);
-      await audio.remove(sha);
-      return ok();
+      // Under the list lock: never while a publish relies on this file's check.
+      return await locked(d, async () => {
+        const oks = await okNames(sha);
+        if (oks.length) await store.del(oks);
+        await audio.remove(sha);
+        return ok();
+      });
     }
     case "ticket":
       if (!sha || !size) return bad("sha256 oder Größe ungültig.");
@@ -138,8 +143,15 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
       const [stored, oks] = await Promise.all([audio.stat(sha!), okNames(sha!)]);
       const verified = oks.some((k) => parseOkName(k.slice(HM_OK_PREFIX.length + 1))?.size === size);
       if (stored && verified && stored.size === size) return ok({ state: "verified" });
-      // A check without its object (or of another size) is void.
-      if (oks.length) await store.del(oks);
+      // A check without its object (or of another size) is void. Deleted
+      // under the list lock, as every check and file (see "remove").
+      if (oks.length) {
+        const gone = await locked(d, async () => {
+          await store.del(oks);
+          return ok();
+        });
+        if (gone.status !== 200) return gone;
+      }
       if (stored) return ok({ state: "uploaded" });
       await sweep(d, now());
       const tid = randomBytes(16).toString("hex");
@@ -184,11 +196,15 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
         // A file already in its place whose check did not finish ("uploaded").
         const got = await audio.digest(sha, d.signal);
         if (!got || got.sha256 !== sha) {
-          // Missing or not this file: neither it nor a check of it may stay.
-          const oks = await okNames(sha);
-          if (oks.length) await store.del(oks);
-          if (got) await audio.remove(sha);
-          return refuse(got ? "hash" : "missing");
+          // Missing or not this file: neither it nor a check of it may stay
+          // (deleted under the list lock, as in "remove").
+          const gone = await locked(d, async () => {
+            const oks = await okNames(sha);
+            if (oks.length) await store.del(oks);
+            if (got) await audio.remove(sha);
+            return ok();
+          });
+          return gone.status !== 200 ? gone : refuse(got ? "hash" : "missing");
         }
         if (got.size !== size) return refuse("size");
       }
@@ -203,23 +219,20 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
       const parsed = parseManifest(body.manifest, now());
       if ("error" in parsed) return bad(`Hörmix-Liste: ${parsed.error}.`);
       if (body.action === "plan") return await listAction(d, parsed.manifest, body.mode === "replace", false);
-      // Saved only with every given file checked by the server and in its
-      // place: an unchecked file would make its set (and a version that was
-      // there before) disappear at the next "Einlesen".
-      const given = parsed.manifest.sets.flatMap((s) => s.variants);
-      const verified = await readVerified(store);
-      const stored = await Promise.all(given.map((v) => audio.stat(v.sha256)));
-      const unchecked = given.filter((v, i) => verified.get(v.sha256)?.size !== v.size || stored[i]?.size !== v.size).length;
-      if (unchecked) return { status: 409, body: { ok: false, error: `${unchecked} Datei(en) nicht geprüft – erst hochladen und prüfen lassen. Nichts gespeichert.`, unchecked } };
-      // One publish at a time: two could read the same list and the second
-      // write would drop the first one's sets.
-      const held = await listLock(d);
-      if (!held) return bad("Eine andere Veröffentlichung läuft gerade. Gleich noch einmal.", 409);
-      try {
+      // One publish at a time (two could read the same list and the second
+      // write would drop the first one's sets), and no check or file is
+      // deleted meanwhile: everything that deletes one holds the same lock.
+      return await locked(d, async () => {
+        // Saved only with every given file checked by the server and in its
+        // place: an unchecked file would make its set (and a version that was
+        // there before) disappear at the next "Einlesen".
+        const given = parsed.manifest.sets.flatMap((s) => s.variants);
+        const verified = await readVerified(store);
+        const stored = await Promise.all(given.map((v) => audio.stat(v.sha256)));
+        const unchecked = given.filter((v, i) => verified.get(v.sha256)?.size !== v.size || stored[i]?.size !== v.size).length;
+        if (unchecked) return { status: 409, body: { ok: false, error: `${unchecked} Datei(en) nicht geprüft – erst hochladen und prüfen lassen. Nichts gespeichert.`, unchecked } };
         return await listAction(d, parsed.manifest, body.mode === "replace", true);
-      } finally {
-        await held.release();
-      }
+      });
     }
   }
   return bad("Unbekannte Aktion.");
@@ -259,12 +272,32 @@ async function listAction(d: AdminDeps, given: HoermixManifest, replace: boolean
 
 type LockDoc = { owner: string; at: number };
 
+const BUSY = "Eine andere Veröffentlichung oder Löschung läuft gerade. Gleich noch einmal.";
+
+/** fn while holding the list lock; 409 when another request holds it. */
+async function locked(d: AdminDeps, fn: () => Promise<AdminResult>): Promise<AdminResult> {
+  const held = await listLock(d);
+  if (!held) return bad(BUSY, 409);
+  try {
+    return await fn();
+  } finally {
+    await held.release();
+  }
+}
+
+/** Takeovers of one dead lock tried at most (each one after the last died). */
+const TAKEOVERS = 8;
+
 /**
- * The list lock (create-only record). A lock older than LOCK_MS (or not
- * readable) is left from a request that died and is taken over; a publish
- * itself takes seconds. Nothing deletes a lock it has not read as dead: of
+ * The list lock (create-only record), held by a publish and by everything
+ * that deletes a check or a file. A lock older than LOCK_MS (or not readable)
+ * is left from a request that died (the route ends every request after 60 s)
+ * and is taken over. Nothing deletes a lock it has not read as dead: of
  * several requests that find the same dead lock, only the one that creates
- * its takeover mark (create-only, named by the lock's bytes) removes it.
+ * its takeover mark (create-only, named by the lock's bytes and a running
+ * number) removes it. A mark as old as a dead lock is from a takeover that
+ * died before it finished: the next number is tried, so a takeover that
+ * failed halfway blocks for LOCK_MS only.
  */
 async function listLock(d: AdminDeps): Promise<{ release: () => Promise<void> } | null> {
   const now = d.now ?? Date.now;
@@ -284,10 +317,17 @@ async function listLock(d: AdminDeps): Promise<{ release: () => Promise<void> } 
         cur = null;
       }
       if (typeof cur?.at !== "number" || now() - cur.at > LOCK_MS) {
-        const mark = `${HM_LOCK_TAKEN_PREFIX}/${createHash("sha256").update(raw).digest("hex").slice(0, 32)}.json`;
-        if (await putJSON(d.store, mark, { at: now() }, { ifAbsent: true })) {
-          await d.store.del([HM_LIST_LOCK]);
-          got = await take();
+        const id = createHash("sha256").update(raw).digest("hex").slice(0, 32);
+        for (let n = 0; n < TAKEOVERS; n++) {
+          const mark = `${HM_LOCK_TAKEN_PREFIX}/${id}-${n}.json`;
+          if (await putJSON(d.store, mark, { at: now() }, { ifAbsent: true })) {
+            await d.store.del([HM_LIST_LOCK]);
+            got = await take();
+            break;
+          }
+          // Another request is taking it over right now: leave it to that one.
+          const m = await getJSON<{ at?: unknown }>(d.store, mark);
+          if (typeof m?.at === "number" && now() - m.at <= LOCK_MS) break;
         }
       }
     }

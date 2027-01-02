@@ -913,22 +913,34 @@ test("admin: one publish at a time; a lock left by a dead request is taken over"
   assert.equal(await a.store.get(HM_LIST_LOCK), null);
 });
 
-/** A store whose next read of the list lock can run something first, or answer with old bytes. */
+/**
+ * A store whose next read of a key can run something first, whose next read
+ * of the list lock can answer with old bytes, and whose next delete of the
+ * list lock can fail.
+ */
 class LockStore extends MemoryStore {
-  beforeLockGet = null;
+  beforeGet = new Map();
   lagged = null;
+  failLockDel = false;
   async get(key) {
-    if (key === HM_LIST_LOCK) {
-      const hook = this.beforeLockGet;
-      this.beforeLockGet = null;
-      if (hook) await hook();
-      if (this.lagged) {
-        const old = this.lagged;
-        this.lagged = null;
-        return old;
-      }
+    const hook = this.beforeGet.get(key);
+    if (hook) {
+      this.beforeGet.delete(key);
+      await hook();
+    }
+    if (key === HM_LIST_LOCK && this.lagged) {
+      const old = this.lagged;
+      this.lagged = null;
+      return old;
     }
     return super.get(key);
+  }
+  async del(keys) {
+    if (this.failLockDel && keys.includes(HM_LIST_LOCK)) {
+      this.failLockDel = false;
+      throw Error("store unavailable");
+    }
+    return super.del(keys);
   }
 }
 
@@ -951,7 +963,7 @@ test("admin: a dead list lock is taken over once; a lock taken meanwhile is neve
   assert.match(late.body.error, /läuft gerade/);
   assert.equal((await getJSON(store, HM_LIST_LOCK))?.owner, "live");
   // Released between the failed take and the read: simply taken.
-  store.beforeLockGet = () => store.del([HM_LIST_LOCK]);
+  store.beforeGet.set(HM_LIST_LOCK, () => store.del([HM_LIST_LOCK]));
   assert.equal((await publish(1)).status, 200);
   assert.equal(await store.get(HM_LIST_LOCK), null, "and released");
   assert.deepEqual((await readManifest(store)).sets.map((s) => s.code).sort(), ["01", "03"]);
@@ -960,4 +972,58 @@ test("admin: a dead list lock is taken over once; a lock taken meanwhile is neve
   a.tick(MARK_MS + 1);
   await a.call({ action: "ticket", sha256: sha("z"), size: 10 });
   assert.equal((await store.list(HM_LOCK_TAKEN_PREFIX)).length, 0);
+});
+
+test("admin: a takeover that fails halfway blocks publishing for LOCK_MS only", async () => {
+  const store = new LockStore();
+  const a = adminOf(new FakeAudio(), store);
+  const m = sample();
+  await checkedAll(a, m.sets);
+  const publish = () => a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
+  await putJSON(store, HM_LIST_LOCK, { owner: "dead", at: AT });
+  a.tick(LOCK_MS + 1);
+  // The mark is made, then the store fails before the dead lock is gone.
+  store.failLockDel = true;
+  await assert.rejects(publish(), /store unavailable/);
+  assert.equal((await getJSON(store, HM_LIST_LOCK))?.owner, "dead");
+  // Right after: that takeover might still be running.
+  assert.equal((await publish()).status, 409);
+  // Later: taken over under the next mark, without a new ticket or sweep.
+  a.tick(LOCK_MS + 1);
+  const r = await publish();
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(await store.get(HM_LIST_LOCK), null);
+  assert.equal((await readManifest(store)).sets.length, 1);
+});
+
+test("admin: no check or file is deleted while a publish runs", async () => {
+  const store = new LockStore();
+  const a = adminOf(new FakeAudio(), store);
+  const m = sample();
+  await checkedAll(a, m.sets);
+  const v = m.sets[0].variants[0];
+  const remove = () => a.call({ action: "remove", sha256: v.sha256 });
+  // After the publish has checked its files, while it reads and writes the list.
+  let during = null;
+  store.beforeGet.set(HM_MANIFEST_KEY, async () => {
+    during = await remove();
+  });
+  const r = await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(during?.status, 409);
+  assert.match(during.body.error, /läuft gerade/);
+  assert.ok(a.audio.files.has(v.sha256), "the file stays");
+  assert.equal((await readVerified(store)).get(v.sha256)?.size, v.size, "and its check");
+  // A void check is not deleted meanwhile either (the ticket waits: 409).
+  await putJSON(store, HM_LIST_LOCK, { owner: "live", at: AT });
+  a.audio.files.delete(v.sha256);
+  const t = await a.call({ action: "ticket", sha256: v.sha256, size: v.size });
+  assert.equal(t.status, 409);
+  assert.equal((await readVerified(store)).get(v.sha256)?.size, v.size);
+  assert.equal((await a.call({ action: "verify", sha256: v.sha256, size: v.size })).status, 409);
+  assert.equal((await remove()).status, 409);
+  // Once the publish is done: removed.
+  await store.del([HM_LIST_LOCK]);
+  assert.equal((await remove()).status, 200);
+  assert.equal((await readVerified(store)).get(v.sha256), undefined);
 });

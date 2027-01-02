@@ -538,8 +538,13 @@ Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin sessio
    list). The server saves it only when every given file has its check and is in its
    place with that size (else 409, nothing saved; the tool refuses before that already).
    One publish at a time: it holds the list lock `hoermix/list-lock.json` (create-only)
-   while it reads, merges and writes the list; a second one meanwhile gets 409 and
-   tries again, and a lock older than 2 min (from a request that died) is taken over.
+   while it checks the files and reads, merges and writes the list. Everything that
+   deletes a check or a file (`remove`, a void check at `ticket` or `verify`) holds the
+   same lock, so nothing a publish relies on goes meanwhile. A second request meanwhile
+   gets 409 and tries again. A lock older than 2 min (requests end after 60 s) is from
+   a request that died and is taken over by exactly one request (create-only takeover
+   mark `hoermix/lt/<lock hash>-<n>.json`); a takeover that itself died halfway blocks
+   for 2 min only, then the next mark is tried. Marks are swept after an hour.
    Then the catalog is read in again. Only verified files are imported.
 
 A stored list that is not valid (broken JSON or a field) stops the sync before
