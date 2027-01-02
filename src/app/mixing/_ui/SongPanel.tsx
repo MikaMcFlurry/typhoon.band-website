@@ -821,10 +821,11 @@ export default function SongPanel({
             <p className="mt-2 text-chalk">{entry.label}</p>
             {admin && entry.kind === "hoermix" && entry.main?.sha256 && (
               // The name also says which recording and take ("08b · Aufnahme 29.12. · Take 1" without the version).
+              // A song of its own has the recording in its folder label too: named once only.
               <HoermixDownload
                 key={entry.main.id}
                 file={entry.main}
-                name={`${song.code} ${song.title || song.folderLabel} ${entry.code} ${loc.takeLabel.split(" · ").slice(1).join(" ")}`}
+                name={`${song.code} ${song.title || song.folderLabel.replace(/ · Aufnahme [^·]*$/, "")} ${entry.code} ${loc.takeLabel.split(" · ").slice(1).join(" ")}`}
               />
             )}
             {admin && (

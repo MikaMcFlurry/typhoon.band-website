@@ -115,13 +115,14 @@ await writeFile(
   }),
 );
 
-// The same set plus one more that is published only later.
+// The same set plus one more that is published only later. Its key, take and
+// variant key are words the output must never show.
 const PLAN2 = join(WORK, "hoermix-plan2.json");
 {
   const p = JSON.parse(await (await import("node:fs/promises")).readFile(PLAN, "utf8"));
   p.sets.push({
-    key: "02-live2", day: "29.12", code: "02", title: "Zweitlied", song: "zweitlied", join: null, take: null, version: "Live-2", newest: true, note: null,
-    variants: [{ key: "mit-orgel", label: "mit Orgel", file: "Zweitlied-Live-2.mp3" }],
+    key: "02-geheimtake", day: "29.12", code: "02", title: "Zweitlied", song: "zweitlied", join: null, take: "Take Geheimprobe", version: "Live-2", newest: true, note: null,
+    variants: [{ key: "geheim-mix", label: "mit Orgel", file: "Zweitlied-Live-2.mp3" }],
   });
   await writeFile(PLAN2, JSON.stringify(p));
 }
@@ -182,8 +183,8 @@ await check("production folder and first import (no Hörmix yet)", async () => {
 await check("tool upload: hashed, sent to a staging path with a one-use ticket, verified by the server; again: nothing sent", async () => {
   const u = await tool("upload", "--plan", PLAN);
   assert.equal(u.code, 0, u.out);
-  assert.match(u.out, / 1\/2 01-08b\/mit-orgel +\d+ B +verified\b/);
-  assert.match(u.out, / 2\/2 01-08b\/ohne-orgel +\d+ B +verified\b/);
+  assert.match(u.out, / 1\/2 S1\/V1 +\d+ B +verified\b/);
+  assert.match(u.out, / 2\/2 S1\/V2 +\d+ B +verified\b/);
   assert.doesNotMatch(u.out, /token/i);
   const again = await tool("upload", "--plan", PLAN);
   assert.equal(again.code, 0, again.out);
@@ -239,7 +240,7 @@ await check("tool plan: where the sets go, nothing saved", async () => {
   const p = await tool("plan", "--plan", PLAN);
   assert.equal(p.code, 0, p.out);
   assert.match(p.out, /plan: 200 saved=false sets=1/);
-  assert.match(p.out, /29\.12 01 08b → song \S+ \(production\) 2\/2 verified/);
+  assert.match(p.out, /  #1 29\.12 01 → song [0-9A-Z+]+ \(production\) 2\/2 verified/);
   await sync();
   assert.equal(hoermixOf(await catalogOf(admin)).length, 0);
 });
@@ -306,11 +307,11 @@ await check("tool check: download, seek and anonymous access for every published
   const c = await tool("check", "--plan", PLAN);
   assert.equal(c.code, 0, c.out);
   assert.match(c.out, /check: 2 ok, 0 failed, 0 planned file\(s\) not in the catalog/);
-  assert.match(c.out, /01-08b\/mit-orgel: download ok \(\d+ B\), seek ok, anonymous 401, bucket n\/a, shared no/);
+  assert.match(c.out, /S1\/V1: download ok \(\d+ B\), seek ok, anonymous 401, bucket n\/a, shared no/);
   const more = await tool("check", "--plan", PLAN2);
   assert.equal(more.code, 1, more.out);
   assert.match(more.out, /check: 2 ok, 0 failed, 1 planned file\(s\) not in the catalog/);
-  assert.match(more.out, /not published: 02-live2\/mit-orgel/);
+  assert.match(more.out, /not published: S2\/V1/);
 });
 
 let noteId = "";
@@ -360,7 +361,7 @@ await check("share and note survive a new import; a removed file leaves and come
   // Publishing with a selected file not verified is refused; the list stays.
   const early = await tool("publish", "--plan", PLAN);
   assert.equal(early.code, 1, early.out);
-  assert.match(early.out, /not verified: 01-08b\/ohne-orgel/);
+  assert.match(early.out, /not verified: S1\/V2/);
   assert.match(early.out, /publish refused/);
   assert.doesNotMatch(early.out, /saved=true/);
   // Uploaded and published again: the same version id, so its notes stay.
@@ -375,11 +376,14 @@ await check("share and note survive a new import; a removed file leaves and come
 });
 
 await check("publish merges: another set leaves the published one as it is", async () => {
-  // 02-live2 uploaded and published on its own: 01-08b stays in the list.
-  assert.equal((await tool("upload", "--plan", PLAN2, "--only", "02-live2")).code, 0);
-  const p = await tool("publish", "--plan", PLAN2, "--only", "02-live2");
+  // The second set uploaded and published on its own: the first stays in the list.
+  const u = await tool("upload", "--plan", PLAN2, "--only", "02-geheimtake");
+  assert.equal(u.code, 0, u.out);
+  assert.match(u.out, / 1\/1 S2\/V1 +\d+ B +verified\b/, "labelled by its place in the whole plan");
+  const p = await tool("publish", "--plan", PLAN2, "--only", "02-geheimtake");
   assert.equal(p.code, 0, p.out);
   assert.match(p.out, /publish: 200 saved=true sets=2/);
+  assert.match(p.out, /  #\d 29\.12 02 \(take\) → song [0-9A-Z+]+ \(\w+\) 1\/1 verified/);
   const ids = hoermixOf(await catalogOf(admin)).map((x) => x.entry.id);
   assert.ok(ids.includes(big.id) && ids.includes(small.id) && ids.length === 3, JSON.stringify(ids));
   // --replace: the selected sets become the whole list.
@@ -394,7 +398,7 @@ await check("tool errors name no path or file: missing file, bad plan, wrong key
   await writeFile(gone, JSON.stringify({ root: join(DIR, "Geheimordner"), sets: [{ key: "05-live2", variants: [{ key: "mit-orgel", label: "mit Orgel", file: "Geheimlied.mp3" }] }] }));
   const a = await tool("upload", "--plan", gone);
   assert.equal(a.code, 1);
-  assert.match(a.out, /hoermix: 05-live2\/mit-orgel: file unreadable/);
+  assert.match(a.out, /hoermix: S1\/V1: file unreadable/);
   const broken = join(WORK, "hoermix-broken-plan.json");
   await writeFile(broken, '{"root": "Geheimordner", "sets": [ Geheimlied');
   const b = await tool("plan", "--plan", broken);
@@ -408,12 +412,15 @@ await check("tool errors name no path or file: missing file, bad plan, wrong key
   const d = await tool("upload", "--plan", join(WORK, "Geheimordner", "nicht-da.json"));
   assert.equal(d.code, 1);
   assert.match(d.out, /hoermix: plan file unreadable/);
+  const e = await tool("plan", "--plan", PLAN, "--only", "07-geheim");
+  assert.equal(e.code, 1);
+  assert.match(e.out, /hoermix: plan: a set given with --only is not in the plan/);
 });
 
 await check("tool output never names a title, a file, a path, a hash, a ticket or the password", async () => {
   const all = outputs.join("\n");
   assert.ok(outputs.length >= 15, String(outputs.length));
-  for (const secret of ["Testlied", "Zweitlied", "Geheim", ".mp3", "Orgel.", DIR, WORK, ADMIN_PW, sha(BIG).slice(0, 8), sha(SMALL).slice(0, 8), sha(THIRD).slice(0, 8)]) {
+  for (const secret of ["Testlied", "Zweitlied", "Geheim", "geheim", "08b", "Live-2", "live2", "orgel", ".mp3", "Orgel.", DIR, WORK, ADMIN_PW, sha(BIG).slice(0, 8), sha(SMALL).slice(0, 8), sha(THIRD).slice(0, 8)]) {
     assert.ok(!all.includes(secret), `output contains ${secret === ADMIN_PW ? "the password" : JSON.stringify(secret)}`);
   }
   assert.doesNotMatch(all, /token|[0-9a-f]{32}-\d{13}/i);

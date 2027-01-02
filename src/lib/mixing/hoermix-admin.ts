@@ -1,11 +1,14 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { assertPrivate, type AudioStore } from "./audio-store.ts";
 import {
+  HM_LIST_LOCK,
+  HM_LOCK_TAKEN_PREFIX,
   HM_MANIFEST_KEY,
   HM_MAX_BYTES,
   HM_OK_PREFIX,
   HM_TICKET_PREFIX,
+  HM_USED_PREFIX,
   importHoermix,
   LIST_INVALID,
   mergeManifest,
@@ -17,6 +20,7 @@ import {
   readVerified,
   SHA_RE,
   ticketKey,
+  usedKey,
   type HoermixManifest,
 } from "./hoermix.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
@@ -28,11 +32,15 @@ import type { Catalog } from "./types.ts";
 //
 // Upload: "ticket" stores a ticket record (file, size, expiry) under a fresh
 // upload id and hands out an upload target for that id's staging object
-// only. "verify" with the ticket consumes the record first, hashes the staged
-// object in full, and moves it to the file's own place only when it is the
-// announced file; the staging object is deleted either way. A ticket is
-// therefore checked once, and no upload can ever write a file's own place.
+// only. "verify" with the ticket first creates the ticket's check marker
+// (create-only: one check per ticket, also for requests at the same time),
+// hashes the staged object in full, and moves it to the file's own place
+// only when it is the announced file; then the staging object and the record
+// are deleted either way. No upload can ever write a file's own place.
 // Staging objects without a live ticket are swept on the next ticket.
+//
+// Publish ("manifest") saves only files the server has checked and holds the
+// list lock while it reads, merges and writes the list (see listLock).
 
 export type AdminBody = { action?: unknown; sha256?: unknown; size?: unknown; ticket?: unknown; manifest?: unknown; mode?: unknown; usage?: unknown };
 export type AdminResult = { status: number; body: Record<string, unknown> };
@@ -54,6 +62,12 @@ type TicketDoc = { sha256: string; size: number; exp: number };
 export const TICKET_MS = 2 * 60 * 60 * 1000;
 /** A staging object without a live ticket is left this long (a running check may still read it). */
 export const STALE_MS = 10 * 60 * 1000;
+/** A check starts only with this much of its ticket left (longer than any request runs). */
+export const CHECK_MS = 10 * 60 * 1000;
+/** A list lock this old is left from a request that died. */
+export const LOCK_MS = 2 * 60 * 1000;
+/** A takeover mark of a dead list lock is kept this long. */
+export const MARK_MS = 60 * 60 * 1000;
 
 const ok = (body: Record<string, unknown> = {}): AdminResult => ({ status: 200, body: { ok: true, ...body } });
 const refuse = (reason: "ticket" | "missing" | "size" | "hash"): AdminResult => ({ status: 422, body: { ok: false, reason } });
@@ -140,19 +154,31 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
       if (body.ticket !== undefined) {
         const t = parseTicketId(body.ticket);
         if (!t) return bad("Ticket ungültig.");
+        // Exactly one check per ticket: the request that creates this marker
+        // (create-only, so of two at the same time only one gets it). It stays
+        // until the ticket has expired; a later check of the ticket is refused.
+        if (!(await putJSON(store, usedKey(t.id), { at: now() }, { ifAbsent: true }))) return refuse("ticket");
         const key = ticketKey(t.id);
         const doc = await getJSON<TicketDoc>(store, key);
         if (!doc) return refuse("ticket");
-        // Used up now, whatever comes next: a staged upload is checked once.
-        await store.del([key]);
         try {
-          if (doc.sha256 !== sha || doc.size !== size || doc.exp !== t.exp || t.exp < now()) return refuse("ticket");
+          // Enough time left that the ticket (and with it the upload URL and
+          // the sweep's respect for the staging object) outlasts this check.
+          if (doc.sha256 !== sha || doc.size !== size || doc.exp !== t.exp || t.exp - now() < CHECK_MS) return refuse("ticket");
+          // Nothing else can change the staging object until the finally below:
+          // an upload cannot overwrite it, the sweep leaves it while the record
+          // lives, and no other check of this ticket runs.
           const got = await audio.digestStaged(t.tid, d.signal);
           if (!got) return refuse("missing");
           if (got.size !== size || got.sha256 !== sha) return refuse(got.size !== size ? "size" : "hash");
           await audio.adopt(t.tid, sha);
+          const moved = await audio.stat(sha);
+          if (!moved || moved.size !== size) return refuse("missing");
         } finally {
+          // The staging object first, then the record: while the record lives,
+          // no sweep takes the object away from this check.
           await audio.dropStaged([t.tid]).catch(() => undefined);
+          await store.del([key]).catch(() => undefined);
         }
       } else {
         // A file already in its place whose check did not finish ("uploaded").
@@ -176,38 +202,107 @@ export async function hoermixAdmin(body: AdminBody, d: AdminDeps): Promise<Admin
     case "manifest": {
       const parsed = parseManifest(body.manifest, now());
       if ("error" in parsed) return bad(`Hörmix-Liste: ${parsed.error}.`);
-      let manifest: HoermixManifest = parsed.manifest;
-      if (body.mode !== "replace") {
-        // Only the given sets change; every other stored set stays.
-        let stored: HoermixManifest | null;
-        try {
-          stored = await readManifest(store);
-        } catch (error) {
-          if (!(error instanceof Error && error.message === LIST_INVALID)) throw error;
-          return bad("Die gespeicherte Hörmix-Liste ist ungültig. Nur vollständig ersetzen (--replace).", 409);
-        }
-        if (stored) {
-          const merged = mergeManifest(stored, manifest, now());
-          if ("error" in merged) return bad(`Hörmix-Liste: ${merged.error}.`);
-          manifest = merged.manifest;
-        }
+      if (body.action === "plan") return await listAction(d, parsed.manifest, body.mode === "replace", false);
+      // Saved only with every given file checked by the server and in its
+      // place: an unchecked file would make its set (and a version that was
+      // there before) disappear at the next "Einlesen".
+      const given = parsed.manifest.sets.flatMap((s) => s.variants);
+      const verified = await readVerified(store);
+      const stored = await Promise.all(given.map((v) => audio.stat(v.sha256)));
+      const unchecked = given.filter((v, i) => verified.get(v.sha256)?.size !== v.size || stored[i]?.size !== v.size).length;
+      if (unchecked) return { status: 409, body: { ok: false, error: `${unchecked} Datei(en) nicht geprüft – erst hochladen und prüfen lassen. Nichts gespeichert.`, unchecked } };
+      // One publish at a time: two could read the same list and the second
+      // write would drop the first one's sets.
+      const held = await listLock(d);
+      if (!held) return bad("Eine andere Veröffentlichung läuft gerade. Gleich noch einmal.", 409);
+      try {
+        return await listAction(d, parsed.manifest, body.mode === "replace", true);
+      } finally {
+        await held.release();
       }
-      const [verified, prev, idKey] = await Promise.all([readVerified(store), d.loadCatalog(), d.idKey()]);
-      if (!idKey) return bad("Nicht eingerichtet.", 503);
-      const copy: Catalog = prev
-        ? (JSON.parse(JSON.stringify(prev)) as Catalog)
-        : { v: 1, importedAt: 0, complete: false, warnings: [], indexName: null, indexStand: null, songs: [] };
-      copy.warnings = [];
-      // The same ids as the next "Einlesen" (the stored catalog is also last time's).
-      const placements = importHoermix(manifest, verified, idKey, copy, prev);
-      if (body.action === "manifest") await putJSON(store, HM_MANIFEST_KEY, manifest);
-      return ok({ saved: body.action === "manifest", sets: manifest.sets.length, placements, warnings: copy.warnings, catalog: !!prev });
     }
   }
   return bad("Unbekannte Aktion.");
 }
 
-/** Expired ticket records, and staging objects without a live ticket. */
+/** Plan or publish (save) the given sets: merged into the stored list, or replacing it. */
+async function listAction(d: AdminDeps, given: HoermixManifest, replace: boolean, save: boolean): Promise<AdminResult> {
+  const { store } = d;
+  const now = d.now ?? Date.now;
+  let manifest: HoermixManifest = given;
+  if (!replace) {
+    // Only the given sets change; every other stored set stays.
+    let stored: HoermixManifest | null;
+    try {
+      stored = await readManifest(store);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === LIST_INVALID)) throw error;
+      return bad("Die gespeicherte Hörmix-Liste ist ungültig. Nur vollständig ersetzen (--replace).", 409);
+    }
+    if (stored) {
+      const merged = mergeManifest(stored, manifest, now());
+      if ("error" in merged) return bad(`Hörmix-Liste: ${merged.error}.`);
+      manifest = merged.manifest;
+    }
+  }
+  const [verified, prev, idKey] = await Promise.all([readVerified(store), d.loadCatalog(), d.idKey()]);
+  if (!idKey) return bad("Nicht eingerichtet.", 503);
+  const copy: Catalog = prev
+    ? (JSON.parse(JSON.stringify(prev)) as Catalog)
+    : { v: 1, importedAt: 0, complete: false, warnings: [], indexName: null, indexStand: null, songs: [] };
+  copy.warnings = [];
+  // The same ids as the next "Einlesen" (the stored catalog is also last time's).
+  const placements = importHoermix(manifest, verified, idKey, copy, prev);
+  if (save) await putJSON(store, HM_MANIFEST_KEY, manifest);
+  return ok({ saved: save, sets: manifest.sets.length, placements, warnings: copy.warnings, catalog: !!prev });
+}
+
+type LockDoc = { owner: string; at: number };
+
+/**
+ * The list lock (create-only record). A lock older than LOCK_MS (or not
+ * readable) is left from a request that died and is taken over; a publish
+ * itself takes seconds. Nothing deletes a lock it has not read as dead: of
+ * several requests that find the same dead lock, only the one that creates
+ * its takeover mark (create-only, named by the lock's bytes) removes it.
+ */
+async function listLock(d: AdminDeps): Promise<{ release: () => Promise<void> } | null> {
+  const now = d.now ?? Date.now;
+  const owner = randomBytes(12).toString("hex");
+  const take = () => putJSON(d.store, HM_LIST_LOCK, { owner, at: now() } satisfies LockDoc, { ifAbsent: true });
+  let got = await take();
+  if (!got) {
+    const raw = await d.store.get(HM_LIST_LOCK);
+    if (!raw) {
+      // Released meanwhile.
+      got = await take();
+    } else {
+      let cur: Partial<LockDoc> | null = null;
+      try {
+        cur = JSON.parse(new TextDecoder().decode(raw)) as Partial<LockDoc> | null;
+      } catch {
+        cur = null;
+      }
+      if (typeof cur?.at !== "number" || now() - cur.at > LOCK_MS) {
+        const mark = `${HM_LOCK_TAKEN_PREFIX}/${createHash("sha256").update(raw).digest("hex").slice(0, 32)}.json`;
+        if (await putJSON(d.store, mark, { at: now() }, { ifAbsent: true })) {
+          await d.store.del([HM_LIST_LOCK]);
+          got = await take();
+        }
+      }
+    }
+  }
+  if (!got) return null;
+  return {
+    async release() {
+      // Only its own lock (a taken-over one belongs to someone else now).
+      const cur = await getJSON<LockDoc>(d.store, HM_LIST_LOCK).catch(() => null);
+      if (cur?.owner === owner) await d.store.del([HM_LIST_LOCK]).catch(() => undefined);
+    },
+  };
+}
+
+/** Expired ticket records and check markers, old lock takeover marks, and staging objects without a live ticket. */
 async function sweep(d: AdminDeps, at: number) {
   const live = new Set<string>();
   const dead: string[] = [];
@@ -216,6 +311,21 @@ async function sweep(d: AdminDeps, at: number) {
     const t = e.name.endsWith(".json") ? parseTicketId(e.name.slice(0, -5)) : null;
     if (t && t.exp >= at) live.add(t.tid);
     else dead.push(`${HM_TICKET_PREFIX}/${e.name}`);
+  }
+  // A marker goes only once its ticket has expired: until then it keeps a
+  // second check of that ticket out.
+  for (const e of await d.store.list(HM_USED_PREFIX)) {
+    if (e.dir) continue;
+    const t = e.name.endsWith(".json") ? parseTicketId(e.name.slice(0, -5)) : null;
+    if (!t || t.exp < at) dead.push(`${HM_USED_PREFIX}/${e.name}`);
+  }
+  // Takeover marks of dead list locks (rare): after an hour no request still
+  // acts on a lock it read back then.
+  for (const e of await d.store.list(HM_LOCK_TAKEN_PREFIX)) {
+    if (e.dir) continue;
+    const key = `${HM_LOCK_TAKEN_PREFIX}/${e.name}`;
+    const m = await getJSON<{ at?: unknown }>(d.store, key);
+    if (typeof m?.at !== "number" || at - m.at > MARK_MS) dead.push(key);
   }
   if (dead.length) await d.store.del(dead);
   const stale = (await d.audio.listStaged()).filter((s) => !live.has(s.tid) && at - s.at > STALE_MS).map((s) => s.tid);

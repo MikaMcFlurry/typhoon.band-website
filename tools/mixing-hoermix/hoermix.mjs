@@ -28,9 +28,10 @@
 //                 "join": null, "take": null, "version": "08b", "newest": true, "note": null,
 //                 "variants": [ { "key": "mit-orgel", "label": "mit Orgel", "file": "Lied-08b.mp3" }, … ] } ] }
 //
-// Output names a file only by its set and variant key ("01-08b/mit-orgel"),
-// running numbers, sizes and fixed error classes: never a title, a file name,
-// a path, a hash, the password or an upload ticket. Set keys are therefore
+// Output names a file only by its place in the plan ("S3/V2": set 3, variant 2),
+// and otherwise prints running numbers, sizes, checked day and number fields
+// and fixed error classes: never a key, a take, a title, a file name, a path,
+// a hash, the password or an upload ticket. Set keys (used with --only) are
 // number and version only.
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -165,23 +166,43 @@ export function loadPlanSets(plan, only) {
   if (!plan || !Array.isArray(plan.sets)) throw fail("plan: sets missing");
   const keys = only ? new Set(String(only).split(",")) : null;
   const sets = plan.sets.filter((s) => !keys || keys.has(s?.key));
-  if (keys) for (const k of keys) if (!sets.some((s) => s.key === k)) throw fail(`plan: no set "${SET_KEY_RE.test(k) ? k : "?"}"`);
+  if (keys) for (const k of keys) if (!sets.some((s) => s.key === k)) throw fail("plan: a set given with --only is not in the plan");
   return sets;
 }
 
-/** The files of the given sets; every set and variant key must be of the printable form. */
+/**
+ * The files of the given sets, each labelled by its place in the whole plan
+ * ("S3/V2"), so a label stays the same with or without --only.
+ */
 export function planFiles(plan, sets) {
   const out = [];
-  for (const [i, set] of sets.entries()) {
-    if (!SET_KEY_RE.test(set?.key ?? "")) throw fail(`plan: set ${i + 1}: key must be number and version only, like "01-08b"`);
-    if (!Array.isArray(set.variants)) throw fail(`plan: set ${set.key}: variants missing`);
+  for (const set of sets) {
+    const s = `S${plan.sets.indexOf(set) + 1}`;
+    if (!SET_KEY_RE.test(set?.key ?? "")) throw fail(`plan: ${s}: key must be number and version only, like "03-v1"`);
+    if (!Array.isArray(set.variants)) throw fail(`plan: ${s}: variants missing`);
     for (const [j, v] of set.variants.entries()) {
-      if (!VARIANT_KEY_RE.test(v?.key ?? "") || typeof v.file !== "string") throw fail(`plan: set ${set.key}, variant ${j + 1}: key or file invalid`);
+      if (!VARIANT_KEY_RE.test(v?.key ?? "") || typeof v.file !== "string") throw fail(`plan: ${s}/V${j + 1}: key or file invalid`);
       const path = isAbsolute(v.file) ? v.file : join(String(plan.root ?? ""), v.file);
-      out.push({ set, variant: v, path, name: basename(path), label: `${set.key}/${v.key}` });
+      out.push({ set, variant: v, path, name: basename(path), label: `${s}/V${j + 1}` });
     }
   }
   return out;
+}
+
+const DAY_RE = /^\d{2}\.\d{2}$/;
+const CODE_RE = /^\d{1,2}[A-Z]?(?:\+[A-Z])?$/;
+const SONG_CODE_RE = /^[0-9A-Z+]{1,6}$/;
+const HOW = new Set(["production", "main", "own", "kept"]);
+const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : "?");
+
+/**
+ * One placement of the server's plan, with only checked fields: day, number,
+ * whether it has a take (not the take's text), the song's number, how it was
+ * placed and how many of its files are verified.
+ */
+export function placementLine(p, i) {
+  const f = (re, v) => (typeof v === "string" && re.test(v) ? v : "?");
+  return `  #${i + 1} ${f(DAY_RE, p?.day)} ${f(CODE_RE, p?.code)}${p?.take ? " (take)" : ""} → song ${f(SONG_CODE_RE, p?.songCode)} (${HOW.has(p?.how) ? p.how : "?"}) ${count(p?.ready)}/${count(p?.of)} verified`;
 }
 
 /** sha256 and size of a planned file (hashed once per run). */
@@ -354,17 +375,18 @@ async function main() {
       for (const m of missing) log(`  not verified: ${m}`);
       if (cmd === "publish" && missing.length) throw fail(`publish refused: ${missing.length} selected file(s) not verified, upload them first`);
       const r = await session.post({ action: cmd === "plan" ? "plan" : "manifest", manifest, mode: a.replace ? "replace" : "merge" });
-      log(`${cmd}: ${r.status} saved=${r.data.saved ?? false} sets=${r.data.sets ?? "?"} catalog=${r.data.catalog ?? "?"}`);
-      for (const p of r.data.placements ?? []) log(`  ${p.day} ${p.code}${p.take ? " " + p.take : ""} ${p.version} → song ${p.songCode} (${p.how}) ${p.ready}/${p.of} verified`);
-      // The server's own Hörmix warnings only (they name day, number and version).
-      for (const w of r.data.warnings ?? []) if (/^Hörmix /.test(w)) log(`  ! ${w}`);
+      // Warnings as a count only: their text names takes and versions. The
+      // admin page shows them in full.
+      const warnings = Array.isArray(r.data.warnings) ? r.data.warnings.length : 0;
+      log(`${cmd}: ${r.status} saved=${r.data.saved === true} sets=${count(r.data.sets)} catalog=${r.data.catalog === true} warnings=${warnings}`);
+      for (const [i, p] of (Array.isArray(r.data.placements) ? r.data.placements : []).entries()) log(placementLine(p, i));
+      // The server's refusals are fixed texts (set and variant by number only).
       if (r.status !== 200) throw fail(`${cmd} refused (${r.status})${typeof r.data.error === "string" ? ": " + r.data.error : ""}`);
       if (cmd === "publish") {
         const s = await session.req("/api/mixing/admin/sync", { method: "POST", body: {} });
         const d = await s.json().catch(() => ({}));
-        const warnings = Array.isArray(d.warnings) ? d.warnings : [];
-        log(`sync: ${s.status} added=${d.added ?? "?"} complete=${d.complete ?? "?"} warnings=${warnings.length}`);
-        for (const w of warnings) if (/^Hörmix /.test(w)) log(`  ! ${w}`);
+        const n = Array.isArray(d.warnings) ? d.warnings.length : 0;
+        log(`sync: ${s.status} added=${count(d.added)} complete=${d.complete === true} warnings=${n}`);
         if (s.status !== 200) throw fail(`sync failed (${s.status})`);
       }
       return;

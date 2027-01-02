@@ -517,22 +517,30 @@ Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin sessio
    fresh random upload id and hands out a signed upload URL for that id's staging
    object `u/<upload id>.mp3` only (no overwrite), never for a file's own place. The
    bytes go from the PC to the bucket; they never pass through Vercel.
-2. `verify` with the ticket – the server consumes the ticket record first (a ticket is
-   checked once, whatever the outcome), reads the staged object in full and hashes it.
-   Only when sha256 and size are the announced ones does it move the object to
-   `h/<sha256>.mp3` and write the check `hoermix/ok/<sha>-<size>-<time>.json` into the
-   private store. The staging object is deleted either way. A signed upload URL stays
-   usable until it expires, but what it writes after its ticket is used is never
-   checked or moved; staging objects without a live ticket are swept (after 10 min) on
-   the next `ticket`.
+2. `verify` with the ticket – the server first creates the ticket's check marker
+   `hoermix/tu/<ticket>.json` (create-only: a ticket is checked once, whatever the
+   outcome, also when two requests come at the same time; the marker stays until the
+   ticket has expired). A check starts only with at least 10 min of its ticket left.
+   It reads the staged object in full and hashes it. Only when sha256 and size are the
+   announced ones does it move the object to `h/<sha256>.mp3`, read the size back there
+   and write the check `hoermix/ok/<sha>-<size>-<time>.json` into the private store.
+   Then the staging object is deleted, and only after it the ticket record, either way:
+   while the check runs, the upload URL cannot overwrite the staged object and the sweep
+   leaves it alone. A signed upload URL stays usable until it expires, but what it
+   writes after its ticket is used is never checked or moved; staging objects without a
+   live ticket are swept (after 10 min) on the next `ticket`.
    `verify` without a ticket re-checks a file already in its place; a missing or other
    file takes its check (and the object) with it.
 3. `publish` – a small list (`config/hoermix.json`: day, number, title, take, version,
    newest, note, variants with sha256, size and name) is checked field by field and
    merged into the stored one: a set of the same day, number, take and version is
    replaced, every other stored set stays (`--replace`: the given sets become the whole
-   list). `publish` refuses while a selected file is not verified. Then the catalog is
-   read in again. Only verified files are imported.
+   list). The server saves it only when every given file has its check and is in its
+   place with that size (else 409, nothing saved; the tool refuses before that already).
+   One publish at a time: it holds the list lock `hoermix/list-lock.json` (create-only)
+   while it reads, merges and writes the list; a second one meanwhile gets 409 and
+   tries again, and a lock older than 2 min (from a request that died) is taken over.
+   Then the catalog is read in again. Only verified files are imported.
 
 A stored list that is not valid (broken JSON or a field) stops the sync before
 anything is saved: the last catalog stays with its Hörmixe. `status` says so, and
@@ -554,9 +562,12 @@ The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts th
 the audio route and saves it only when size and sha256 match the check. A 206 answer
 from the bucket must be exactly the part asked for, or the read fails.
 
-The tool prints no titles, file names, paths, hashes, tickets or tokens: each file is
-named by its set and variant key (`01-08b/mit-orgel`), each server refusal by a fixed
-reason (`ticket`, `missing`, `size`, `hash`), and unexpected errors by their kind only.
+The tool prints no titles, takes, keys, file names, paths, hashes, tickets or tokens:
+each file is named by its place in the plan (`S3/V2`: set 3, variant 2, the same with
+or without `--only`), a placement by its day, number, song number and counts (a take
+only as "(take)"), server warnings by their count (the admin page shows them), each
+server refusal by a fixed reason (`ticket`, `missing`, `size`, `hash`) or fixed text,
+and unexpected errors by their kind only.
 `check` fails when a planned file is not in the catalog, when the bucket is not
 private, or when a direct read of the bucket without the service key is not refused
 (also when the answer is unclear).

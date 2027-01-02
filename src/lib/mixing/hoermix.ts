@@ -90,6 +90,15 @@ export function parseTicketId(raw: unknown): { id: string; tid: string; exp: num
 
 export const ticketKey = (id: string) => `${HM_TICKET_PREFIX}/${id}.json`;
 
+/** "hoermix/tu/<ticket>.json": created once (create-only) by the one check a ticket gets. */
+export const HM_USED_PREFIX = "hoermix/tu";
+export const usedKey = (id: string) => `${HM_USED_PREFIX}/${id}.json`;
+
+/** Held (create-only) while a publish reads, merges and writes the list. */
+export const HM_LIST_LOCK = "hoermix/list-lock.json";
+/** "hoermix/lt/<hash of a dead lock>.json": who took that lock over (create-only). */
+export const HM_LOCK_TAKEN_PREFIX = "hoermix/lt";
+
 /** Verified files from a listing of HM_OK_PREFIX (the newest check of a file wins). */
 export function verifiedFrom(names: string[]): Verified {
   const out: Verified = new Map();

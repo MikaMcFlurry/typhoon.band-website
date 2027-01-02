@@ -163,7 +163,8 @@ export default function HoermixDownload({ file, name }: { file: ClientFile; name
         )}
       </div>
       {state.phase === "error" && (
-        <p className="st-field-error mt-2" role="alert">
+        // A row of its own in the wrapping .mx-share line.
+        <p className="st-field-error basis-full" role="alert">
           Download abgebrochen: {state.text}
         </p>
       )}

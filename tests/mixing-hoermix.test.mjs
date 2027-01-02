@@ -11,10 +11,12 @@ import { join } from "node:path";
 import { importCatalog } from "../src/lib/mixing/importer.ts";
 import { importProduction } from "../src/lib/mixing/production.ts";
 import { PlaceholderSource, PLACEHOLDER_PRODUCTION, PLACEHOLDER_ROOT } from "../src/lib/mixing/placeholder.ts";
-import { MemoryStore, putJSON } from "../src/lib/mixing/store.ts";
+import { getJSON, MemoryStore, putJSON } from "../src/lib/mixing/store.ts";
 import { allEntries, entrySig, findFile, liveShares, setShared, shareDocs, syncCatalog } from "../src/lib/mixing/catalog.ts";
 import { catalogView } from "../src/lib/mixing/view.ts";
 import {
+  HM_LIST_LOCK,
+  HM_LOCK_TAKEN_PREFIX,
   HM_MANIFEST_KEY,
   HM_MAX_BYTES,
   importHoermix,
@@ -32,7 +34,7 @@ import {
   verifiedFrom,
 } from "../src/lib/mixing/hoermix.ts";
 import { assertPrivate, DirAudioStore, HoermixSource, rangeMatches, stagePath } from "../src/lib/mixing/audio-store.ts";
-import { hoermixAdmin, STALE_MS, TICKET_MS } from "../src/lib/mixing/hoermix-admin.ts";
+import { CHECK_MS, hoermixAdmin, LOCK_MS, MARK_MS, STALE_MS, TICKET_MS } from "../src/lib/mixing/hoermix-admin.ts";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
 const OPTS = { folder: PLACEHOLDER_PRODUCTION, archiveDate: "29.12" };
@@ -123,8 +125,11 @@ class FakeAudio {
     this.staged.set(tid, { data: Buffer.from(data), at: this.now() });
     return "ok";
   }
+  /** Runs while a staged object is being hashed (what else may happen meanwhile). */
+  onDigest = null;
   async digestStaged(tid) {
     await assertPrivate(this);
+    if (this.onDigest) await this.onDigest();
     const s = this.staged.get(tid);
     return s ? { sha256: sha(s.data), size: s.data.length } : null;
   }
@@ -149,6 +154,15 @@ class FakeAudio {
   async usage() {
     return { buckets: [] };
   }
+}
+
+/** Every file of the given sets stored and checked by the server (only the sizes matter here). */
+async function checkedAll(a, sets) {
+  for (const s of sets)
+    for (const v of s.variants) {
+      a.audio.files.set(v.sha256, { length: v.size });
+      await putJSON(a.store, okKey(v.sha256, v.size, AT), { sha256: v.sha256, size: v.size, at: AT });
+    }
 }
 
 /** The admin's Hörmix actions on a stand-in store and bucket, with a clock. */
@@ -760,6 +774,9 @@ test("admin: a public or missing bucket stops every upload, check, listing and p
 test("admin: publishing changes only the sets given; a broken stored list takes a full replace", async () => {
   const a = adminOf();
   const m = sample();
+  const changed = structuredClone(m.sets[0]);
+  changed.variants = [variant("orgel", "mit Orgel", "Testlied-08b-neu.mp3")];
+  await checkedAll(a, [...m.sets, changed]);
   const saved = async () => (await readManifest(a.store)).sets.map((s) => `${s.code}|${s.take ?? ""}`);
   const r1 = await a.call({ action: "manifest", manifest: { sets: [m.sets[0], m.sets[1]] } });
   assert.equal(r1.status, 200);
@@ -770,8 +787,6 @@ test("admin: publishing changes only the sets given; a broken stored list takes 
   assert.equal(r2.body.sets, 3);
   assert.deepEqual((await saved()).sort(), ["01|", "02|Take A", "03|"]);
   // A new upload of a stored set replaces it, once.
-  const changed = structuredClone(m.sets[0]);
-  changed.variants = [variant("orgel", "mit Orgel", "Testlied-08b-neu.mp3")];
   assert.equal((await a.call({ action: "manifest", manifest: { sets: [changed] } })).body.sets, 3);
   const s01 = (await readManifest(a.store)).sets.find((s) => s.code === "01");
   assert.deepEqual(s01.variants.map((v) => v.sha256), [sha("Testlied-08b-neu.mp3")]);
@@ -801,4 +816,148 @@ test("admin: publishing changes only the sets given; a broken stored list takes 
   assert.equal(r6.status, 200);
   assert.deepEqual(await saved(), ["01|"]);
   assert.equal((await a.call({ action: "status" })).body.problem, null);
+  assert.equal(await a.store.get(HM_LIST_LOCK), null, "the list lock is released");
+});
+
+test("admin: of checks of one ticket at the same time exactly one runs; nothing else touches its staging object meanwhile", async () => {
+  const a = adminOf();
+  const data = randomBytes(6000);
+  const h = sha(data);
+  const t = (await a.call({ action: "ticket", sha256: h, size: data.length })).body;
+  a.audio.upload(t.target.token, data);
+  const verify = () => a.call({ action: "verify", sha256: h, size: data.length, ticket: t.ticket });
+  // While the one check hashes: time passes, another ticket sweeps, and the
+  // same upload URL tries to write the path again.
+  let during = null;
+  a.audio.onDigest = async () => {
+    a.audio.onDigest = null;
+    a.tick(STALE_MS + 1);
+    await a.call({ action: "ticket", sha256: sha("y"), size: 10 });
+    during = { staged: a.audio.staged.has(parseTicketId(t.ticket).tid), rewrite: a.audio.upload(t.target.token, randomBytes(6000)) };
+  };
+  const results = await Promise.all([verify(), verify(), verify()]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 422, 422], JSON.stringify(results.map((r) => r.body)));
+  assert.ok(results.filter((r) => r.status === 422).every((r) => r.body.reason === "ticket"));
+  assert.deepEqual(during, { staged: true, rewrite: "exists" }, "the staging object stays and cannot be overwritten during the check");
+  assert.ok(a.audio.files.get(h).equals(data), "exactly the checked bytes");
+  assert.equal(a.audio.staged.size, 0);
+  assert.equal((await verify()).body.reason, "ticket", "and never again");
+});
+
+test("admin: a check starts only with enough of its ticket left", async () => {
+  const a = adminOf();
+  const data = randomBytes(3000);
+  const h = sha(data);
+  const t = (await a.call({ action: "ticket", sha256: h, size: data.length })).body;
+  a.audio.upload(t.target.token, data);
+  a.tick(TICKET_MS - CHECK_MS + 1);
+  const r = await a.call({ action: "verify", sha256: h, size: data.length, ticket: t.ticket });
+  assert.equal(r.body.reason, "ticket");
+  assert.equal(a.audio.files.size, 0);
+});
+
+test("admin: publish saves only files the server has checked and that are in their place", async () => {
+  const a = adminOf();
+  const m = sample();
+  const one = { sets: [m.sets[1]] };
+  const v = m.sets[1].variants[0];
+  // Not checked at all.
+  let r = await a.call({ action: "manifest", manifest: one });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.unchecked, 1);
+  assert.match(r.body.error, /nicht geprüft/);
+  assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
+  // Checked, but the object is gone (or of another size).
+  await putJSON(a.store, okKey(v.sha256, v.size, AT), { sha256: v.sha256, size: v.size, at: AT });
+  assert.equal((await a.call({ action: "manifest", manifest: one })).status, 409);
+  a.audio.files.set(v.sha256, { length: v.size - 1 });
+  assert.equal((await a.call({ action: "manifest", manifest: one })).status, 409);
+  assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
+  // plan still shows where the set would go (nothing saved).
+  const p = await a.call({ action: "plan", manifest: one });
+  assert.equal(p.status, 200);
+  assert.equal(p.body.saved, false);
+  assert.equal(p.body.placements.length, 1);
+  assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
+  // Both: saved.
+  a.audio.files.set(v.sha256, { length: v.size });
+  r = await a.call({ action: "manifest", manifest: one });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await readManifest(a.store)).sets.length, 1);
+});
+
+test("admin: one publish at a time; a lock left by a dead request is taken over", async () => {
+  const a = adminOf();
+  const m = sample();
+  await checkedAll(a, m.sets);
+  // Held by another publish right now.
+  await putJSON(a.store, HM_LIST_LOCK, { owner: "other", at: AT });
+  const busy = await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /läuft gerade/);
+  assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
+  // Left behind: taken over after LOCK_MS, and released.
+  a.tick(LOCK_MS + 1);
+  assert.equal((await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } })).status, 200);
+  assert.equal(await a.store.get(HM_LIST_LOCK), null);
+  // Several at the same time: each either lands in the list or is told to try again; none is lost.
+  const results = await Promise.all([1, 2, 3].map((i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } })));
+  const list = (await readManifest(a.store)).sets.map((s) => `${s.code}|${s.take ?? ""}`);
+  for (const [n, r] of results.entries()) {
+    const s = m.sets[n + 1];
+    if (r.status === 200) assert.ok(list.includes(`${s.code}|${s.take ?? ""}`), `set ${n + 1} lost`);
+    else assert.match(r.body.error, /läuft gerade/);
+  }
+  assert.ok(results.some((r) => r.status === 200));
+  assert.ok(list.includes("01|"), "the earlier set stays");
+  assert.equal(await a.store.get(HM_LIST_LOCK), null);
+});
+
+/** A store whose next read of the list lock can run something first, or answer with old bytes. */
+class LockStore extends MemoryStore {
+  beforeLockGet = null;
+  lagged = null;
+  async get(key) {
+    if (key === HM_LIST_LOCK) {
+      const hook = this.beforeLockGet;
+      this.beforeLockGet = null;
+      if (hook) await hook();
+      if (this.lagged) {
+        const old = this.lagged;
+        this.lagged = null;
+        return old;
+      }
+    }
+    return super.get(key);
+  }
+}
+
+test("admin: a dead list lock is taken over once; a lock taken meanwhile is never deleted", async () => {
+  const store = new LockStore();
+  const a = adminOf(new FakeAudio(), store);
+  const m = sample();
+  await checkedAll(a, m.sets);
+  const publish = (i) => a.call({ action: "manifest", manifest: { sets: [m.sets[i]] } });
+  await putJSON(store, HM_LIST_LOCK, { owner: "dead", at: AT });
+  a.tick(LOCK_MS + 1);
+  const dead = await store.get(HM_LIST_LOCK);
+  assert.equal((await publish(0)).status, 200, "taken over");
+  // Another publish holds the lock now; a request that read the dead lock
+  // before acts only now: it must leave the live lock alone.
+  await putJSON(store, HM_LIST_LOCK, { owner: "live", at: AT + LOCK_MS + 1 });
+  store.lagged = dead;
+  const late = await publish(1);
+  assert.equal(late.status, 409);
+  assert.match(late.body.error, /läuft gerade/);
+  assert.equal((await getJSON(store, HM_LIST_LOCK))?.owner, "live");
+  // Released between the failed take and the read: simply taken.
+  store.beforeLockGet = () => store.del([HM_LIST_LOCK]);
+  assert.equal((await publish(1)).status, 200);
+  assert.equal(await store.get(HM_LIST_LOCK), null, "and released");
+  assert.deepEqual((await readManifest(store)).sets.map((s) => s.code).sort(), ["01", "03"]);
+  // Takeover marks are swept after an hour.
+  assert.equal((await store.list(HM_LOCK_TAKEN_PREFIX)).length, 1);
+  a.tick(MARK_MS + 1);
+  await a.call({ action: "ticket", sha256: sha("z"), size: 10 });
+  assert.equal((await store.list(HM_LOCK_TAKEN_PREFIX)).length, 0);
 });
