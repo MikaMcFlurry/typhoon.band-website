@@ -585,6 +585,71 @@ Local runs use `MIXING_AUDIO_DIR` (a folder) and a local upload stand-in
 (`PUT /api/mixing/hoermix-upload/<upload id>`, one-use token for one staging path,
 404 on Vercel).
 
+## Song order ("Liedordnung")
+
+The stored catalog groups versions as the folders and the imports found them: blocks
+of the main folder, production groups and Hörmix recordings, often without a title.
+The song order (admin only, `config/lieder.json` in the private store) says which of
+them are one song: a number, a title and its recordings (day, and take or part where
+a day has more than one). A recording names its sources by number:
+
+| Source            | What it is                                             |
+| ----------------- | ------------------------------------------------------ |
+| `main:04`         | a song of the main folder (all its takes)              |
+| `main:04/A`       | one take of it (`main:04/A/B`: the A/B comparison)     |
+| `prod:29.12:04A`  | the production group of a day and number               |
+| `hm:30.12:31M`    | the Hörmix versions of a day and number (all versions) |
+
+The order only changes what the view shows. The stored catalog, entry ids, shares,
+ratings and notes are not touched, nothing is moved or migrated: notes stay per stored
+song (`fb/<songId>/…`), every take of the view names the stored song it belongs to,
+and the feedback of a song of the order is read from all of its stored songs
+(`GET /api/mixing/feedback?song=<id>,<id>`, at most 16 per request: the page asks in
+groups, one after another, and a closed panel asks for no further group; the server reads at most 4 logs at a time, for a band member
+only those with a version shared right now, and the share documents 16 at a time). A
+panel shows only the notes of its own versions, also to
+the admin (a stored song's log may hold notes on a take shown under another song).
+A production group or Hörmix source belongs to the recording of its own day: a
+recording without a day, or of another day, refuses it; days must be real calendar
+days. With an order the list shows
+the ordered songs by number, under each its recording days; two takes or parts of one
+day ("Take A", "Teil B", "Schluss") stand under that day, side by side where they fit,
+a source without a day under
+"ohne Datum". Within a recording: the mix versions (called "Bisherige Versionen" once a
+production mix or Hörmix follows them), the production mix, then the Hörmixe, the
+newest last. A chip names what the take holds and, for a song of several takes, the
+take unless the recording already says it; never the recording twice. Two recordings
+of one song never share day and part. A song opens on its latest recording with a day
+(its newest Hörmix, else its production mix, else its current version); on a phone
+an opened song of the order moves to the top of the screen in one jump, 12 px below
+the edge (/mixing has no fixed site header, so the site's header space does not apply;
+without an order the list behaves as before). With more than one recording the
+version heading, the player line, the rating, the note and the A/B button name it
+(the A/B button whenever two versions of different recordings would otherwise read
+alike, such as two production mixes of one code or "Take A · V01" on two days). The admin note list names a Hörmix take
+once when the version's code already says it ("08b mit Orgel", not "08b · 08b mit
+Orgel"; "Take 1 · 08b mit Orgel", not "08b · Take 1 · 08b mit Orgel"). A newest Hörmix marks the
+other versions of **its recording** as earlier ones, not those of another day. A take
+no source names is never guessed into a song: it stays in its stored song, listed
+after the ordered ones under "Noch keinem Lied zugeordnet". Each source belongs to one
+recording only. Without an order (or with one that no longer passes the checks) the
+view is as before. A band member sees a song of the order only with a version shared
+with them, under the order's title. The export and the admin note list name song,
+recording and take the same way (`src/lib/mixing/recname.ts`).
+
+`node tools/mixing-hoermix/hoermix.mjs order` shows where every take goes;
+`--order <file> --check` checks a list without saving it, `--order <file>` saves it
+(`POST /api/mixing/admin/lieder`, `{ songs }`; `{ check: true, songs }` only reports;
+`{ clear: true }` alone removes it; any other combination, a `check`/`clear` that is
+not a boolean, or a field of any other name, in the request, a song or a recording, is
+refused before anything is read or changed). The tool prints numbers,
+recording days, counts and the sources no take has yet, never titles: a take or part
+only in one of the fixed forms ("Take A", "Teil 2", "Schluss", "Teil B (Schluss)",
+"Take A und B im Vergleich", "Schnitt aus Teil A + B"; each a single capital letter or
+a number of up to two digits), else `(part)`, and the server's refusals only
+in their fixed wording. Without
+a stored order every stored take is reported as not yet in a song.
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,

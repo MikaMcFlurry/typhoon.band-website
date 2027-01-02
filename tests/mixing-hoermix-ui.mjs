@@ -40,7 +40,8 @@ async function login(page, role, pass, name) {
   await page.getByRole("button", { name: "Abmelden" }).waitFor({ timeout: 15000 });
 }
 async function openSong(page, code) {
-  const s = page.locator(".mx-song").filter({ has: page.locator(".mx-song-code", { hasText: new RegExp(`^${code}$`) }) });
+  // With a song order a number can show twice (the song, and the rest of a stored song): the song comes first.
+  const s = page.locator(".mx-song").filter({ has: page.locator(".mx-song-code", { hasText: new RegExp(`^${code}$`) }) }).first();
   await s.locator(".mx-song-head").click();
   const panel = page.locator(".mx-song[data-open]");
   await panel.getByRole("group", { name: "Versionen" }).waitFor({ timeout: 15000 });
@@ -59,14 +60,47 @@ async function overflow(page) {
   });
 }
 
+// The e2e left a song order saved: song 01 holds one recording (29.12.).
+const TITLE = "Örnek Geheimtitel";
+const recOf = (panel) => panel.getByRole("group", { name: "Aufnahme 29.12.", exact: true });
+
 // ── Admin, desktop ────────────────────────────────────────────────────────
 {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
   const page = await ctx.newPage();
   await login(page, "admin", ADMIN_PW);
+  await check("admin: songs of the order by number with their titles, the rest apart", async () => {
+    // textContent, not innerText: the heading styles upper-case the text on screen.
+    const codes = await page.locator(".mx-song-code").allTextContents();
+    const titles = await page.locator(".mx-song-title").allTextContents();
+    assert(codes[0] === "01" && titles[0] === TITLE, "song 01: " + codes[0] + " " + titles[0]);
+    assert(codes[1] === "02" && titles[1] === "Geheimtitel Zwei", "song 02: " + codes[1] + " " + titles[1]);
+    await page.getByRole("heading", { name: "Noch keinem Lied zugeordnet" }).waitFor();
+    await shot(page, "admin-lieder");
+  });
+  await check("admin: a song of the order shows its recordings by day, takes under their day, the latest open", async () => {
+    const two = await openSong(page, "02");
+    const days = await two.locator(".mx-rec-h").allTextContents();
+    assert(days.join("|") === "Aufnahme 29.12.|Aufnahme 30.12.", "days: " + days.join("|"));
+    const parts = await two.getByRole("group", { name: "Aufnahme 29.12.", exact: true }).locator(".mx-rec-sub").allTextContents();
+    assert(parts.join("|") === "Take A|Take B", "takes of 29.12.: " + parts.join("|"));
+    // Two recordings: every take button says its recording; only earlier mixes there, so no "Bisherige".
+    const a = two.getByRole("button", { name: "Aufnahme 29.12. · Take A: Mix-Versionen" });
+    await a.waitFor();
+    const latest = two.getByRole("button", { name: "Aufnahme 30.12.: Produktionsmix" });
+    assert((await latest.getAttribute("aria-pressed")) === "true", "the latest recording opens");
+    await two.getByRole("heading", { name: "Version wählen · Aufnahme 30.12." }).waitFor();
+    await two.locator(".mx-now", { hasText: /^02 · \S+ · 30\.12\. · / }).waitFor();
+    await shot(page, "admin-lieder-aufnahmen");
+    await a.click();
+    await two.getByRole("heading", { name: "Version wählen · Aufnahme 29.12. · Take A" }).waitFor();
+    await two.locator(".mx-song-head").click();
+  });
   const panel = await openSong(page, "01");
   await check("admin: the new Hörmix opens first, marked newest and not mastered", async () => {
-    const takes = panel.getByRole("group", { name: "Take" });
+    const takes = recOf(panel);
+    const chips = await takes.getByRole("button").allInnerTexts();
+    assert(chips.map((c) => c.split("\n")[0]).join("|") === "Bisherige Versionen|Produktionsmix|Neuer Hörmix", "takes: " + chips.join("|"));
     assert((await takes.getByRole("button", { name: /Neuer Hörmix/ }).getAttribute("aria-pressed")) === "true", "Hörmix take not selected");
     const versions = panel.getByRole("group", { name: "Versionen" });
     assert((await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).getAttribute("aria-pressed")) === "true", "08b mit Orgel not selected");
@@ -94,7 +128,7 @@ async function overflow(page) {
   });
   await check("admin: download is complete and checked (size and sha256)", async () => {
     const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), panel.getByRole("button", { name: "Herunterladen" }).click()]);
-    assert(/ 08b mit Orgel Aufnahme \d.* \(Hörmix, nicht gemastert\)\.mp3$/.test(dl.suggestedFilename()), "file name " + dl.suggestedFilename());
+    assert(dl.suggestedFilename() === `01 ${TITLE} 08b mit Orgel Aufnahme 29.12. (Hörmix, nicht gemastert).mp3`, "file name " + dl.suggestedFilename());
     const file = path.join(OUT, "download.mp3");
     await dl.saveAs(file);
     const got = readFileSync(file);
@@ -103,7 +137,7 @@ async function overflow(page) {
     await shot(page, "admin-download");
   });
   await check("admin: the production mix is still there, marked as earlier", async () => {
-    await panel.getByRole("group", { name: "Take" }).getByRole("button", { name: /Produktionsmix/ }).click();
+    await recOf(panel).getByRole("button", { name: /Produktionsmix/ }).click();
     await panel.getByText("Frühere Fassung", { exact: true }).first().waitFor();
     await shot(page, "admin-earlier");
   });
@@ -138,6 +172,7 @@ async function overflow(page) {
   await login(page, "band", BAND_PW, "Band Test");
   const panel = await openSong(page, "01");
   await check("band: the shared Hörmix only, no download button", async () => {
+    assert((await page.locator(".mx-song[data-open] .mx-song-title").textContent()) === TITLE, "song title");
     const versions = panel.getByRole("group", { name: "Versionen" });
     await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).waitFor();
     assert((await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).count()) === 0, "unshared variant visible");

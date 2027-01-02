@@ -1,4 +1,6 @@
 import { isOpaqueId, token } from "./crypto.ts";
+import { arrange, type SongOrder } from "./order.ts";
+import { recTake } from "./recname.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
 import {
   NOTE_CATEGORIES,
@@ -255,23 +257,42 @@ export function fmtTime(sec: number | null) {
 
 const dateFmt = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" });
 
-export function acceptedRows(catalog: Catalog, titles: Record<string, string>, eventsBySong: Map<string, FeedbackEvent[]>): ExportRow[] {
+export function acceptedRows(
+  catalog: Catalog,
+  titles: Record<string, string>,
+  eventsBySong: Map<string, FeedbackEvent[]>,
+  order: SongOrder | null = null,
+): ExportRow[] {
+  // Where each version is shown: under its song of the song order (with the
+  // recording), or under its stored song.
+  const place = new Map<string, { song: string; code: string; take: string; version: string; num: number }>();
+  for (const song of arrange(catalog, order)) {
+    const name = `${song.code} – ${song.ordered ? song.title : (titles[song.id] ?? song.label)}`;
+    for (const { take, rec } of song.takes) {
+      const kind =
+        take.kind === "production" ? `Produktionsmix · ${take.label}` : take.kind === "hoermix" ? `Hörmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
+      // Under a recording: what the take holds, never the recording twice (the same words as the panel).
+      const inRec = rec
+        ? recTake(
+            take,
+            rec.label,
+            song.takes.filter((x) => x.rec?.key === rec.key).map((x) => x.take),
+          )
+        : null;
+      const takeName = rec && inRec ? [`Aufnahme ${rec.label}`, inRec.kind, inRec.sub].filter(Boolean).join(" · ") : kind;
+      for (const e of take.entries) place.set(e.id, { song: name, code: song.code, take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999 });
+    }
+  }
   const rows: (ExportRow & { sort: string })[] = [];
   for (const song of catalog.songs) {
     const events = eventsBySong.get(song.id) ?? [];
     const statuses = statusMap(events);
     for (const ev of events) {
       if (ev.t !== "note" || statuses.get(ev.id)?.status !== "akzeptiert") continue;
-      let found: { take: string; version: string; num: number } | null = null;
-      for (const take of song.takes) {
-        const e = take.entries.find((x) => x.id === ev.entryId);
-        const takeName =
-          take.kind === "production" ? `Produktionsmix · ${take.label}` : take.kind === "hoermix" ? `Hörmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
-        if (e) found = { take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999 };
-      }
+      const found = place.get(ev.entryId);
       if (!found) continue;
       rows.push({
-        song: `${song.code} – ${titles[song.id] ?? song.label}`,
+        song: found.song,
         take: found.take,
         version: found.version,
         time: fmtTime(ev.pos),
@@ -279,7 +300,7 @@ export function acceptedRows(catalog: Catalog, titles: Record<string, string>, e
         text: ev.text,
         by: ev.by,
         date: dateFmt.format(ev.at),
-        sort: `${song.code}|${found.take}|${String(found.num).padStart(3, "0")}|${String(Math.round((ev.pos ?? -1) * 10) + 10).padStart(7, "0")}|${ev.at}`,
+        sort: `${found.code}|${found.take}|${String(found.num).padStart(3, "0")}|${String(Math.round((ev.pos ?? -1) * 10) + 10).padStart(7, "0")}|${ev.at}`,
       });
     }
   }

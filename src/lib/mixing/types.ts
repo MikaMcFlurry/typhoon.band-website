@@ -263,7 +263,17 @@ export type ClientStems = {
   changed?: boolean;
 };
 
-export type ClientTake = { id: string; kind?: TakeKind; code: string; label: string; entries: ClientEntry[] };
+export type ClientTake = {
+  id: string;
+  kind?: TakeKind;
+  code: string;
+  label: string;
+  /** The stored song the take belongs to: its notes and ratings are read and kept there. */
+  songId: string;
+  /** In an ordered song: the recording ("29.12. · Teil A") the take belongs to. */
+  rec?: { key: string; label: string };
+  entries: ClientEntry[];
+};
 
 export type ClientSong = {
   id: string;
@@ -271,6 +281,10 @@ export type ClientSong = {
   title: string;
   folderLabel: string;
   takes: ClientTake[];
+  /** A song of the admin's song order (title and number from there). */
+  ordered?: boolean;
+  /** A stored song with takes the song order does not name. */
+  unassigned?: boolean;
 };
 
 export type ClientCatalog = {

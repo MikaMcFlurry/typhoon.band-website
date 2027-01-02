@@ -21,6 +21,9 @@
 //             and direct bucket requests must fail. Fails when a selected
 //             file is not in the catalog or a probe gives no clear answer.
 //   remove    --sha <sha256>: delete one stored file and its check
+//   order     --order <lieder.json> [--check]: store the song order (titles and
+//             which recordings belong to which song; --check: only report);
+//             without --order: show where the stored takes go now
 //
 // The plan file lives outside the repository (song titles, file names):
 //   { "root": "<folder with the finished MP3 exports>",
@@ -300,11 +303,67 @@ async function probeBucket(probe, sha) {
   return `UNCLEAR ${codes.join("/")}`;
 }
 
+const SOURCE_KEY_RE = /^(main|prod|hm):[0-9A-Z.:+/]{1,20}$/;
+const SOURCE_KEY = String.raw`(?:main|prod|hm):[0-9A-Z.:+/]{1,20}`;
+// The only forms a take or part is printed in, as a whole: "Take A",
+// "Teil 2", "Schluss", "Teil B (Schluss)", "Take A und B im Vergleich",
+// "Schnitt aus Teil A + B" (one capital letter or a number of one or two
+// digits each). Anything else could be a title ("SOS", "S O S") and is not printed.
+const PART_X = String.raw`(?:[A-Z]|\d{1,2})`;
+const PART_NAME = String.raw`(?:Take|Teil) ${PART_X}`;
+const PART_ONE = String.raw`(?:${PART_NAME}|Schluss|Anfang|Ende)`;
+const PART_RE = new RegExp(String.raw`^(?:${PART_ONE}(?: \(${PART_ONE}\))?|${PART_NAME} und ${PART_X} im Vergleich|Schnitt aus ${PART_NAME} \+ ${PART_X})$`);
+const partShown = (part) => PART_RE.test(part);
+/** A recording's day and its take or part ("29.12. · Teil B (Schluss)"), or null: never a title. */
+export function recLabelShown(label) {
+  if (typeof label !== "string" || !label) return null;
+  // "29.12.", "29.12. · Take A", "ohne Datum · Schluss", or (an older server) only the part.
+  const m = /^(?:(\d{2}\.\d{2}\.|ohne Datum)(?: · (.+))?|(.+))$/.exec(label);
+  const day = m[1];
+  const part = m[2] ?? m[3];
+  if (part === undefined) return label;
+  return partShown(part) ? label : [day, "(part)"].filter(Boolean).join(" · ");
+}
+// The order's refusals as the server words them (numbers and source keys
+// only); any other text is not printed.
+const ORDER_ERROR_RE = new RegExp(
+  String.raw`^(?:Ungültige Anfrage\.|Speichern gerade nicht möglich\.|Liedordnung gerade nicht lesbar\.|Liedordnung: (?:Aktion ungültig|songs fehlt|1–\d{1,2} Lieder|(?:Lied \d{1,2}(?:, Aufnahme \d{1,2})?: )(?:ungültig|Nummer ungültig oder doppelt|Titel ungültig|1–\d{1,2} (?:Aufnahmen|Quellen)|Tag ungültig|Teil ungültig|Tag und Teil doppelt|Quelle ungültig|Quelle ${SOURCE_KEY} doppelt|Tag fehlt für ${SOURCE_KEY}|Tag passt nicht zu ${SOURCE_KEY})))$`,
+);
+export const orderErrorShown = (e) => (typeof e !== "string" ? "" : ORDER_ERROR_RE.test(e) ? e : "(text not shown)");
+
+/**
+ * Where the stored takes go under a song order: per song its number, per
+ * recording the day and take or part (when it is one of the plain forms),
+ * the kinds of takes with their number of versions, and the order's sources
+ * no stored take has. Never a title or a folder label.
+ */
+export function orderLines(report) {
+  if (!report || typeof report !== "object") return ["  (no report)"];
+  const out = [];
+  const takes = (list) =>
+    (Array.isArray(list) ? list : [])
+      .map((t) => `${["main", "production", "hoermix"].includes(t?.kind) ? t.kind : "?"}(${count(t?.entries)})`)
+      .join(" ");
+  for (const s of Array.isArray(report.songs) ? report.songs : []) {
+    const nr = typeof s?.nr === "string" && /^\d{2}$/.test(s.nr) ? s.nr : "??";
+    for (const [i, r] of (Array.isArray(s?.recordings) ? s.recordings : []).entries()) {
+      const label = recLabelShown(r?.label) ?? `recording ${i + 1}`;
+      out.push(`  ${nr} · ${label}: ${takes(r?.takes)}`);
+    }
+  }
+  const rest = Array.isArray(report.unassigned) ? report.unassigned : [];
+  out.push(`  unassigned: ${rest.length} stored song(s), ${rest.reduce((n, s) => n + (Array.isArray(s?.takes) ? s.takes.length : 0), 0)} take(s)`);
+  for (const s of rest) out.push(`    ${typeof s?.code === "string" && /^[0-9A-Z+/]{1,12}$/.test(s.code) ? s.code : "?"}: ${takes(s?.takes)}`);
+  const unused = (Array.isArray(report.unused) ? report.unused : []).filter((k) => typeof k === "string" && SOURCE_KEY_RE.test(k));
+  out.push(`  sources without a take: ${unused.length ? unused.join(", ") : "none"}`);
+  return out;
+}
+
 async function main() {
   const a = args(process.argv.slice(2));
   const cmd = a._[0];
   const base = String(a.base ?? "");
-  if (!cmd || !base) throw fail("usage: hoermix.mjs <status|prepare|upload|plan|publish|check|remove> --base <url> --password-file <file> [--plan <plan.json>] [--only key,key]");
+  if (!cmd || !base) throw fail("usage: hoermix.mjs <status|prepare|upload|plan|publish|check|remove|order> --base <url> --password-file <file> [--plan <plan.json>] [--only key,key] [--order <lieder.json>]");
   if (!a["password-file"]) throw fail("--password-file missing");
   let password;
   try {
@@ -345,6 +404,25 @@ async function main() {
     if (cmd === "remove") {
       const r = await session.post({ action: "remove", sha256: String(a.sha ?? "") });
       log(`remove: ${r.status} ${JSON.stringify(r.data)}`);
+      if (r.status !== 200) process.exitCode = 1;
+      return;
+    }
+    if (cmd === "order") {
+      let r;
+      if (a.order === undefined || a.order === true) {
+        r = await session.req("/api/mixing/admin/lieder");
+      } else {
+        let doc;
+        try {
+          doc = JSON.parse(await readFile(String(a.order), "utf8"));
+        } catch {
+          throw fail("order file unreadable or not valid JSON");
+        }
+        r = await session.req("/api/mixing/admin/lieder", { method: "POST", body: { songs: doc?.songs, ...(a.check ? { check: true } : {}) } });
+      }
+      const d = await r.json().catch(() => ({}));
+      log(`order: ${r.status} saved=${d.saved === true}${typeof d.error === "string" ? " " + orderErrorShown(d.error) : ""}`);
+      for (const line of orderLines(d.report)) log(line);
       if (r.status !== 200) process.exitCode = 1;
       return;
     }

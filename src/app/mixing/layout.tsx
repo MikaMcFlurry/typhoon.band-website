@@ -28,7 +28,7 @@ export const viewport: Viewport = {
 
 export default function MixingRootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html className={`${stage.variable} ${body.variable} ${mono.variable}`} lang="de">
+    <html className={`mx-root ${stage.variable} ${body.variable} ${mono.variable}`} lang="de">
       <body className="font-sans">{children}</body>
     </html>
   );

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClientCatalog, ClientNote, NoteStatus } from "@/lib/mixing/types";
+import { recTake } from "@/lib/mixing/recname";
 import { fmtClock, fmtDate, getJson, send } from "./api";
 
 const STATUSES: NoteStatus[] = ["offen", "akzeptiert", "abgelehnt", "erledigt"];
@@ -30,20 +31,37 @@ export default function AdminNotes({ catalog, onOpen }: { catalog: ClientCatalog
   const where = useMemo(() => {
     const m = new Map<string, { song: string; version: string }>();
     for (const s of catalog?.songs ?? [])
-      for (const t of s.takes)
+      for (const t of s.takes) {
+        // Under a recording: the recording once, then what the take holds (as the panel and the export say it).
+        const inRec = t.rec
+          ? recTake(
+              t,
+              t.rec.label,
+              s.takes.filter((o) => o.rec?.key === t.rec?.key),
+            )
+          : null;
+        const takeOf = (code: string) => {
+          // A Hörmix version whose code already says its take ("08b mit Orgel" in "08b") names it once.
+          const sub =
+            t.kind === "hoermix" && inRec?.sub
+              ? inRec.sub
+                  .split(" · ")
+                  .filter((p) => code !== p && !code.startsWith(`${p} `))
+                  .join(" · ") || null
+              : inRec?.sub;
+          return t.rec && inRec
+            ? [`Aufnahme ${t.rec.label}`, inRec.kind, sub].filter(Boolean).join(" · ")
+            : t.kind === "production"
+              ? "Produktionsmix"
+              : t.kind === "hoermix"
+                ? ["Hörmix", t.code].filter(Boolean).join(" · ")
+                : t.code && t.code !== "A/B"
+                  ? `Take ${t.code}`
+                  : "";
+        };
         for (const e of t.entries)
-          m.set(e.id, {
-            song: `${s.code} ${s.title || s.folderLabel}`,
-            version: `${
-              t.kind === "production"
-                ? "Produktionsmix · "
-                : t.kind === "hoermix"
-                  ? `Hörmix · ${t.code ? `${t.code} · ` : ""}`
-                  : t.code && t.code !== "A/B"
-                    ? `Take ${t.code} · `
-                    : ""
-            }${e.code}`,
-          });
+          m.set(e.id, { song: `${s.code} ${s.title || s.folderLabel}`, version: [takeOf(e.code), e.code].filter(Boolean).join(" · ") });
+      }
     return m;
   }, [catalog]);
 
