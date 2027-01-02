@@ -1,5 +1,6 @@
 import { housekeeping, readAccess, readSourceConfig } from "@/lib/mixing/access";
 import { liveShares, shareDocs, syncCatalog } from "@/lib/mixing/catalog";
+import { pendingImports, proofContext } from "@/lib/mixing/handoff";
 import { fail, json } from "@/lib/mixing/http";
 import { readProductionConfig } from "@/lib/mixing/production";
 import { guard } from "@/lib/mixing/runtime";
@@ -15,6 +16,7 @@ export async function POST(req: Request) {
   if (g instanceof Response) return g;
   const { ctx } = g;
   let result: Awaited<ReturnType<typeof syncCatalog>>;
+  let proof: Awaited<ReturnType<typeof proofContext>> | null;
   try {
     const [access, source, production] = await Promise.all([
       readAccess(ctx.store),
@@ -22,7 +24,9 @@ export async function POST(req: Request) {
       readProductionConfig(ctx.store),
     ]);
     if (!access || !source) return fail(503, "Nicht eingerichtet.");
-    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production);
+    // Mixes without master count only with their delivery receipt (handoff.ts).
+    proof = production ? await proofContext(ctx.store, ctx.source, access.idKey) : null;
+    result = await syncCatalog(ctx.store, ctx.source, source.root, access.idKey, production && { ...production, proof });
   } catch (error) {
     // Logs and the admin see only a fixed cause, never ids or file names.
     const cause = syncFailure(error);
@@ -45,6 +49,9 @@ export async function POST(req: Request) {
     sharesChecked = false;
     console.error("mixing sync: shares unreadable after save:", "storage");
   }
+  // Accepted deliveries this catalog does not list yet: the pick-up re-reads
+  // until `pending` is 0, so a delivery is never left waiting unnoticed.
+  const pending = proof ? pendingImports(proof.delivered, result.catalog) : { open: 0, old: 0 };
   return json({
     ok: true,
     added: result.added,
@@ -53,6 +60,8 @@ export async function POST(req: Request) {
     importedAt: result.catalog.importedAt,
     complete: result.catalog.complete,
     warnings: result.catalog.warnings,
+    pending: pending.open,
+    pendingOld: pending.old,
   });
 }
 

@@ -1,4 +1,5 @@
 import { opaqueId } from "./crypto.ts";
+import type { ProofCtx } from "./handoff.ts";
 import { humanLabel, idLike, MAX_AUDIO_BYTES, type MainGaps } from "./importer.ts";
 import { getJSON, type Store } from "./store.ts";
 import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, SourceListing, SrcRef } from "./types.ts";
@@ -30,10 +31,18 @@ import type { Catalog, CatEntry, CatFile, CatSong, CatTake, Source, SourceItem, 
 // its last state (a set only while its day and number are unchanged, also when
 // a part of the production folder's listing already shows it renamed), nothing
 // new is taken from it.
+//
+// A mix that is not mastered yet ("Hörmix – Ohne Orgel – Title V2.mp3" next
+// to "Mix – Ohne Orgel – Title V2.wav" or "Premaster – …V2.wav", and the
+// version's info text, no master) counts only with its delivery receipt
+// (`proof`, see handoff.ts): the receipt names exactly these files with their
+// sizes, and the listening copy that is actually served must have the
+// receipt's SHA-256. Such an entry is labelled "nicht gemastert". The rules
+// for versions with a master are the same as before.
 
 export const PRODUCTION_KEY = "config/production.json";
 export type ProductionConfig = { v: 1; folder: string; archiveDate: string | null; at: number };
-export type ProductionOptions = { folder: string; archiveDate: string | null };
+export type ProductionOptions = { folder: string; archiveDate: string | null; proof?: ProofCtx | null };
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const MAX_SETS = 40;
@@ -42,7 +51,7 @@ const VARIANT = "[\\p{L}\\p{N}]+(?:-[\\p{L}\\p{N}]+){0,3}";
 const LISTEN_WORD = "H(?:ö|oe)r(?:mix|kopie)";
 // "Hörmix – Ohne Orgel – Title V1.mp3", "Master – Ohne Orgel – Title V1.wav"
 // (the variant part is optional).
-const NAMED_RE = new RegExp(`^(${LISTEN_WORD}|Master|Premaster)\\s+[–—-]\\s+(?:(.+?)\\s+[–—-]\\s+)?(.+?)\\s+V(\\d{1,3})\\.(mp3|wav)$`, "iu");
+const NAMED_RE = new RegExp(`^(${LISTEN_WORD}|Master|Premaster|Mix)\\s+[–—-]\\s+(?:(.+?)\\s+[–—-]\\s+)?(.+?)\\s+V(\\d{1,3})\\.(mp3|wav)$`, "iu");
 // "…-V1-ohne-Orgel-Hoerkopie.mp3", "…-V1-ohne-Orgel-Master.wav".
 const SUFFIX_RE = new RegExp(`-V(\\d{1,3})(?:-(${VARIANT}))?-(${LISTEN_WORD}|Master)\\.(mp3|wav)$`, "iu");
 // "…-V2-Premaster.wav": never imported, only evidence that V2 is under way.
@@ -111,10 +120,17 @@ function variantName(raw: string): string | null {
 }
 
 /** Comparable form of a variant: "Ohne Orgel" and "ohne-Orgel" are the same. */
-const variantKey = (s: string) =>
+export const variantKey = (s: string) =>
   s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
 
-type Part = { role: "listen" | "master"; num: number; variant: string; word: string; item: SourceItem };
+/** The parts of a "Hörmix – Variant – Title V2.mp3" style name, or null. */
+export function namedParts(name: string): { word: string; variant: string; title: string; num: number; ext: string } | null {
+  const m = NAMED_RE.exec(name.normalize("NFC"));
+  return m ? { word: m[1], variant: (m[2] ?? "").trim(), title: m[3], num: Number(m[4]), ext: m[5].toLowerCase() } : null;
+}
+
+// "mix": the WAV of a mix that is not mastered ("Mix – …" or "Premaster – …").
+type Part = { role: "listen" | "master" | "mix"; num: number; variant: string; word: string; item: SourceItem };
 
 /** The version a file of a set belongs to (listening copy, master, premaster, info or report), or null. */
 function versionOf(item: SourceItem): number | null {
@@ -149,10 +165,31 @@ function partOf(item: SourceItem): Part | null {
   const [word, variant, num, ext] = named
     ? [named[1], (named[2] ?? "").trim(), named[4], named[5]]
     : [suffix![3], (suffix![2] ?? "").replace(/-/g, " "), suffix![1], suffix![4]];
-  if (/^premaster$/i.test(word)) return null;
+  if (/^(?:premaster|mix)$/i.test(word)) {
+    return named && /^wav$/i.test(ext) ? { role: "mix", num: Number(num), variant, word: "Mix", item } : null;
+  }
   const role = /^master$/i.test(word) ? "master" : "listen";
   if ((role === "listen") !== /^mp3$/i.test(ext)) return null;
   return { role, num: Number(num), variant, word: /mix$/i.test(word) ? "Hörmix" : "Hörkopie", item };
+}
+
+/**
+ * Version, variant and (named scheme only) title of a listening copy's file
+ * name, in both naming schemes, parsed exactly like the import does; or null.
+ */
+export function listenParts(name: string): { num: number; variant: string; title: string | null } | null {
+  const p = partOf({ id: "", name, mime: "audio/mpeg", size: 0, modified: 0, folder: false });
+  return p && p.role === "listen" ? { num: p.num, variant: p.variant, title: namedParts(name)?.title ?? null } : null;
+}
+
+/** Does a version's info text say it is a mix without master ("Typ: Mix (kein Master)", exactly one "Typ:" line)? */
+export function saysMixWithoutMaster(text: string): boolean {
+  const types = text
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((l) => /^\s*Typ\s*:\s*(.*?)\s*$/iu.exec(l.normalize("NFC"))?.[1])
+    .filter((t): t is string => t !== undefined);
+  return types.length === 1 && /^Mix \(kein Master\)$/iu.test(types[0]);
 }
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -359,6 +396,7 @@ export async function importProduction(
     const keyOf = (p: Part) => `${p.num}|${variantKey(p.variant)}`;
     const versions = parts.filter((p) => p.role === "listen");
     const masters = parts.filter((p) => p.role === "master");
+    const mixes = parts.filter((p) => p.role === "mix");
 
     // Level-matched copies from "Vergleich" (exactly one such folder).
     const compareDirs = items.filter((i) => i.folder && COMPARE_DIR_RE.test(i.name));
@@ -383,6 +421,36 @@ export async function importProduction(
       role,
     });
 
+    /**
+     * A mix without master, against its delivery receipt: the receipt of
+     * exactly this listening copy in this group, for this day, version and
+     * variant, naming exactly these files with their sizes, the info text
+     * says "Typ: Mix (kein Master)", and the bytes the listening copy is
+     * served with have the receipt's SHA-256. Returns why the version waits
+     * otherwise.
+     */
+    async function checkMix(v: Part, wav: SourceItem, info: SourceItem): Promise<NonNullable<CatEntry["proof"]> | string> {
+      const ctx = opts?.proof;
+      const receipt = ctx?.receipt(group, v.item.name.normalize("NFC"));
+      if (!ctx || !receipt) return "wartet auf Nachweis";
+      const m = receipt.manifest;
+      if (m.typ !== "mix" || m.datum !== set.day || m.version !== v.num || variantKey(m.variante ?? "") !== variantKey(v.variant)) {
+        return "Nachweis passt nicht";
+      }
+      const of = (rolle: string) => m.dateien.filter((d) => d.rolle === rolle);
+      const same = (named: { name: string; bytes: number }[], item: SourceItem) =>
+        named.length === 1 && named[0].name === item.name.normalize("NFC") && named[0].bytes === item.size;
+      if (!same(of("hoermix"), v.item) || !same(of("mix"), wav) || !same(of("info"), info) || of("master").length) return "Nachweis passt nicht";
+      // The version's own info text must call it a mix without master.
+      const text = await source.fetchText(info.id, MAX_TEXT_BYTES).catch(() => null);
+      if (text === null) return "Info nicht lesbar";
+      if (!saysMixWithoutMaster(text)) return "Info-Typ ist nicht Mix ohne Master";
+      const hash = await ctx.hashOf(v.item);
+      if (hash === null) return "Prüfsumme noch offen";
+      if (hash !== of("hoermix")[0].sha256) return "Prüfsumme passt nicht";
+      return { sha256: hash, pkgId: m.pkgId };
+    }
+
     const entries: CatEntry[] = [];
     const ranks = new Map<string, number>();
     const used = new Set<string>();
@@ -390,6 +458,8 @@ export async function importProduction(
     // "<version>|<variant key>" of every entry (the keys of variantOf).
     const accepted = new Set<string>();
     let incomplete = 0;
+    // Mixes without a master: why each one that is not listed waits.
+    const waiting = new Map<string, number>();
     for (const v of versions) {
       const key = keyOf(v);
       const vkey = variantKey(v.variant);
@@ -399,7 +469,19 @@ export async function importProduction(
       const report = items.filter((i) => !i.folder && numOf(REPORT_RE, i.name) === v.num);
       const variant = v.variant ? variantName(v.variant) : null;
       const unique = versions.filter((o) => keyOf(o) === key).length === 1;
-      if (
+      const mix = master.length === 0 ? mixes.filter((m) => keyOf(m) === key) : [];
+      let proof: CatEntry["proof"] = null;
+      if (mix.length) {
+        const usable =
+          unique && isMp3(v.item) && mix.length === 1 && info.length === 1 && isText(info[0]) && report.length <= 1 && (report.length === 0 || isText(report[0])) && !(v.variant && !variant);
+        const checked = usable ? await checkMix(v, mix[0].item, info[0]) : "unvollständig";
+        if (typeof checked === "string") {
+          waiting.set(checked, (waiting.get(checked) ?? 0) + 1);
+          skipped.add(v.num);
+          continue;
+        }
+        proof = checked;
+      } else if (
         !unique ||
         !isMp3(v.item) ||
         master.length !== 1 ||
@@ -419,7 +501,7 @@ export async function importProduction(
       const withoutOrgan = versions.some((o) => o.num === v.num && variantKey(o.variant) === "ohne-orgel");
       const name = variant ?? (withoutOrgan ? "mit Orgel" : null);
       const code = `V${v.num}${name ? " " + name : ""}`;
-      const files: CatFile[] = [file(v.item, "hoerkopie", `${code} · ${v.word}`)];
+      const files: CatFile[] = [file(v.item, "hoerkopie", proof ? `${code} · Hörmix (nicht gemastert)` : `${code} · ${v.word}`)];
       // Its level-matched copy; the plain copy belongs to the one version
       // with the usual organ.
       let same = matched.get(key) ?? [];
@@ -427,7 +509,7 @@ export async function importProduction(
         same = matched.get(`${v.num}|`) ?? [];
       }
       if (same.length === 1) {
-        files.push(file(same[0], "compare", `${code} · gleich laut`));
+        files.push(file(same[0], "compare", `${code} · gleich laut${proof ? " (nicht gemastert)" : ""}`));
         used.add(same[0].id);
       }
       const refs: SrcRef[] = [...info, ...report].map((i) => ({ src: i.id, name: i.name, modified: i.modified }));
@@ -439,8 +521,9 @@ export async function importProduction(
         src,
         kind: "production",
         code,
+        ...(proof ? { mastered: false, proof } : {}),
         num: v.num,
-        label: `Produktionsmix V${v.num} · Aufnahme ${set.day}.${name ? " · " + name : ""}`,
+        label: `${proof ? "Mix" : "Produktionsmix"} V${v.num}${proof ? " (nicht gemastert)" : ""} · Aufnahme ${set.day}.${name ? " · " + name : ""}`,
         files,
         main: files[0].id,
         compare: files[1]?.id ?? null,
@@ -451,6 +534,7 @@ export async function importProduction(
       });
     }
     if (incomplete) warnings.push(`${where}: ${incomplete} unvollständige Fassung${incomplete === 1 ? "" : "en"} übersprungen.`);
+    for (const [why, n] of waiting) warnings.push(`${where}: ${n} Mix-Fassung${n === 1 ? "" : "en"} ohne Master nicht übernommen (${why}).`);
     if (!entries.length) return null;
     // Newest version first; per version the plain one, then "without organ",
     // then other variants.

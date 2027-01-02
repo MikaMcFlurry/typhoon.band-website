@@ -774,6 +774,12 @@ export default function SongPanel({
                 title={`${e.code} – ${e.label}${admin ? (e.shared ? " · für die Band freigegeben" : " · nicht freigegeben") : ""}`}
               >
                 {e.code}
+                {e.mastered === false && (
+                  <>
+                    {" "}
+                    <span className="mx-chip-sub">nicht gemastert</span>
+                  </>
+                )}
               </button>
             ))}
           </div>
@@ -792,7 +798,11 @@ export default function SongPanel({
           <div className="mx-entry mt-5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="tape tape-pink mono-cap">{entry.code}</span>
-              {KIND_LABEL[entry.kind] && <span className="mono-cap mx-badge">{KIND_LABEL[entry.kind]}</span>}
+              {entry.mastered === false ? (
+                <span className="mono-cap mx-badge mx-badge-strong">Mix · nicht gemastert</span>
+              ) : (
+                KIND_LABEL[entry.kind] && <span className="mono-cap mx-badge">{KIND_LABEL[entry.kind]}</span>
+              )}
               {entry.kind !== "loose" && <span className="mono-cap mx-badge">{entry.mix}</span>}
               {entry.current && <span className="mono-cap mx-badge mx-badge-strong">Aktuelle Version</span>}
               {loc.takeLabel && <span className="mono-cap mx-badge">{loc.takeLabel}</span>}

@@ -316,14 +316,16 @@ test("production: completeness gate (listening copy + master of the same version
   assert.equal(cat.songs[0].label, "Gate · Aufnahme 29.12.");
   // V3 plain + "Ohne Orgel" (named scheme) are complete; the plain one is
   // "mit Orgel" because its pair without organ exists. Incomplete: V1 (empty
-  // master), V2 (no info), the id-like variant, both V4 (not unique), "Neue
-  // Orgel" (only a premaster) and V5 (empty listening copy). A WAV named like
-  // a listening copy is not one.
+  // master), V2 (no info), the id-like variant, both V4 (not unique) and V5
+  // (empty listening copy). A WAV named like a listening copy is not one.
+  // "Neue Orgel" (listening copy + premaster + info, no master) is a mix
+  // without master: it waits for its receipt and is not imported without one.
   assert.deepEqual(cat.songs[0].takes[0].entries.map((e) => [e.code, e.files[0].label]), [
     ["V3 mit Orgel", "V3 mit Orgel · Hörkopie"],
     ["V3 ohne Orgel", "V3 ohne Orgel · Hörmix"],
   ]);
-  assert.ok(cat.warnings.includes("Produktion 29.12. · 05: 7 unvollständige Fassungen übersprungen."), cat.warnings.join(" | "));
+  assert.ok(cat.warnings.includes("Produktion 29.12. · 05: 6 unvollständige Fassungen übersprungen."), cat.warnings.join(" | "));
+  assert.ok(cat.warnings.includes("Produktion 29.12. · 05: 1 Mix-Fassung ohne Master nicht übernommen (wartet auf Nachweis)."), cat.warnings.join(" | "));
   assert.ok(cat.warnings.includes("Produktion 29.12. · 05: Vergleich nicht übernommen (mehr als ein Ordner)."));
   assert.ok(!listed.includes("g1") && !listed.includes("g2"));
 });

@@ -35,7 +35,7 @@ export type AudioChunk = {
 
 /** Read-only access to the authorised source of finished mixes. */
 export interface Source {
-  readonly kind: "drive" | "placeholder";
+  readonly kind: "drive" | "placeholder" | "dir";
   listFolder(id: string): Promise<SourceListing>;
   fetchText(id: string, maxBytes: number): Promise<string>;
   /** Inclusive byte range; null = whole file. */
@@ -65,6 +65,10 @@ export type CatEntry = {
   src: string;
   kind: EntryKind;
   code: string;
+  /** Production: false for a mix that is not mastered (production.ts). */
+  mastered?: boolean;
+  /** Such a mix: the listening copy's SHA-256 as its delivery receipt names it. */
+  proof?: { sha256: string; pkgId: string | null } | null;
   num: number | null;
   label: string;
   files: CatFile[];
@@ -215,6 +219,8 @@ export type ClientEntry = {
   compare: ClientFile | null;
   extras: ClientFile[];
   hasInfo: boolean;
+  /** Production: false for a mix that is not mastered (shown as such everywhere). */
+  mastered?: boolean;
   /**
    * Opaque; changes with the version's files and, for a band member, with
    * every new share. The stereo player drops what it holds when it changes.

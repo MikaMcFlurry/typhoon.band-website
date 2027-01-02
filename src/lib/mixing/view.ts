@@ -20,6 +20,7 @@ export function mixLabel(entry: CatEntry): string {
   if (/rohmix/i.test(entry.label) || main.role === "rohmix") return "Rohmix (ungemastert)";
   if (main.role === "master") return "Master";
   // Production mixes: say what the file is called, nothing more.
+  if (entry.kind === "production" && entry.mastered === false) return "Hörmix (MP3) · nicht gemastert";
   if (entry.kind === "production") return /Hörmix$/.test(main.label) ? "Hörmix (MP3)" : "Hörkopie (MP3)";
   if (main.role === "hoerkopie") return "Hörkopie des Masters";
   if (main.role === "compare") return entry.kind === "version" ? "Pegelgleiche Vergleichsdatei" : "Vergleichsdatei";
@@ -82,6 +83,7 @@ function entryView(entry: CatEntry, shared: Map<string, number>, changed: Set<st
     gen: entryGen(entry, admin, shared.get(entry.id)),
     stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
+  if (entry.kind === "production" && entry.mastered === false) out.mastered = false;
   if (admin) {
     out.shared = shared.has(entry.id);
     out.sharedAt = shared.get(entry.id) ?? null;

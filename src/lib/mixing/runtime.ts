@@ -1,6 +1,7 @@
 import "server-only";
 
 import { COOKIE_LOCAL, COOKIE_SECURE, readSession } from "./access.ts";
+import { DirSource } from "./dirsource.ts";
 import { DriveSource } from "./drive.ts";
 import { fail, isSecureRequest, mutationProblem } from "./http.ts";
 import { PlaceholderSource } from "./placeholder.ts";
@@ -13,7 +14,8 @@ import type { Role, Session, Source } from "./types.ts";
 // - Vercel preview: disabled (previews share production services; no real
 //   audio or feedback data outside production).
 // - Local (`next dev` / `next start` without Vercel): only with
-//   MIXING_STORE_DIR; placeholder audio unless MIXING_SOURCE=drive.
+//   MIXING_STORE_DIR; placeholder audio unless MIXING_SOURCE=drive, or
+//   MIXING_SOURCE=dir with MIXING_DIR_ROOT (a local test folder, handoff pilot).
 
 export type MixContext = {
   store: Store;
@@ -40,7 +42,9 @@ export function mixContext(): MixContext | MixDisabled {
     store = new FileStore(dir);
     localStores.set(dir, store);
   }
-  const source = process.env.MIXING_SOURCE === "drive" ? new DriveSource() : new PlaceholderSource();
+  const dirRoot = process.env.MIXING_SOURCE === "dir" ? process.env.MIXING_DIR_ROOT : undefined;
+  if (process.env.MIXING_SOURCE === "dir" && !dirRoot) return { disabled: "unconfigured" };
+  const source = process.env.MIXING_SOURCE === "drive" ? new DriveSource() : dirRoot ? new DirSource(dirRoot) : new PlaceholderSource();
   return { store, source, placeholder: source.kind === "placeholder", production: false };
 }
 
