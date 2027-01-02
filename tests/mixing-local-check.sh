@@ -5,13 +5,16 @@
 #   e2e  two sessions + anonymous client, then again after a server restart
 #   ui   headless browser (phone, iPad, desktop widths, A/B switching,
 #        multitrack player on the synthetic stems of tests/fixtures/mixing-stems)
-# Usage: bash tests/mixing-local-check.sh [e2e] [ui]      (default: both)
+#   hoermix  Hörmix upload with the real tool into a local audio dir, import,
+#        access rules, seek past 3 MiB, download, notes, sharing; then the
+#        browser view (needs playwright-core from the ui stage)
+# Usage: bash tests/mixing-local-check.sh [e2e] [ui] [hoermix]   (default: all)
 # Env: MIXING_CHECK_DIR (work dir, default mktemp), MIXING_CHECK_PORT (3197),
 #      PW_DIR (dir for playwright-core, default $MIXING_CHECK_DIR/pw),
 #      PW_EXE (optional browser executable), PW_ENGINES ("chromium" or "chromium webkit").
 set -u
 cd "$(dirname "$0")/.." || exit 2
-STAGES="${*:-e2e ui}"
+STAGES="${*:-e2e ui hoermix}"
 PORT="${MIXING_CHECK_PORT:-3197}"
 BASE="http://localhost:$PORT"
 WORK="${MIXING_CHECK_DIR:-$(mktemp -d)}"
@@ -31,7 +34,7 @@ start_server() { # <store dir> <log name>
   if curl -s -o /dev/null "$BASE/"; then echo "port $PORT is busy"; return 1; fi
   echo "[]" > "$REPLACED"
   MIXING_STORE_DIR="$1" MIXING_SOURCE=placeholder MIXING_SETUP_TOKEN_SHA256="$DIGEST" MIXING_STEM_FIXTURES="$PWD/tests/fixtures/mixing-stems" \
-    MIXING_PLACEHOLDER_REPLACED="$REPLACED" \
+    MIXING_PLACEHOLDER_REPLACED="$REPLACED" MIXING_AUDIO_DIR="${HM_AUDIO:-}" \
     node node_modules/next/dist/bin/next start -p "$PORT" > "$WORK/server-$2.log" 2>&1 &
   SERVER=$!
   for _ in $(seq 90); do
@@ -86,6 +89,22 @@ if has ui; then
     stop_server
   done
   echo "screenshots: $WORK/shots"
+fi
+
+if has hoermix; then
+  step hoermix
+  rm -rf "$WORK/hm-store" "$WORK/hm-audio" "$WORK/hoermix-export"; mkdir -p "$WORK/hm-store" "$WORK/hm-audio"
+  HM_AUDIO="$WORK/hm-audio" start_server "$WORK/hm-store" hoermix || exit 40
+  setup
+  node tests/mixing-hoermix-e2e.mjs "$BASE" "$ADMIN_PW" "$BAND_PW" "$WORK" || rc=41
+  HM_PW="${PW_DIR:-$WORK/pw}"
+  if [ -d "$HM_PW/node_modules/playwright-core" ]; then
+    node tests/mixing-hoermix-ui.mjs "$BASE" "$ADMIN_PW" "$BAND_PW" "$WORK/shots" "$HM_PW" "$WORK" || rc=42
+  else
+    echo "hoermix browser check skipped: no playwright-core (run the ui stage too)"; rc=43
+  fi
+  stop_server
+  grep -iE "error|warn" "$WORK/server-hoermix.log" | head -20
 fi
 echo; echo "=== done rc=$rc"
 exit $rc

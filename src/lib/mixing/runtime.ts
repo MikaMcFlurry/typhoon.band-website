@@ -1,6 +1,8 @@
 import "server-only";
 
 import { COOKIE_LOCAL, COOKIE_SECURE, readSession } from "./access.ts";
+import { DirAudioStore, HoermixSource, type AudioStore } from "./audio-store.ts";
+import { SupabaseAudioStore } from "./audio-supabase.ts";
 import { DriveSource } from "./drive.ts";
 import { fail, isSecureRequest, mutationProblem } from "./http.ts";
 import { PlaceholderSource } from "./placeholder.ts";
@@ -14,10 +16,14 @@ import type { Role, Session, Source } from "./types.ts";
 //   audio or feedback data outside production).
 // - Local (`next dev` / `next start` without Vercel): only with
 //   MIXING_STORE_DIR; placeholder audio unless MIXING_SOURCE=drive.
+// Uploaded Hörmix files ("hm:<sha256>", see hoermix.ts) come from a private
+// audio bucket of their own in production, locally from MIXING_AUDIO_DIR
+// (without it, local runs have no Hörmix audio).
 
 export type MixContext = {
   store: Store;
   source: Source;
+  audio: AudioStore | null;
   placeholder: boolean;
   production: boolean;
 };
@@ -25,12 +31,15 @@ export type MixContext = {
 export type MixDisabled = { disabled: "preview" | "unconfigured" };
 
 let prodStore: SupabaseStore | null = null;
+let prodAudio: SupabaseAudioStore | null = null;
 const localStores = new Map<string, FileStore>();
+const localAudio = new Map<string, DirAudioStore>();
 
 export function mixContext(): MixContext | MixDisabled {
   if (process.env.VERCEL_ENV === "production") {
     prodStore ??= new SupabaseStore();
-    return { store: prodStore, source: new DriveSource(), placeholder: false, production: true };
+    prodAudio ??= new SupabaseAudioStore();
+    return { store: prodStore, source: new HoermixSource(new DriveSource(), prodAudio), audio: prodAudio, placeholder: false, production: true };
   }
   if (process.env.VERCEL) return { disabled: "preview" };
   const dir = process.env.MIXING_STORE_DIR;
@@ -40,8 +49,14 @@ export function mixContext(): MixContext | MixDisabled {
     store = new FileStore(dir);
     localStores.set(dir, store);
   }
-  const source = process.env.MIXING_SOURCE === "drive" ? new DriveSource() : new PlaceholderSource();
-  return { store, source, placeholder: source.kind === "placeholder", production: false };
+  const audioDir = process.env.MIXING_AUDIO_DIR;
+  let audio: DirAudioStore | null = null;
+  if (audioDir) {
+    audio = localAudio.get(audioDir) ?? new DirAudioStore(audioDir);
+    localAudio.set(audioDir, audio);
+  }
+  const base = process.env.MIXING_SOURCE === "drive" ? new DriveSource() : new PlaceholderSource();
+  return { store, source: new HoermixSource(base, audio), audio, placeholder: base.kind === "placeholder", production: false };
 }
 
 export function cookieValue(header: string | null, secureOnly: boolean): string | undefined {

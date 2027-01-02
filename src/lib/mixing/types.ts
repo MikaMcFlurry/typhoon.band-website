@@ -7,8 +7,11 @@
 export type Role = "admin" | "band";
 
 export type FileRole = "master" | "compare" | "rohmix" | "hoerkopie" | "excerpt" | "other";
-/** "production": a finished production mix ("Produktionsmix V1"), see production.ts. */
-export type EntryKind = "version" | "candidate" | "comparison" | "loose" | "production";
+/**
+ * "production": a finished production mix ("Produktionsmix V1"), see production.ts.
+ * "hoermix": an unmastered listening export uploaded by the admin, see hoermix.ts.
+ */
+export type EntryKind = "version" | "candidate" | "comparison" | "loose" | "production" | "hoermix";
 
 /** One row of a source folder listing. */
 export type SourceItem = {
@@ -80,6 +83,8 @@ export type CatEntry = {
    * fingerprint): the band only gets them with a second, explicit share.
    */
   stems?: CatStems | null;
+  /** Hörmix: the newest listening version of its recording. */
+  newest?: boolean;
 };
 
 // ── Stems (multitrack) ────────────────────────────────────────────────────
@@ -111,8 +116,9 @@ export type CatStems = {
   master: string | null;
 };
 
-/** `kind: "production"`: the production group of one recording day. */
-export type CatTake = { id: string; src: string; kind?: "production"; code: string; label: string; entries: CatEntry[] };
+/** `kind: "production"`: the production group of one recording day; "hoermix": one uploaded Hörmix version. */
+export type TakeKind = "production" | "hoermix";
+export type CatTake = { id: string; src: string; kind?: TakeKind; code: string; label: string; entries: CatEntry[] };
 
 export type CatSong = {
   id: string;
@@ -202,7 +208,8 @@ export type StatusEvent = EventBase & { t: "status"; noteId: string; status: Not
 export type FeedbackEvent = NoteEvent | RatingEvent | StatusEvent;
 
 // ── Client shapes (safe to send) ──────────────────────────────────────────
-export type ClientFile = { id: string; label: string; role: FileRole; size: number };
+/** sha256: admin only, for Hörmix files (the download checks it). */
+export type ClientFile = { id: string; label: string; role: FileRole; size: number; sha256?: string };
 
 export type ClientEntry = {
   id: string;
@@ -222,6 +229,10 @@ export type ClientEntry = {
   gen: string;
   /** Admin: always when present. Band: only while the stems are shared. */
   stems?: ClientStems | null;
+  /** Hörmix: the newest listening version of its recording. */
+  newest?: boolean;
+  /** An earlier version of a song that has a newest Hörmix. */
+  superseded?: boolean;
   // Admin only:
   shared?: boolean;
   sharedAt?: number | null;
@@ -252,7 +263,7 @@ export type ClientStems = {
   changed?: boolean;
 };
 
-export type ClientTake = { id: string; kind?: "production"; code: string; label: string; entries: ClientEntry[] };
+export type ClientTake = { id: string; kind?: TakeKind; code: string; label: string; entries: ClientEntry[] };
 
 export type ClientSong = {
   id: string;

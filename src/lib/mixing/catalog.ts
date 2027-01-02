@@ -1,4 +1,5 @@
 import { isOpaqueId, sha256 } from "./crypto.ts";
+import { importHoermix, readHoermix } from "./hoermix.ts";
 import { importCatalog, parseQc, sanitizeInfo } from "./importer.ts";
 import { importProduction, type ProductionOptions } from "./production.ts";
 import { delTree, getJSON, putJSON, type Store } from "./store.ts";
@@ -49,8 +50,13 @@ export async function syncCatalog(
   await putJSON(store, SYNC_LOCK, { at: now });
   try {
     const prev = await getJSON<Catalog>(store, CATALOG_KEY);
+    // Read before the folders: a store that cannot be read stops the sync
+    // instead of dropping the uploaded Hörmixe from the catalog.
+    const hoermix = await readHoermix(store);
     const { catalog, gaps } = await importCatalog(source, root, idKey, prev, now);
     await importProduction(source, production, idKey, prev, catalog, gaps);
+    importHoermix(hoermix.manifest, hoermix.verified, idKey, catalog, prev);
+    if (hoermix.problem) catalog.warnings = [hoermix.problem, ...catalog.warnings].slice(0, 40);
     await putJSON(store, CATALOG_KEY, catalog);
     cache = { at: Date.now(), data: catalog };
     const before = new Set(prev ? allEntries(prev).map((x) => x.entry.id) : []);

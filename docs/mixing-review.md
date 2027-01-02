@@ -496,6 +496,45 @@ when the part of the listing that did arrive shows it renamed) and nothing new i
 from it; the admin sees a warning.
 The main import is unaffected either way.
 
+## Hörmixe (uploaded listening exports)
+
+Finished listening exports of a recording day ("Live-2", "08b", with and without
+organ) are MP3s on the studio PC, not in Drive. They are uploaded straight into a
+**private** audio bucket of the same Supabase project (`mix-audio`, created once by the
+admin's `prepare`: `public: false`, 40 MiB per file, `audio/mpeg` only; an existing
+bucket is never changed, and a public one stops everything). No storage policies, no
+public or signed read links: every read goes through the auth-checked audio route,
+like the Drive files, so login, share, binding and feedback work unchanged.
+
+Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin session):
+
+1. `ticket` – the server hands out a one-use signed upload URL for exactly the path
+   `h/<sha256>.mp3` (no overwrite). The bytes go from the PC to the bucket; they never
+   pass through Vercel.
+2. `verify` – the server reads the stored object back in full and hashes it. Only
+   when sha256 and size are the announced ones does it write the check
+   `hoermix/ok/<sha>-<size>-<time>.json` into the private store; otherwise it deletes
+   the object.
+3. `publish` – a small list (`config/hoermix.json`: day, number, title, take, version,
+   newest, note, variants with sha256, size and name) is checked field by field and
+   saved; then the catalog is read in again. Only verified files are imported.
+
+Each set becomes a group ("Hörmix 08b · Aufnahme 29.12.") in front of the song that
+has the production group of the same day and number, else the main song with the same
+number and title, else a song of its own (sets with the same `song` key share one).
+Once placed, a group stays in its song (notes are stored per song) unless the list
+sets `join`. Entry ids depend on day, number, take, version and variant, not on the
+file: a replaced file keeps the notes of its version, but an earlier share no longer
+fits (new fingerprint). Nothing is shared by the import. A song with a newest Hörmix
+marks its other versions as "Frühere Fassung" (display only; for a band member only
+once that Hörmix is shared with them).
+
+The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts through
+the audio route and saves it only when size and sha256 match the check.
+
+Local runs use `MIXING_AUDIO_DIR` (a folder) and a local upload stand-in
+(`PUT /api/mixing/hoermix-upload/<sha>`, one-use ticket, 404 on Vercel).
+
 ## Feedback and export
 
 Feedback is an append-only event log per song (`fb/<songId>/<seq>.json`): notes,
@@ -574,12 +613,19 @@ Tests:
   the visibility of notes on the tracks.
 
   Both test files refuse to run against non-localhost URLs.
+- Hörmixe: `tests/mixing-hoermix.test.mjs` (list checks, placement, visibility, local
+  audio store); the `hoermix` stage of the local check runs the real tool against a
+  local server (`tests/mixing-hoermix-e2e.mjs`: upload, swapped file refused, import,
+  band access, seek past 3 MiB, full download, timestamp note, share and unshare) and
+  then the browser view (`tests/mixing-hoermix-ui.mjs`). The test MP3s are silent
+  frames made by the test.
 
 ## Files
 
 | | |
 |---|---|
 | `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css`; `_ui/stems/` is the multitrack player (`engine.ts` audio engine, `useStems.ts`, `StemPanel.tsx`) |
-| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production}` |
-| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter) |
+| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production,hoermix}`, `hoermix-upload/[sha]` (local only) |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter), `hoermix.ts` (Hörmix list and import), `audio-store.ts` / `audio-supabase.ts` (private audio bucket) |
+| `tools/mixing-hoermix/` | upload tool for Hörmix exports (run on the studio PC) |
 | `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |
