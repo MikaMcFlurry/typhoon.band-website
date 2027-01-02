@@ -1,6 +1,6 @@
 import { opaqueId } from "./crypto.ts";
 import { normalizeDay } from "./production.ts";
-import { getJSON, type Store } from "./store.ts";
+import type { Store } from "./store.ts";
 import type { Catalog, CatEntry, CatFile, CatSong, CatTake } from "./types.ts";
 
 // Hörmixe: finished listening exports of a recording day ("Live-2", "08b"),
@@ -23,6 +23,8 @@ import type { Catalog, CatEntry, CatFile, CatSong, CatTake } from "./types.ts";
 
 export const HM_MANIFEST_KEY = "config/hoermix.json";
 export const HM_OK_PREFIX = "hoermix/ok";
+/** Upload tickets: "hoermix/tk/<upload id>-<expiry>.json" (see the admin route). */
+export const HM_TICKET_PREFIX = "hoermix/tk";
 /** Source ids of Hörmix files: "hm:<sha256>". */
 export const HM_SRC = "hm:";
 export const HM_MAX_BYTES = 40 * 1024 * 1024;
@@ -78,6 +80,15 @@ export function parseOkName(name: string): { sha: string; size: number; at: numb
   const at = Number(m[3]);
   return size > 0 && size <= HM_MAX_BYTES && Number.isSafeInteger(at) ? { sha: m[1], size, at } : null;
 }
+
+/** "<32 hex upload id>-<expiry ms>": names the ticket record and the upload's staging object. */
+export function parseTicketId(raw: unknown): { id: string; tid: string; exp: number } | null {
+  if (typeof raw !== "string") return null;
+  const m = /^([0-9a-f]{32})-(\d{13})$/.exec(raw);
+  return m ? { id: raw, tid: m[1], exp: Number(m[2]) } : null;
+}
+
+export const ticketKey = (id: string) => `${HM_TICKET_PREFIX}/${id}.json`;
 
 /** Verified files from a listing of HM_OK_PREFIX (the newest check of a file wins). */
 export function verifiedFrom(names: string[]): Verified {
@@ -160,18 +171,50 @@ export function parseManifest(raw: unknown, now = Date.now()): { manifest: Hoerm
   return { manifest: { v: 1, at: now, sets } };
 }
 
+/** Identity of a set: day, number, take and version (a newer upload of it replaces it). */
+export const setKeyOf = (s: Pick<HoermixSet, "day" | "code" | "take" | "version">) => `${s.day}|${s.code}|${s.take ?? ""}|${s.version}`;
+
 /**
- * The stored manifest and the verified files. Throws when the store cannot be
- * read (the sync then keeps the last catalog). A stored manifest that no
- * longer passes the checks imports nothing and says so.
+ * The stored list with the given sets put in: a set of the same day, number,
+ * take and version is replaced, every other stored set stays.
  */
-export async function readHoermix(store: Store): Promise<{ manifest: HoermixManifest | null; verified: Verified; problem: string | null }> {
-  const [doc, listed] = await Promise.all([getJSON<HoermixManifest>(store, HM_MANIFEST_KEY), store.list(HM_OK_PREFIX)]);
-  const verified = verifiedFrom(listed.filter((e) => !e.dir).map((e) => e.name));
-  if (!doc) return { manifest: null, verified, problem: null };
-  const parsed = parseManifest(doc, typeof doc.at === "number" ? doc.at : 0);
-  if ("error" in parsed) return { manifest: null, verified, problem: "Hörmix-Liste ungültig – keine Hörmixe eingelesen." };
-  return { manifest: parsed.manifest, verified, problem: null };
+export function mergeManifest(stored: HoermixManifest, incoming: HoermixManifest, now = Date.now()) {
+  const replaced = new Set(incoming.sets.map(setKeyOf));
+  return parseManifest({ sets: [...stored.sets.filter((s) => !replaced.has(setKeyOf(s))), ...incoming.sets] }, now);
+}
+
+export const LIST_INVALID = "Hoermix list invalid";
+
+/**
+ * The stored manifest, or null when there is none. A stored list that cannot
+ * be read as one (broken JSON, a field that no longer passes the checks)
+ * throws LIST_INVALID: the sync then stops before saving and keeps the last
+ * catalog with its Hörmixe, instead of dropping them. Store errors throw too.
+ */
+export async function readManifest(store: Store): Promise<HoermixManifest | null> {
+  const raw = await store.get(HM_MANIFEST_KEY);
+  if (!raw) return null;
+  let doc: { at?: unknown } | null;
+  try {
+    doc = JSON.parse(new TextDecoder().decode(raw)) as { at?: unknown } | null;
+  } catch {
+    throw Error(LIST_INVALID);
+  }
+  const parsed = parseManifest(doc, typeof doc?.at === "number" ? doc.at : 0);
+  if ("error" in parsed) throw Error(LIST_INVALID);
+  return parsed.manifest;
+}
+
+/** The files the server itself checked. Throws when the store cannot be listed. */
+export async function readVerified(store: Store): Promise<Verified> {
+  const listed = await store.list(HM_OK_PREFIX);
+  return verifiedFrom(listed.filter((e) => !e.dir).map((e) => e.name));
+}
+
+/** The stored manifest and the verified files (throws as readManifest and readVerified do). */
+export async function readHoermix(store: Store): Promise<{ manifest: HoermixManifest | null; verified: Verified }> {
+  const [manifest, verified] = await Promise.all([readManifest(store), readVerified(store)]);
+  return { manifest, verified };
 }
 
 /** Comparable form of a title: "Örnek Şarkı" and "ornek sarki" are the same. */
@@ -184,7 +227,8 @@ export function titleKey(s: string) {
     .replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-export type Placement = { day: string; code: string; take: string | null; version: string; song: string; how: "production" | "main" | "own" | "kept"; ready: number; of: number };
+/** Where a set goes. `songCode` only (no title): the admin's tool prints it. */
+export type Placement = { day: string; code: string; take: string | null; version: string; songCode: string; how: "production" | "main" | "own" | "kept"; ready: number; of: number };
 
 /**
  * Add the Hörmix groups to a freshly imported catalog (after the production
@@ -193,10 +237,15 @@ export type Placement = { day: string; code: string; take: string | null; versio
  * (for the admin's check before and after saving).
  */
 export function importHoermix(manifest: HoermixManifest | null, verified: Verified, idKey: string, catalog: Catalog, prev: Catalog | null = null): Placement[] {
-  // Where each group was last time: song id, or "own" for a song of its own.
+  // Where each group was last time (song id), and those songs as they were.
   const before = new Map<string, string>();
+  const prevSongs = new Map<string, CatSong>();
   for (const s of (prev ?? catalog).songs)
-    for (const t of s.takes) if (isHoermixTake(t)) before.set(t.id, s.src.startsWith(HM_SRC) ? "own" : s.id);
+    for (const t of s.takes)
+      if (isHoermixTake(t)) {
+        before.set(t.id, s.id);
+        prevSongs.set(s.id, s);
+      }
   // Songs kept from last time may still carry last time's groups.
   catalog.songs = catalog.songs
     .filter((s) => !s.src.startsWith(HM_SRC))
@@ -228,7 +277,7 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
     const group = `${HM_SRC}${set.day}:${set.code}:${set.take ?? ""}:${set.version}`;
     const takeId = opaqueId(idKey, "t", group);
     const home = homeOf(set, before.get(takeId));
-    placements.push({ day: set.day, code: set.code, take: set.take, version: set.version, song: home.song.label, how: home.how, ready: ready.length, of: set.variants.length });
+    placements.push({ day: set.day, code: set.code, take: set.take, version: set.version, songCode: home.song.code, how: home.how, ready: ready.length, of: set.variants.length });
     if (!ready.length) continue;
     const entries: CatEntry[] = ready.map((v) => {
       const ok = verified.get(v.sha256)!;
@@ -269,7 +318,7 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
       label: [`${set.version} · Aufnahme ${set.day}.`, set.take].filter(Boolean).join(" · "),
       entries,
     };
-    if (home.how === "own") {
+    if (home.standalone) {
       const song = own.get(home.song.id) ?? home.song;
       song.takes.push(take);
       own.set(song.id, song);
@@ -283,18 +332,24 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
   catalog.warnings = [...new Set([...warnings, ...catalog.warnings])].slice(0, 40);
   return placements;
 
-  function homeOf(set: HoermixSet, was: string | undefined): { song: CatSong; how: Placement["how"] } {
-    // Stays where it was (its notes are there), unless the admin moves it.
+  type Home = { song: CatSong; how: Placement["how"]; standalone: boolean };
+
+  function homeOf(set: HoermixSet, was: string | undefined): Home {
+    // Stays in the song it was in (its notes are kept under that song's id),
+    // unless the admin moves it with "join": also when its song key changed
+    // or the song is missing from this import (then a song of its own with
+    // the same id, name and number stands in until it is back).
     if (was && !set.join) {
-      if (was === "own") return ownSong(set);
       const kept = catalog.songs.find((s) => s.id === was);
-      if (kept) return { song: kept, how: "kept" };
+      if (kept) return { song: kept, how: "kept", standalone: false };
+      const standIn = own.get(was) ?? standInFor(prevSongs.get(was));
+      if (standIn) return { song: standIn, how: "kept", standalone: true };
     }
     const code = set.join ?? set.code;
     // The song with the production group of the same day and number.
     const prodKey = `:p:${set.day}:${code}:`;
     const prod = catalog.songs.filter((s) => s.takes.some((t) => t.kind === "production" && t.src.includes(prodKey)));
-    if (prod.length === 1) return { song: prod[0], how: "production" };
+    if (prod.length === 1) return { song: prod[0], how: "production", standalone: false };
     // The main song with the same number and title.
     const title = titleKey(set.title);
     const main = catalog.songs.filter((s) => {
@@ -302,19 +357,26 @@ export function importHoermix(manifest: HoermixManifest | null, verified: Verifi
       const label = titleKey(s.label);
       return !!title && !!label && (label.includes(title) || title.includes(label));
     });
-    if (prod.length === 0 && main.length === 1) return { song: main[0], how: "main" };
+    if (prod.length === 0 && main.length === 1) return { song: main[0], how: "main", standalone: false };
     return ownSong(set);
   }
 
-  function ownSong(set: HoermixSet): { song: CatSong; how: Placement["how"] } {
+  function ownSong(set: HoermixSet): Home {
     const src = `${HM_SRC}song:${set.song}`;
     const id = opaqueId(idKey, "s", src);
     const existing = own.get(id);
     if (existing) {
       if (!existing.code.split("/").includes(set.code)) existing.code = `${existing.code}/${set.code}`;
-      return { song: existing, how: "own" };
+      return { song: existing, how: "own", standalone: true };
     }
-    return { song: { id, src, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [] }, how: "own" };
+    return { song: { id, src, code: set.code, label: `${set.title} · Aufnahme ${set.day}.`, takes: [] }, how: "own", standalone: true };
+  }
+
+  /** Last time's song, empty, as a song of its own (same id): dropped again once the real one is back. */
+  function standInFor(was: CatSong | undefined): CatSong | null {
+    if (!was) return null;
+    const src = was.src.startsWith(HM_SRC) ? was.src : `${HM_SRC}keep:${was.id}`;
+    return { id: was.id, src, code: was.code, label: was.label, takes: [] };
   }
 }
 

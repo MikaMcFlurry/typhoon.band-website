@@ -820,7 +820,12 @@ export default function SongPanel({
             </div>
             <p className="mt-2 text-chalk">{entry.label}</p>
             {admin && entry.kind === "hoermix" && entry.main?.sha256 && (
-              <HoermixDownload key={entry.main.id} file={entry.main} name={`${song.code} ${song.title || song.folderLabel} ${entry.code}`} />
+              // The name also says which recording and take ("08b · Aufnahme 29.12. · Take 1" without the version).
+              <HoermixDownload
+                key={entry.main.id}
+                file={entry.main}
+                name={`${song.code} ${song.title || song.folderLabel} ${entry.code} ${loc.takeLabel.split(" · ").slice(1).join(" ")}`}
+              />
             )}
             {admin && (
               <div className="mx-share mt-3">
@@ -911,9 +916,11 @@ export default function SongPanel({
                 ? "Du hörst eine weitere Datei dieser Version."
                 : !onlyFile
                   ? "Zu dieser Version gibt es keine Hördatei."
-                  : onlyFile.role === "compare"
-                    ? "Pegelgleiche Vergleichsdatei – Lautheit bereits angeglichen."
-                    : "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."}
+                  : entry.kind === "hoermix"
+                    ? "Vor dem Mastering, nicht pegelgleich – kann leiser klingen als gemasterte Fassungen."
+                    : onlyFile.role === "compare"
+                      ? "Pegelgleiche Vergleichsdatei – Lautheit bereits angeglichen."
+                      : "Für diese Version gibt es keine pegelgleiche Datei – du hörst das Original."}
             </p>
           )}
 

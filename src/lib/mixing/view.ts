@@ -21,7 +21,8 @@ export function mixLabel(entry: CatEntry): string {
   if (!main) return "Keine Hördatei";
   if (/rohmix/i.test(entry.label) || main.role === "rohmix") return "Rohmix (ungemastert)";
   if (main.role === "master") return "Master";
-  if (entry.kind === "hoermix") return "Hörmix (MP3) · nicht gemastert";
+  // The take button already says "Hörmix"; the badge only adds what is new.
+  if (entry.kind === "hoermix") return "MP3 · nicht gemastert";
   // Production mixes: say what the file is called, nothing more.
   if (entry.kind === "production") return /Hörmix$/.test(main.label) ? "Hörmix (MP3)" : "Hörkopie (MP3)";
   if (main.role === "hoerkopie") return "Hörkopie des Masters";

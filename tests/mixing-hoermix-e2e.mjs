@@ -73,13 +73,18 @@ function silentMp3(frames, salt) {
   return buf;
 }
 
+/** Every output of the tool, checked at the end for names, paths and hashes. */
+const outputs = [];
 async function tool(...args) {
+  let r;
   try {
-    const r = await promisify(execFile)(process.execPath, ["tools/mixing-hoermix/hoermix.mjs", ...args, "--base", BASE, "--password-file", PWFILE], { maxBuffer: 4 << 20 });
-    return { code: 0, out: r.stdout + r.stderr };
+    const x = await promisify(execFile)(process.execPath, ["tools/mixing-hoermix/hoermix.mjs", ...args, "--base", BASE, "--password-file", PWFILE], { maxBuffer: 4 << 20 });
+    r = { code: 0, out: x.stdout + x.stderr };
   } catch (e) {
-    return { code: typeof e.code === "number" ? e.code : 1, out: (e.stdout ?? "") + (e.stderr ?? "") };
+    r = { code: typeof e.code === "number" ? e.code : 1, out: (e.stdout ?? "") + (e.stderr ?? "") };
   }
+  outputs.push(r.out);
+  return r;
 }
 
 // ── Fixtures ──────────────────────────────────────────────────────────────
@@ -89,6 +94,8 @@ const BIG = silentMp3(9000, 0x5a5a); // 3.75 MB, past the 3 MiB part size
 const SMALL = silentMp3(2600, 0x1234);
 await writeFile(join(DIR, "Testlied-08b.mp3"), BIG);
 await writeFile(join(DIR, "Testlied-08b-Ohne-Orgel.mp3"), SMALL);
+const THIRD = silentMp3(1200, 0x4242);
+await writeFile(join(DIR, "Zweitlied-Live-2.mp3"), THIRD);
 const PWFILE = join(WORK, "hoermix-admin-pw.txt");
 await writeFile(PWFILE, ADMIN_PW + "\n");
 const PLAN = join(WORK, "hoermix-plan.json");
@@ -98,7 +105,7 @@ await writeFile(
     root: DIR,
     sets: [
       {
-        key: "testlied-08b", day: "29.12", code: "01", title: "Testlied", song: "testlied", join: null, take: null, version: "08b", newest: true, note: null,
+        key: "01-08b", day: "29.12", code: "01", title: "Testlied", song: "testlied", join: null, take: null, version: "08b", newest: true, note: null,
         variants: [
           { key: "mit-orgel", label: "mit Orgel", file: "Testlied-08b.mp3" },
           { key: "ohne-orgel", label: "ohne Orgel", file: "Testlied-08b-Ohne-Orgel.mp3" },
@@ -107,6 +114,17 @@ await writeFile(
     ],
   }),
 );
+
+// The same set plus one more that is published only later.
+const PLAN2 = join(WORK, "hoermix-plan2.json");
+{
+  const p = JSON.parse(await (await import("node:fs/promises")).readFile(PLAN, "utf8"));
+  p.sets.push({
+    key: "02-live2", day: "29.12", code: "02", title: "Zweitlied", song: "zweitlied", join: null, take: null, version: "Live-2", newest: true, note: null,
+    variants: [{ key: "mit-orgel", label: "mit Orgel", file: "Zweitlied-Live-2.mp3" }],
+  });
+  await writeFile(PLAN2, JSON.stringify(p));
+}
 
 async function loginAs(c, role, password, name) {
   const res = await c.req("/api/mixing/session", { method: "POST", body: { role, password, name } });
@@ -137,12 +155,17 @@ await check("Hörmix admin API: anonymous 401, band 403, CSRF guarded, bad input
   assert.equal((await admin.req(HM, { method: "POST", body: { action: "ticket", sha256: "../x", size: 10 } })).status, 400);
   assert.equal((await admin.req(HM, { method: "POST", body: { action: "ticket", sha256: sha("x"), size: 41 * 1024 * 1024 } })).status, 400);
   assert.equal((await admin.req(HM, { method: "POST", body: { action: "manifest", manifest: { sets: [{ day: "29.12", code: "<b>" }] } } })).status, 400);
+  assert.equal((await admin.req(HM, { method: "POST", body: { action: "verify", sha256: sha("x"), size: 10, ticket: "../x" } })).status, 400);
+  const unknown = await admin.req(HM, { method: "POST", body: { action: "verify", sha256: sha("x"), size: 10, ticket: `${"a".repeat(32)}-${Date.now() + 1000}` } });
+  assert.equal(unknown.status, 422);
+  assert.equal((await unknown.json()).reason, "ticket");
 });
 
 await check("tool: status and prepare (password never printed)", async () => {
   const s = await tool("status");
   assert.equal(s.code, 0, s.out);
   assert.match(s.out, /"store": "dir"/);
+  assert.match(s.out, /"bucket": "private"/);
   assert.doesNotMatch(s.out, new RegExp(ADMIN_PW));
   const p = await tool("prepare");
   assert.equal(p.code, 0, p.out);
@@ -156,11 +179,11 @@ await check("production folder and first import (no Hörmix yet)", async () => {
   assert.equal(hoermixOf(await catalogOf(admin)).length, 0);
 });
 
-await check("tool upload: hashed, sent with a one-path ticket, verified by the server; again: nothing sent", async () => {
+await check("tool upload: hashed, sent to a staging path with a one-use ticket, verified by the server; again: nothing sent", async () => {
   const u = await tool("upload", "--plan", PLAN);
   assert.equal(u.code, 0, u.out);
-  assert.match(u.out, / 1\/2 Testlied-08b\.mp3 .* verified\b/);
-  assert.match(u.out, / 2\/2 Testlied-08b-Ohne-Orgel\.mp3 .* verified\b/);
+  assert.match(u.out, / 1\/2 01-08b\/mit-orgel +\d+ B +verified\b/);
+  assert.match(u.out, / 2\/2 01-08b\/ohne-orgel +\d+ B +verified\b/);
   assert.doesNotMatch(u.out, /token/i);
   const again = await tool("upload", "--plan", PLAN);
   assert.equal(again.code, 0, again.out);
@@ -169,36 +192,54 @@ await check("tool upload: hashed, sent with a one-path ticket, verified by the s
   assert.deepEqual(v.files.map((f) => f.sha256).sort(), [sha(BIG), sha(SMALL)].sort());
 });
 
-await check("local upload stand-in: wrong token, wrong type, reuse and a swapped file are refused", async () => {
+await check("local upload stand-in: staging path only, wrong token/type, reuse and a swapped file are refused; a ticket is checked once", async () => {
   const data = silentMp3(300, 0x777);
   const h = sha(data);
-  const t = await (await admin.req(HM, { method: "POST", body: { action: "ticket", sha256: h, size: data.length } })).json();
+  const ticket = async () => (await admin.req(HM, { method: "POST", body: { action: "ticket", sha256: h, size: data.length } })).json();
+  const verify = (t, of = h) => admin.req(HM, { method: "POST", body: { action: "verify", sha256: of, size: data.length, ...(t ? { ticket: t } : {}) } });
+  const t = await ticket();
   assert.equal(t.state, "upload");
+  assert.match(t.ticket, /^[0-9a-f]{32}-\d{13}$/);
   assert.equal(t.target.kind, "local");
-  const put = (token, body, type = "audio/mpeg") =>
-    fetch(`${BASE}${t.target.path}?token=${encodeURIComponent(token)}`, { method: "PUT", headers: { "content-type": type }, body });
-  assert.equal((await put("x".repeat(32), data)).status, 403);
-  assert.equal((await put(t.target.token, data, "text/plain")).status, 400);
-  // Same size, other bytes: stored, but the server's own hash throws it out.
+  assert.equal(t.target.path, `/api/mixing/hoermix-upload/${t.ticket.slice(0, 32)}`, "a staging path, never the file's own place");
+  const put = (target, token, body, type = "audio/mpeg") =>
+    fetch(`${BASE}${target.path}?token=${encodeURIComponent(token)}`, { method: "PUT", headers: { "content-type": type }, body });
+  assert.equal((await put(t.target, "x".repeat(32), data)).status, 403);
+  assert.equal((await put(t.target, t.target.token, data, "text/plain")).status, 400);
+  assert.equal((await fetch(`${BASE}/api/mixing/hoermix-upload/${h}?token=x`, { method: "PUT", headers: { "content-type": "audio/mpeg" }, body: data })).status, 400, "no upload to a file id");
+  // Same size, other bytes: staged, but the server's own hash throws it out.
   const swapped = Buffer.from(data);
   swapped[1000] ^= 0xff;
-  assert.equal((await put(t.target.token, swapped)).status, 200);
-  assert.equal((await put(t.target.token, data)).status, 403, "ticket used up");
-  const v = await admin.req(HM, { method: "POST", body: { action: "verify", sha256: h, size: data.length } });
+  assert.equal((await put(t.target, t.target.token, swapped)).status, 200);
+  assert.equal((await put(t.target, t.target.token, data)).status, 403, "token used up");
+  const v = await verify(t.ticket);
   assert.equal(v.status, 422);
   assert.equal((await v.json()).reason, "hash");
-  const t2 = await (await admin.req(HM, { method: "POST", body: { action: "ticket", sha256: h, size: data.length } })).json();
+  const again = await verify(t.ticket);
+  assert.equal(again.status, 422);
+  assert.equal((await again.json()).reason, "ticket", "a ticket is checked once");
+  const direct = await verify(null);
+  assert.equal(direct.status, 422);
+  assert.equal((await direct.json()).reason, "missing", "nothing reached the file's place");
+  // A ticket is bound to its file: the right bytes under another file's ticket do not count.
+  const t2 = await ticket();
   assert.equal(t2.state, "upload", "the swapped file was deleted");
+  assert.equal((await put(t2.target, t2.target.token, data)).status, 200);
+  const other = await verify(t2.ticket, sha("another file"));
+  assert.equal(other.status, 422);
+  assert.equal((await other.json()).reason, "ticket");
+  assert.equal((await (await verify(t2.ticket)).json()).reason, "ticket", "used up by the wrong check");
   // Nothing of it shows up anywhere.
   const verified = await (await admin.req(HM, { method: "POST", body: { action: "verified" } })).json();
   assert.ok(!verified.files.some((f) => f.sha256 === h));
+  assert.equal((await ticket()).state, "upload");
 });
 
 await check("tool plan: where the sets go, nothing saved", async () => {
   const p = await tool("plan", "--plan", PLAN);
   assert.equal(p.code, 0, p.out);
-  assert.match(p.out, /plan: 200 saved=false/);
-  assert.match(p.out, /29\.12 01 08b → .*\(production\) 2\/2 verified/);
+  assert.match(p.out, /plan: 200 saved=false sets=1/);
+  assert.match(p.out, /29\.12 01 08b → song \S+ \(production\) 2\/2 verified/);
   await sync();
   assert.equal(hoermixOf(await catalogOf(admin)).length, 0);
 });
@@ -209,8 +250,8 @@ let songId = "";
 await check("tool publish: both variants in the admin view, newest first, earlier versions marked", async () => {
   const p = await tool("publish", "--plan", PLAN);
   assert.equal(p.code, 0, p.out);
-  assert.match(p.out, /manifest: 200 saved=true|publish: 200 saved=true/);
-  assert.match(p.out, /sync: 200/);
+  assert.match(p.out, /publish: 200 saved=true sets=1/);
+  assert.match(p.out, /sync: 200 added=\d+ complete=\S+ warnings=\d+/);
   const cat = await catalogOf(admin);
   const hm = hoermixOf(cat);
   assert.equal(hm.length, 2);
@@ -261,11 +302,15 @@ await check("admin: plays, seeks past 3 MiB, downloads every byte", async () => 
   }
 });
 
-await check("tool check: download, seek and anonymous access for every published file", async () => {
+await check("tool check: download, seek and anonymous access for every published file; a planned file not published fails it", async () => {
   const c = await tool("check", "--plan", PLAN);
   assert.equal(c.code, 0, c.out);
   assert.match(c.out, /check: 2 ok, 0 failed, 0 planned file\(s\) not in the catalog/);
-  assert.match(c.out, /seek ok, anonymous 401, bucket n\/a, shared no/);
+  assert.match(c.out, /01-08b\/mit-orgel: download ok \(\d+ B\), seek ok, anonymous 401, bucket n\/a, shared no/);
+  const more = await tool("check", "--plan", PLAN2);
+  assert.equal(more.code, 1, more.out);
+  assert.match(more.out, /check: 2 ok, 0 failed, 1 planned file\(s\) not in the catalog/);
+  assert.match(more.out, /not published: 02-live2\/mit-orgel/);
 });
 
 let noteId = "";
@@ -312,6 +357,12 @@ await check("share and note survive a new import; a removed file leaves and come
   const s1 = await sync();
   assert.ok(s1.warnings.some((w) => /noch nicht geprüft/.test(w)), JSON.stringify(s1.warnings));
   assert.deepEqual(hoermixOf(await catalogOf(admin)).map((x) => x.entry.id), [big.id]);
+  // Publishing with a selected file not verified is refused; the list stays.
+  const early = await tool("publish", "--plan", PLAN);
+  assert.equal(early.code, 1, early.out);
+  assert.match(early.out, /not verified: 01-08b\/ohne-orgel/);
+  assert.match(early.out, /publish refused/);
+  assert.doesNotMatch(early.out, /saved=true/);
   // Uploaded and published again: the same version id, so its notes stay.
   assert.equal((await tool("upload", "--plan", PLAN)).code, 0);
   assert.equal((await tool("publish", "--plan", PLAN)).code, 0);
@@ -321,6 +372,52 @@ await check("share and note survive a new import; a removed file leaves and come
   assert.ok(fb.notes.some((x) => x.id === noteId && x.entryId === big.id));
   // The band still has exactly the shared one.
   assert.deepEqual(hoermixOf(await catalogOf(band)).map((x) => x.entry.id), [big.id]);
+});
+
+await check("publish merges: another set leaves the published one as it is", async () => {
+  // 02-live2 uploaded and published on its own: 01-08b stays in the list.
+  assert.equal((await tool("upload", "--plan", PLAN2, "--only", "02-live2")).code, 0);
+  const p = await tool("publish", "--plan", PLAN2, "--only", "02-live2");
+  assert.equal(p.code, 0, p.out);
+  assert.match(p.out, /publish: 200 saved=true sets=2/);
+  const ids = hoermixOf(await catalogOf(admin)).map((x) => x.entry.id);
+  assert.ok(ids.includes(big.id) && ids.includes(small.id) && ids.length === 3, JSON.stringify(ids));
+  // --replace: the selected sets become the whole list.
+  const r = await tool("publish", "--plan", PLAN, "--replace");
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /publish: 200 saved=true sets=1/);
+  assert.deepEqual(hoermixOf(await catalogOf(admin)).map((x) => x.entry.id).sort(), [big.id, small.id].sort());
+});
+
+await check("tool errors name no path or file: missing file, bad plan, wrong key", async () => {
+  const gone = join(WORK, "hoermix-gone-plan.json");
+  await writeFile(gone, JSON.stringify({ root: join(DIR, "Geheimordner"), sets: [{ key: "05-live2", variants: [{ key: "mit-orgel", label: "mit Orgel", file: "Geheimlied.mp3" }] }] }));
+  const a = await tool("upload", "--plan", gone);
+  assert.equal(a.code, 1);
+  assert.match(a.out, /hoermix: 05-live2\/mit-orgel: file unreadable/);
+  const broken = join(WORK, "hoermix-broken-plan.json");
+  await writeFile(broken, '{"root": "Geheimordner", "sets": [ Geheimlied');
+  const b = await tool("plan", "--plan", broken);
+  assert.equal(b.code, 1);
+  assert.match(b.out, /hoermix: plan file is not valid JSON/);
+  const named = join(WORK, "hoermix-named-plan.json");
+  await writeFile(named, JSON.stringify({ root: DIR, sets: [{ key: "geheimlied-live2", variants: [] }] }));
+  const c = await tool("upload", "--plan", named);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /key must be number and version only/);
+  const d = await tool("upload", "--plan", join(WORK, "Geheimordner", "nicht-da.json"));
+  assert.equal(d.code, 1);
+  assert.match(d.out, /hoermix: plan file unreadable/);
+});
+
+await check("tool output never names a title, a file, a path, a hash, a ticket or the password", async () => {
+  const all = outputs.join("\n");
+  assert.ok(outputs.length >= 15, String(outputs.length));
+  for (const secret of ["Testlied", "Zweitlied", "Geheim", ".mp3", "Orgel.", DIR, WORK, ADMIN_PW, sha(BIG).slice(0, 8), sha(SMALL).slice(0, 8), sha(THIRD).slice(0, 8)]) {
+    assert.ok(!all.includes(secret), `output contains ${secret === ADMIN_PW ? "the password" : JSON.stringify(secret)}`);
+  }
+  assert.doesNotMatch(all, /token|[0-9a-f]{32}-\d{13}/i);
+  assert.doesNotMatch(all, /[A-Za-z]:\\|\/Users\//);
 });
 
 console.log(results.join("\n"));

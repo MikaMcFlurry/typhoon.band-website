@@ -19,14 +19,20 @@ import {
   HM_MAX_BYTES,
   importHoermix,
   isHoermixSrc,
+  LIST_INVALID,
   okKey,
   parseManifest,
   parseOkName,
+  parseTicketId,
   readHoermix,
+  readManifest,
+  readVerified,
+  ticketKey,
   titleKey,
   verifiedFrom,
 } from "../src/lib/mixing/hoermix.ts";
-import { DirAudioStore, HoermixSource } from "../src/lib/mixing/audio-store.ts";
+import { assertPrivate, DirAudioStore, HoermixSource, rangeMatches, stagePath } from "../src/lib/mixing/audio-store.ts";
+import { hoermixAdmin, STALE_MS, TICKET_MS } from "../src/lib/mixing/hoermix-admin.ts";
 
 const ID_KEY = "test-id-key-0123456789abcdef0123456789";
 const OPTS = { folder: PLACEHOLDER_PRODUCTION, archiveDate: "29.12" };
@@ -67,6 +73,98 @@ function verifiedAll(manifest, except = []) {
   return v;
 }
 const hmEntries = (cat) => allEntries(cat).filter((x) => x.take.kind === "hoermix");
+
+/**
+ * Stand-in for the private Supabase bucket: refuses everything but its state
+ * while public or missing, and its signed upload URL behaves as Supabase's:
+ * one path, no overwrite, and still good for a new object at that path after
+ * the last one was moved or deleted (until it expires).
+ */
+class FakeAudio {
+  kind = "supabase";
+  bucket = "private";
+  files = new Map();
+  staged = new Map();
+  tokens = new Map();
+  now = () => AT;
+  async privacy() {
+    return this.bucket;
+  }
+  async ensure() {
+    if (this.bucket === "public") throw Error("Audio bucket is public");
+    const created = this.bucket === "missing";
+    this.bucket = "private";
+    return created ? "created" : "exists";
+  }
+  async stat(h) {
+    await assertPrivate(this);
+    const f = this.files.get(h);
+    return f ? { size: f.length } : null;
+  }
+  async read() {
+    throw Error("not used");
+  }
+  async digest(h) {
+    await assertPrivate(this);
+    const f = this.files.get(h);
+    return f ? { sha256: sha(f), size: f.length } : null;
+  }
+  async uploadTarget(tid) {
+    await assertPrivate(this);
+    const token = randomBytes(8).toString("hex");
+    this.tokens.set(token, tid);
+    return { kind: "supabase", url: "https://example.invalid", anonKey: "anon", bucket: "audio", path: stagePath(tid), token };
+  }
+  /** What the admin's tool does with the signed upload URL. */
+  upload(token, data) {
+    const tid = this.tokens.get(token);
+    if (!tid) return "denied";
+    if (this.staged.has(tid)) return "exists";
+    this.staged.set(tid, { data: Buffer.from(data), at: this.now() });
+    return "ok";
+  }
+  async digestStaged(tid) {
+    await assertPrivate(this);
+    const s = this.staged.get(tid);
+    return s ? { sha256: sha(s.data), size: s.data.length } : null;
+  }
+  async adopt(tid, h) {
+    await assertPrivate(this);
+    if (!this.files.has(h)) {
+      const s = this.staged.get(tid);
+      if (!s) throw Error("Storage move failed");
+      this.files.set(h, s.data);
+    }
+    this.staged.delete(tid);
+  }
+  async dropStaged(tids) {
+    for (const t of tids) this.staged.delete(t);
+  }
+  async listStaged() {
+    return [...this.staged].map(([tid, s]) => ({ tid, at: s.at }));
+  }
+  async remove(h) {
+    this.files.delete(h);
+  }
+  async usage() {
+    return { buckets: [] };
+  }
+}
+
+/** The admin's Hörmix actions on a stand-in store and bucket, with a clock. */
+function adminOf(audio = new FakeAudio(), store = new MemoryStore()) {
+  let clock = AT;
+  audio.now = () => clock;
+  const deps = { store, audio, loadCatalog: async () => null, idKey: async () => ID_KEY, now: () => clock };
+  return {
+    store,
+    audio,
+    call: (body) => hoermixAdmin(body, deps),
+    tick: (ms) => {
+      clock += ms;
+    },
+  };
+}
 
 test("manifest: valid sets are normalized, everything else is refused with its place", () => {
   const m = manifestOf({ sets: [set({ day: "29.12.", code: "03m", title: "  Örnek Şarkı ", song: "ornek-sarki", variants: [variant("orgel", "mit Orgel", "03M-Live-2.mp3")] })] });
@@ -237,7 +335,7 @@ test("import: a placed group stays in its song when a production group turns up 
   next.songs.push(fake("02", "29.12"), fake("36", "30.12"));
   const places = importHoermix(m, verifiedAll(m), ID_KEY, next, first);
   assert.equal(places.find((p) => p.code === "02").how, "kept");
-  assert.equal(places.find((p) => p.code === "36").how, "own");
+  assert.equal(places.find((p) => p.code === "36").how, "kept", "its own song stays too");
   assert.equal(hmEntries(next).find((x) => x.take.code === "Take A").song.id, home02);
   assert.equal(hmEntries(next).find((x) => x.take.code === "Take 1").song.id, home36);
   // Without the earlier catalog they would go to the new groups.
@@ -269,7 +367,7 @@ test("view: Hörmixe are hidden from the band until shared; earlier versions mar
   const av = a01.takes[0].entries[0];
   assert.equal(av.newest, true);
   assert.equal(av.superseded, undefined);
-  assert.equal(av.mix, "Hörmix (MP3) · nicht gemastert");
+  assert.equal(av.mix, "MP3 · nicht gemastert");
   assert.equal(av.main.sha256, sha("Testlied-08b.mp3"), "admin download can check the file");
   assert.equal(av.shared, false);
   const ap = a01.takes.find((t) => t.kind === "production").entries[0];
@@ -298,7 +396,42 @@ test("view: Hörmixe are hidden from the band until shared; earlier versions mar
   assert.ok(!band2.songs.some((s) => s.id === own.id));
 });
 
-test("sync: stored manifest and checks are imported; a broken manifest imports nothing and says so", async () => {
+test("import: a group keeps its song when the song key changes or its song is missing for a while", async () => {
+  const m = manifestOf();
+  const first = await build();
+  importHoermix(m, verifiedAll(m), ID_KEY, first);
+  const home02 = hmEntries(first).find((x) => x.take.code === "Take A").song.id;
+  const home36 = hmEntries(first).find((x) => x.take.code === "Take 1").song.id;
+  // Next import: the song of 02 is missing (its folder is away), and 36/38 got another song key.
+  const next = await build();
+  next.songs = next.songs.filter((s) => s.id !== home02);
+  const raw = sample();
+  raw.sets[3].song = "isikli-yol-neu";
+  raw.sets[4].song = "isikli-yol-neu";
+  const m2 = manifestOf(raw);
+  const places = importHoermix(m2, verifiedAll(m2), ID_KEY, next, first);
+  assert.deepEqual(places.filter((p) => ["02", "36", "38"].includes(p.code)).map((p) => p.how), ["kept", "kept", "kept"]);
+  const a = hmEntries(next).find((x) => x.take.code === "Take A");
+  assert.equal(a.song.id, home02, "notes stay under the same song");
+  assert.equal(a.song.code, "02");
+  assert.equal(a.song.src, `hm:keep:${home02}`);
+  const t1 = hmEntries(next).find((x) => x.take.code === "Take 1");
+  const t2 = hmEntries(next).find((x) => x.take.code === "Take 2");
+  assert.equal(t1.song.id, home36);
+  assert.equal(t2.song, t1.song, "one song, as before");
+  assert.equal(next.songs.filter((s) => s.id === home36).length, 1);
+  assert.equal(new Set(next.songs.map((s) => s.id)).size, next.songs.length, "no id twice");
+  // The song is back: the group goes into it again, the stand-in is gone.
+  const back = await build();
+  importHoermix(m2, verifiedAll(m2), ID_KEY, back, next);
+  const a2 = hmEntries(back).find((x) => x.take.code === "Take A");
+  assert.equal(a2.song.id, home02);
+  assert.ok(!a2.song.src.startsWith("hm:"));
+  assert.ok(!back.songs.some((s) => s.src.startsWith("hm:keep:")));
+  assert.equal(hmEntries(back).find((x) => x.take.code === "Take 1").song.id, home36);
+});
+
+test("sync: stored manifest and checks are imported; a broken list stops the sync and keeps the catalog", async () => {
   const store = new MemoryStore();
   const src = new PlaceholderSource();
   const m = manifestOf();
@@ -322,15 +455,46 @@ test("sync: stored manifest and checks are imported; a broken manifest imports n
   await putJSON(store, okKey(only.sha256, only.size, AT + 1000), { sha256: only.sha256, size: only.size, at: AT + 1000 });
   const r3 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS);
   assert.ok(!liveShares(r3.catalog, await shareDocs(store)).live.has(loc.entry.id));
-  // Broken manifest: no Hörmix, a clear warning, the rest unchanged.
-  await putJSON(store, HM_MANIFEST_KEY, { ...m, sets: [{ ...m.sets[0], code: "<x>" }] });
-  const hm = await readHoermix(store);
-  assert.equal(hm.manifest, null);
-  assert.match(hm.problem, /ungültig/);
+  // Broken list (a field or the JSON itself): the sync stops before saving,
+  // the last catalog stays with its Hörmixe and where they were.
+  const saved = await store.get("catalog.json");
+  for (const broken of [JSON.stringify({ ...m, sets: [{ ...m.sets[0], code: "<x>" }] }), '{"v":1,"sets":[', "null"]) {
+    await store.put(HM_MANIFEST_KEY, broken);
+    await assert.rejects(readHoermix(store), new RegExp(LIST_INVALID));
+    await assert.rejects(syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS), new RegExp(LIST_INVALID));
+    assert.deepEqual(await store.get("catalog.json"), saved, "catalog unchanged");
+  }
+  // A store that cannot read the list stops it too.
+  await putJSON(store, HM_MANIFEST_KEY, m);
+  const get = store.get.bind(store);
+  store.get = async (key) => {
+    if (key === HM_MANIFEST_KEY) throw Error("Storage read failed");
+    return get(key);
+  };
+  await assert.rejects(syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS), /Storage read failed/);
+  store.get = get;
+  assert.deepEqual(await store.get("catalog.json"), saved);
   const r4 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS);
-  assert.equal(hmEntries(r4.catalog).length, 0);
-  assert.equal(r4.catalog.warnings[0], "Hörmix-Liste ungültig – keine Hörmixe eingelesen.");
-  assert.equal(allEntries(r4.catalog).length, allEntries(r0.catalog).length);
+  assert.deepEqual(hmEntries(r4.catalog).map((x) => x.entry.code), ["08b mit Orgel"]);
+  assert.equal(allEntries(r4.catalog).length, allEntries(r0.catalog).length + 1);
+});
+
+test("sync: a public or missing audio bucket stops a sync with Hörmixe; without any, the rest syncs", async () => {
+  const store = new MemoryStore();
+  const src = new PlaceholderSource();
+  const audio = new FakeAudio();
+  const r0 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS, audio);
+  const saved = await store.get("catalog.json");
+  await putJSON(store, HM_MANIFEST_KEY, manifestOf());
+  audio.bucket = "public";
+  await assert.rejects(syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS, audio), /Audio bucket is public/);
+  audio.bucket = "missing";
+  await assert.rejects(syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS, audio), /Audio bucket missing/);
+  assert.deepEqual(await store.get("catalog.json"), saved);
+  await store.del([HM_MANIFEST_KEY]);
+  audio.bucket = "public";
+  const r1 = await syncCatalog(store, src, PLACEHOLDER_ROOT, ID_KEY, OPTS, audio);
+  assert.deepEqual(r1.catalog.songs, r0.catalog.songs);
 });
 
 test("sync: a store that cannot list the checks stops the sync and keeps the catalog", async () => {
@@ -370,29 +534,47 @@ test("source: hm: ids are read from the audio store only, all else from the fold
   assert.deepEqual(calls, [["hm", a, { start: 0, end: 1 }], ["audio", "drive-id"], ["list", "f"]]);
 });
 
-test("local audio store: one-use ticket, exact size, never over an existing file", async () => {
+test("local audio store: one-use token for one staging path, exact size, moved to its place only by the server", async () => {
   const root = await mkdtemp(join(tmpdir(), "hm-"));
   try {
     const store = new DirAudioStore(root);
     const data = randomBytes(300_000);
     const h = sha(data);
+    const tid = randomBytes(16).toString("hex");
     const stream = (buf) => new Blob([buf]).stream();
-    const t1 = await store.uploadTarget(h, data.length);
+    const t1 = await store.uploadTarget(tid, data.length);
     assert.equal(t1.kind, "local");
-    assert.equal(t1.path, `/api/mixing/hoermix-upload/${h}`);
-    assert.equal(await store.acceptUpload(h, "wrong-token", stream(data)), "denied");
-    assert.equal(await store.acceptUpload(h, t1.token, stream(data.subarray(1))), "size", "one byte short");
-    assert.equal(await store.stat(h), null);
-    assert.equal(await store.acceptUpload(h, t1.token, stream(data)), "denied", "ticket used up");
-    const t2 = await store.uploadTarget(h, data.length);
-    assert.equal(await store.acceptUpload(h, t2.token, stream(Buffer.concat([data, Buffer.from("x")]))), "size", "one byte too many");
-    const t3 = await store.uploadTarget(h, data.length);
-    assert.equal(await store.acceptUpload(h, t3.token, stream(data)), "ok");
+    assert.equal(t1.path, `/api/mixing/hoermix-upload/${tid}`);
+    assert.equal(await store.acceptUpload(tid, "wrong-token", stream(data)), "denied");
+    assert.equal(await store.acceptUpload(randomBytes(16).toString("hex"), t1.token, stream(data)), "denied", "another path");
+    assert.equal(await store.acceptUpload(tid, t1.token, stream(data.subarray(1))), "size", "one byte short");
+    assert.equal(await store.digestStaged(tid), null);
+    assert.equal(await store.acceptUpload(tid, t1.token, stream(data)), "denied", "token used up");
+    // One ticket per upload id; a file id is no upload id.
+    const tidB = randomBytes(16).toString("hex");
+    const tB = await store.uploadTarget(tidB, data.length);
+    await assert.rejects(store.uploadTarget(tidB, data.length));
+    assert.equal(await store.acceptUpload(tidB, tB.token, stream(Buffer.concat([data, Buffer.from("x")]))), "size", "one byte too many");
+    // The upload lands in staging only.
+    const t3 = await store.uploadTarget(tid, data.length);
+    assert.equal(await store.acceptUpload(tid, t3.token, stream(data)), "ok");
+    assert.equal(await store.stat(h), null, "not in its place before the server's check");
+    assert.deepEqual(await store.digestStaged(tid), { sha256: h, size: data.length });
+    const t4 = await store.uploadTarget(tid, data.length);
+    assert.equal(await store.acceptUpload(tid, t4.token, stream(randomBytes(data.length))), "exists", "no overwrite of a staged upload");
+    assert.deepEqual(await store.digestStaged(tid), { sha256: h, size: data.length });
+    assert.deepEqual((await store.listStaged()).map((x) => x.tid), [tid]);
+    await store.adopt(tid, h);
     assert.deepEqual(await store.stat(h), { size: data.length });
     assert.deepEqual(await store.digest(h), { sha256: h, size: data.length });
-    const t4 = await store.uploadTarget(h, data.length);
-    assert.equal(await store.acceptUpload(h, t4.token, stream(randomBytes(data.length))), "exists");
-    assert.deepEqual(await store.digest(h), { sha256: h, size: data.length }, "unchanged");
+    assert.equal(await store.digestStaged(tid), null, "staging object gone");
+    // A second upload of the same file: the one in its place stays.
+    const tid2 = randomBytes(16).toString("hex");
+    const t5 = await store.uploadTarget(tid2, data.length);
+    assert.equal(await store.acceptUpload(tid2, t5.token, stream(data)), "ok");
+    await store.adopt(tid2, h);
+    assert.deepEqual(await store.digest(h), { sha256: h, size: data.length });
+    assert.deepEqual(await store.listStaged(), []);
     const part = await store.read(h, { start: 200_000, end: 299_999 });
     assert.equal(part.status, 206);
     assert.equal(part.total, data.length);
@@ -400,12 +582,223 @@ test("local audio store: one-use ticket, exact size, never over an existing file
     assert.equal(part.modified % 1000, 0);
     await assert.rejects(store.read(h, { start: 400_000, end: 400_001 }));
     assert.deepEqual((await store.usage()).buckets[0], { name: "local", public: false, files: 1, bytes: data.length, complete: true });
-    assert.deepEqual((await readdir(join(root, "h"))).filter((n) => n.endsWith(".tmp")), []);
+    assert.deepEqual((await readdir(join(root, "u"))).filter((n) => n.endsWith(".tmp")), []);
     await store.remove(h);
     assert.equal(await store.stat(h), null);
     assert.equal(await store.digest(h), null);
     await assert.rejects(store.uploadTarget("../x", 1));
+    await assert.rejects(store.uploadTarget(h, 1));
+    await assert.rejects(store.adopt("../x", h));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("range check: a 206 answer must be exactly the part asked for", () => {
+  assert.ok(rangeMatches({ start: 0, end: 99 }, { start: 0, end: 99, total: 1000 }));
+  assert.ok(rangeMatches({ start: 900, end: 2000 }, { start: 900, end: 999, total: 1000 }), "cut at the end of the file");
+  assert.ok(!rangeMatches({ start: 100, end: 199 }, { start: 0, end: 99, total: 1000 }), "another part");
+  assert.ok(!rangeMatches({ start: 0, end: 99 }, { start: 0, end: 50, total: 1000 }), "short");
+  assert.ok(!rangeMatches({ start: 0, end: 99 }, { start: 0, end: 199, total: 1000 }), "long");
+  assert.ok(!rangeMatches({ start: 0, end: 99 }, { start: 0, end: 99, total: 0 }));
+});
+
+test("admin: a ticket is checked once; uploads go to a staging object, never to the file's place", async () => {
+  const a = adminOf();
+  const data = randomBytes(5000);
+  const h = sha(data);
+  const t = await a.call({ action: "ticket", sha256: h, size: data.length });
+  assert.equal(t.status, 200);
+  assert.equal(t.body.state, "upload");
+  const { tid, exp } = parseTicketId(t.body.ticket);
+  assert.equal(exp, AT + TICKET_MS);
+  assert.equal(t.body.target.path, `u/${tid}.mp3`);
+  assert.ok(!t.body.ticket.includes(h) && !t.body.target.path.includes(h));
+  assert.equal(a.audio.upload(t.body.target.token, data), "ok");
+  assert.equal(a.audio.upload(t.body.target.token, data), "exists", "no overwrite of a staged upload");
+  const v = await a.call({ action: "verify", sha256: h, size: data.length, ticket: t.body.ticket });
+  assert.equal(v.status, 200, JSON.stringify(v.body));
+  assert.ok(a.audio.files.get(h).equals(data));
+  assert.equal(a.audio.staged.size, 0);
+  assert.equal(await a.store.get(ticketKey(t.body.ticket)), null, "ticket used up");
+  assert.deepEqual([...(await readVerified(a.store)).keys()], [h]);
+  // The signed URL still writes its path (as Supabase's does until it expires):
+  // that object is never checked, never moved, and swept later.
+  assert.equal(a.audio.upload(t.body.target.token, randomBytes(5000)), "ok");
+  const again = await a.call({ action: "verify", sha256: h, size: data.length, ticket: t.body.ticket });
+  assert.equal(again.status, 422);
+  assert.equal(again.body.reason, "ticket");
+  assert.ok(a.audio.files.get(h).equals(data), "the checked file is untouched");
+  assert.equal((await a.call({ action: "ticket", sha256: h, size: data.length })).body.state, "verified");
+  a.tick(STALE_MS + 1);
+  const other = await a.call({ action: "ticket", sha256: sha("other"), size: 10 });
+  assert.equal(other.body.state, "upload");
+  assert.ok(!a.audio.staged.has(tid), "swept: no live ticket for it");
+  assert.ok(a.audio.files.get(h).equals(data));
+});
+
+test("admin: wrong bytes, wrong size, another file's ticket, an expired or altered ticket are all refused", async () => {
+  const a = adminOf();
+  const data = randomBytes(5000);
+  const h = sha(data);
+  const ticket = async () => (await a.call({ action: "ticket", sha256: h, size: data.length })).body;
+  const verify = (t, of = h, size = data.length) => a.call({ action: "verify", sha256: of, size, ticket: t });
+  const reason = async (p) => {
+    const r = await p;
+    assert.equal(r.status, 422, JSON.stringify(r.body));
+    return r.body.reason;
+  };
+  // Same size, other bytes.
+  let t = await ticket();
+  const swapped = Buffer.from(data);
+  swapped[10] ^= 1;
+  a.audio.upload(t.target.token, swapped);
+  assert.equal(await reason(verify(t.ticket)), "hash");
+  assert.equal(a.audio.staged.size, 0, "dropped");
+  assert.equal(await reason(verify(t.ticket)), "ticket", "checked once");
+  // Short.
+  t = await ticket();
+  a.audio.upload(t.target.token, data.subarray(1));
+  assert.equal(await reason(verify(t.ticket)), "size");
+  // Nothing uploaded.
+  t = await ticket();
+  assert.equal(await reason(verify(t.ticket)), "missing");
+  // The right bytes under a ticket for another file (or size) do not count, and use it up.
+  t = await ticket();
+  a.audio.upload(t.target.token, data);
+  assert.equal(await reason(verify(t.ticket, sha("x"))), "ticket");
+  assert.equal(await reason(verify(t.ticket)), "ticket");
+  t = await ticket();
+  a.audio.upload(t.target.token, data);
+  assert.equal(await reason(verify(t.ticket, h, data.length + 1)), "ticket");
+  // Expired.
+  t = await ticket();
+  a.audio.upload(t.target.token, data);
+  a.tick(TICKET_MS + 1);
+  assert.equal(await reason(verify(t.ticket)), "ticket");
+  // Another expiry written into the id: another record, none there.
+  t = await ticket();
+  a.audio.upload(t.target.token, data);
+  const { tid, exp } = parseTicketId(t.ticket);
+  assert.equal(await reason(verify(`${tid}-${exp + 1}`)), "ticket");
+  assert.equal((await a.call({ action: "verify", sha256: h, size: data.length, ticket: "../x" })).status, 400);
+  assert.equal(a.audio.files.size, 0, "nothing reached a file's place");
+  assert.equal((await readVerified(a.store)).size, 0);
+  // The real ticket is still good.
+  assert.equal((await verify(t.ticket)).status, 200);
+  assert.ok(a.audio.files.get(h).equals(data));
+});
+
+test("admin: a check without a ticket leaves no stale check behind", async () => {
+  const a = adminOf();
+  const data = randomBytes(4000);
+  const h = sha(data);
+  const verify = (size = data.length) => a.call({ action: "verify", sha256: h, size });
+  // In its place (an earlier upload whose check did not finish): checked and recorded.
+  a.audio.files.set(h, data);
+  assert.equal((await verify()).status, 200);
+  assert.ok((await readVerified(a.store)).has(h));
+  // Then replaced by other bytes: the check and the object go.
+  a.audio.files.set(h, randomBytes(4000));
+  const r = await verify();
+  assert.equal(r.body.reason, "hash");
+  assert.equal((await readVerified(a.store)).size, 0);
+  assert.equal(a.audio.files.size, 0);
+  // Gone from the bucket: the check goes too.
+  a.audio.files.set(h, data);
+  assert.equal((await verify()).status, 200);
+  a.audio.files.delete(h);
+  assert.equal((await verify()).body.reason, "missing");
+  assert.equal((await readVerified(a.store)).size, 0);
+  // Only the announced size is wrong: the file stays, nothing is recorded.
+  a.audio.files.set(h, data);
+  assert.equal((await verify(data.length + 1)).body.reason, "size");
+  assert.ok(a.audio.files.has(h));
+  assert.equal((await readVerified(a.store)).size, 0);
+  // A ticket for a file in its place without a check: "uploaded", the stale check is gone.
+  await putJSON(a.store, okKey(h, 1, AT), { sha256: h, size: 1, at: AT });
+  assert.equal((await a.call({ action: "ticket", sha256: h, size: data.length })).body.state, "uploaded");
+  assert.equal((await readVerified(a.store)).size, 0);
+});
+
+test("admin: a public or missing bucket stops every upload, check, listing and publish; status says so", async () => {
+  const a = adminOf();
+  const h = sha("x");
+  const m = sample();
+  a.audio.bucket = "public";
+  for (const body of [
+    { action: "ticket", sha256: h, size: 10 },
+    { action: "verify", sha256: h, size: 10 },
+    { action: "verify", sha256: h, size: 10, ticket: `${"a".repeat(32)}-${AT + 1}` },
+    { action: "verified" },
+    { action: "plan", manifest: m },
+    { action: "manifest", manifest: m },
+    { action: "prepare" },
+  ])
+    await assert.rejects(a.call(body), /Audio bucket is public/, body.action);
+  const s = await a.call({ action: "status" });
+  assert.equal(s.status, 200);
+  assert.equal(s.body.bucket, "public");
+  assert.equal(await a.store.get(HM_MANIFEST_KEY), null);
+  a.audio.bucket = "missing";
+  await assert.rejects(a.call({ action: "verified" }), /Audio bucket missing/);
+  assert.equal((await a.call({ action: "status" })).body.bucket, "missing");
+  // "prepare" and a ticket set up a missing bucket, as a private one.
+  assert.equal((await a.call({ action: "prepare" })).body.bucket, "created");
+  assert.equal(a.audio.bucket, "private");
+  const t = await a.call({ action: "ticket", sha256: h, size: 10 });
+  assert.equal(t.body.state, "upload");
+  // Made public between upload and check: the check refuses, nothing moves.
+  a.audio.upload(t.body.target.token, Buffer.from("0123456789"));
+  a.audio.bucket = "public";
+  await assert.rejects(a.call({ action: "verify", sha256: h, size: 10, ticket: t.body.ticket }), /public/);
+  assert.equal(a.audio.files.size, 0);
+  // Deleting a file works whatever the state.
+  assert.equal((await a.call({ action: "remove", sha256: h })).status, 200);
+});
+
+test("admin: publishing changes only the sets given; a broken stored list takes a full replace", async () => {
+  const a = adminOf();
+  const m = sample();
+  const saved = async () => (await readManifest(a.store)).sets.map((s) => `${s.code}|${s.take ?? ""}`);
+  const r1 = await a.call({ action: "manifest", manifest: { sets: [m.sets[0], m.sets[1]] } });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.saved, true);
+  assert.equal(r1.body.sets, 2);
+  assert.ok(!JSON.stringify(r1.body.placements).includes("Testlied"), "placements carry no title");
+  const r2 = await a.call({ action: "manifest", manifest: { sets: [m.sets[2]] } });
+  assert.equal(r2.body.sets, 3);
+  assert.deepEqual((await saved()).sort(), ["01|", "02|Take A", "03|"]);
+  // A new upload of a stored set replaces it, once.
+  const changed = structuredClone(m.sets[0]);
+  changed.variants = [variant("orgel", "mit Orgel", "Testlied-08b-neu.mp3")];
+  assert.equal((await a.call({ action: "manifest", manifest: { sets: [changed] } })).body.sets, 3);
+  const s01 = (await readManifest(a.store)).sets.find((s) => s.code === "01");
+  assert.deepEqual(s01.variants.map((v) => v.sha256), [sha("Testlied-08b-neu.mp3")]);
+  // plan: the merged result, nothing saved.
+  const p = await a.call({ action: "plan", manifest: { sets: [m.sets[3]] } });
+  assert.equal(p.body.saved, false);
+  assert.equal(p.body.sets, 4);
+  assert.equal((await saved()).length, 3);
+  // A merge that would repeat a file of another stored set is refused.
+  const dup = structuredClone(m.sets[3]);
+  dup.variants = [{ ...dup.variants[0], sha256: sha("02A-Live-2.mp3") }];
+  assert.equal((await a.call({ action: "manifest", manifest: { sets: [dup] } })).status, 400);
+  assert.equal((await saved()).length, 3);
+  // replace: exactly the sets given.
+  const r4 = await a.call({ action: "manifest", manifest: { sets: [m.sets[3]] }, mode: "replace" });
+  assert.equal(r4.body.sets, 1);
+  assert.deepEqual(await saved(), ["36|Take 1"]);
+  // A broken stored list: no merge into it, status says so, a replace repairs it.
+  await a.store.put(HM_MANIFEST_KEY, '{"sets": [');
+  const r5 = await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] } });
+  assert.equal(r5.status, 409);
+  assert.match(r5.body.error, /--replace/);
+  const st = await a.call({ action: "status" });
+  assert.equal(st.body.manifest, null);
+  assert.match(st.body.problem, /ungültig/);
+  const r6 = await a.call({ action: "manifest", manifest: { sets: [m.sets[0]] }, mode: "replace" });
+  assert.equal(r6.status, 200);
+  assert.deepEqual(await saved(), ["01|"]);
+  assert.equal((await a.call({ action: "status" })).body.problem, null);
 });

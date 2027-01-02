@@ -72,7 +72,8 @@ async function overflow(page) {
     assert((await versions.getByRole("button", { name: "08b mit Orgel", exact: true }).getAttribute("aria-pressed")) === "true", "08b mit Orgel not selected");
     await versions.getByRole("button", { name: "08b ohne Orgel", exact: true }).waitFor();
     await panel.getByText("Neueste Hörfassung", { exact: true }).waitFor();
-    await panel.getByText("Hörmix (MP3) · nicht gemastert", { exact: true }).waitFor();
+    await panel.getByText("MP3 · nicht gemastert", { exact: true }).waitFor();
+    await panel.getByText(/Vor dem Mastering, nicht pegelgleich/).waitFor();
     await shot(page, "admin-desktop");
   });
   await check("admin: plays and seeks past the first 3 MiB", async () => {
@@ -93,7 +94,7 @@ async function overflow(page) {
   });
   await check("admin: download is complete and checked (size and sha256)", async () => {
     const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), panel.getByRole("button", { name: "Herunterladen" }).click()]);
-    assert(/\(Hörmix, nicht gemastert\)\.mp3$/.test(dl.suggestedFilename()), "file name " + dl.suggestedFilename());
+    assert(/ 08b mit Orgel Aufnahme \d.* \(Hörmix, nicht gemastert\)\.mp3$/.test(dl.suggestedFilename()), "file name " + dl.suggestedFilename());
     const file = path.join(OUT, "download.mp3");
     await dl.saveAs(file);
     const got = readFileSync(file);
@@ -119,6 +120,13 @@ async function overflow(page) {
     const o = await overflow(page);
     assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w} ${o.bad.join(" | ")}`);
     await shot(page, "admin-phone");
+  });
+  await check("admin small phone (320 px): no sideways overflow", async () => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.waitForTimeout(300);
+    const o = await overflow(page);
+    assert(o.scroll <= o.w && o.bad.length === 0, `overflow ${o.scroll}>${o.w} ${o.bad.join(" | ")}`);
+    await shot(page, "admin-phone-320");
   });
   await ctx.close();
 }

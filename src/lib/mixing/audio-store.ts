@@ -9,14 +9,18 @@ import { HM_MAX_BYTES, HM_SRC, isHoermixSrc, SHA_RE } from "./hoermix.ts";
 import type { AudioChunk, Source, SourceListing } from "./types.ts";
 
 // Private storage for uploaded Hörmix files (see hoermix.ts). Objects are
-// content-addressed ("h/<sha256>.mp3") and never overwritten. Production uses
-// a private Supabase bucket of its own (audio-supabase.ts); local runs and
-// tests use a directory. Nothing here hands out a link that plays or
-// downloads a file: reads go through the auth-checked audio route only.
+// content-addressed ("h/<sha256>.mp3") and written by the server only: the
+// admin's tool uploads each file to a staging object of its own ("u/<upload
+// id>.mp3", one ticket, one path), and the server moves it to its place only
+// after hashing it in full. Production uses a private Supabase bucket of its
+// own (audio-supabase.ts); local runs and tests use a directory. Nothing here
+// hands out a link that plays or downloads a file: reads go through the
+// auth-checked audio route only.
 
 export type Usage = { buckets: { name: string; public: boolean; files: number; bytes: number; complete: boolean }[] };
+export type Privacy = "private" | "public" | "missing";
 
-/** Where the admin's tool sends the bytes of one file (valid once, for one path). */
+/** Where the admin's tool sends the bytes of one file (one staging path). */
 export type UploadTarget =
   | { kind: "supabase"; url: string; anonKey: string; bucket: string; path: string; token: string }
   | { kind: "local"; path: string; token: string };
@@ -25,21 +29,54 @@ export interface AudioStore {
   readonly kind: "supabase" | "dir";
   /** Ready for uploads: creates the private bucket once, never changes an existing one. */
   ensure(): Promise<"created" | "exists">;
+  /** Is the bucket there and private? (read fresh; a private answer may be reused for a minute) */
+  privacy(): Promise<Privacy>;
   /** Size of the stored object, or null. */
   stat(sha: string): Promise<{ size: number } | null>;
   /** Inclusive byte range. */
   read(sha: string, range: { start: number; end: number } | null, signal?: AbortSignal): Promise<AudioChunk>;
   /** sha256 and byte count of the stored object, read in full; null when missing. */
   digest(sha: string, signal?: AbortSignal): Promise<{ sha256: string; size: number } | null>;
-  uploadTarget(sha: string, size: number): Promise<UploadTarget>;
+  /** Upload target for the staging object of one upload id (never the file's own place). */
+  uploadTarget(tid: string, size: number): Promise<UploadTarget>;
+  /** sha256 and byte count of a staged upload, read in full; null when missing. */
+  digestStaged(tid: string, signal?: AbortSignal): Promise<{ sha256: string; size: number } | null>;
+  /** Move a checked staged upload to its place; when the file is there already, that one stays. */
+  adopt(tid: string, sha: string): Promise<void>;
+  /** Delete staged uploads (missing ones are fine). */
+  dropStaged(tids: string[]): Promise<void>;
+  /** The staged uploads and when they were written. */
+  listStaged(): Promise<{ tid: string; at: number }[]>;
   remove(sha: string): Promise<void>;
   usage(): Promise<Usage>;
 }
+
+export const TID_RE = /^[0-9a-f]{32}$/;
 
 export const objectPath = (sha: string) => {
   if (!SHA_RE.test(sha)) throw Error("Invalid audio id");
   return `h/${sha}.mp3`;
 };
+
+export const stagePath = (tid: string) => {
+  if (!TID_RE.test(tid)) throw Error("Invalid upload id");
+  return `u/${tid}.mp3`;
+};
+
+/**
+ * Stops everything that would store, check, import or play a Hörmix while
+ * the audio bucket is public or missing.
+ */
+export async function assertPrivate(audio: AudioStore) {
+  const p = await audio.privacy();
+  if (p === "public") throw Error("Audio bucket is public");
+  if (p === "missing") throw Error("Audio bucket missing");
+}
+
+/** Is a 206 answer exactly the part that was asked for? */
+export function rangeMatches(range: { start: number; end: number }, got: { start: number; end: number; total: number }) {
+  return got.total > 0 && got.start === range.start && got.end === Math.min(range.end, got.total - 1) && got.end >= got.start;
+}
 
 /**
  * The catalog's source with Hörmix files on top: ids "hm:<sha256>" are read
@@ -78,6 +115,15 @@ export class HoermixSource implements Source {
 type Ticket = { hash: string; size: number; exp: number };
 const TICKET_MS = 2 * 60 * 60 * 1000;
 
+async function hashOf(path: string) {
+  try {
+    const data = await readFile(path);
+    return { sha256: createHash("sha256").update(data).digest("hex"), size: data.length };
+  } catch {
+    return null;
+  }
+}
+
 export class DirAudioStore implements AudioStore {
   readonly kind = "dir" as const;
   private readonly root: string;
@@ -90,14 +136,23 @@ export class DirAudioStore implements AudioStore {
     return join(this.root, ...objectPath(sha).split("/"));
   }
 
-  private ticketFile(sha: string) {
-    return join(this.root, "tickets", `${objectPath(sha).slice(2, -4)}.json`);
+  private staged(tid: string) {
+    return join(this.root, ...stagePath(tid).split("/"));
+  }
+
+  private ticketFile(tid: string) {
+    return join(this.root, "tickets", `${stagePath(tid).slice(2, -4)}.json`);
   }
 
   async ensure() {
     await mkdir(join(this.root, "h"), { recursive: true });
+    await mkdir(join(this.root, "u"), { recursive: true });
     await mkdir(join(this.root, "tickets"), { recursive: true });
     return "exists" as const;
+  }
+
+  async privacy(): Promise<Privacy> {
+    return "private";
   }
 
   async stat(sha: string) {
@@ -128,40 +183,39 @@ export class DirAudioStore implements AudioStore {
     }
   }
 
-  async digest(sha: string) {
-    try {
-      const data = await readFile(this.file(sha));
-      return { sha256: createHash("sha256").update(data).digest("hex"), size: data.length };
-    } catch {
-      return null;
-    }
+  digest(sha: string) {
+    return hashOf(this.file(sha));
   }
 
-  async uploadTarget(sha: string, size: number): Promise<UploadTarget> {
+  digestStaged(tid: string) {
+    return hashOf(this.staged(tid));
+  }
+
+  async uploadTarget(tid: string, size: number): Promise<UploadTarget> {
     await this.ensure();
     const token = randomBytes(24).toString("base64url");
     const ticket: Ticket = { hash: createHash("sha256").update(token).digest("hex"), size, exp: Date.now() + TICKET_MS };
-    await writeFile(this.ticketFile(sha), JSON.stringify(ticket));
-    return { kind: "local", path: `/api/mixing/hoermix-upload/${sha}`, token };
+    await writeFile(this.ticketFile(tid), JSON.stringify(ticket), { flag: "wx" });
+    return { kind: "local", path: `/api/mixing/hoermix-upload/${tid}`, token };
   }
 
   /**
    * The local stand-in for a signed upload URL: the ticket's token, once,
-   * only for its path and size, never over an existing object.
+   * only for its staging path and size, never over an existing object.
    */
-  async acceptUpload(sha: string, token: string, body: ReadableStream<Uint8Array>): Promise<"ok" | "denied" | "exists" | "size"> {
+  async acceptUpload(tid: string, token: string, body: ReadableStream<Uint8Array>): Promise<"ok" | "denied" | "exists" | "size"> {
     let ticket: Ticket | null = null;
     try {
-      ticket = JSON.parse(await readFile(this.ticketFile(sha), "utf8")) as Ticket;
+      ticket = JSON.parse(await readFile(this.ticketFile(tid), "utf8")) as Ticket;
     } catch {
       return "denied";
     }
     const given = createHash("sha256").update(token).digest();
     const want = Buffer.from(ticket.hash, "hex");
     if (want.length !== given.length || !timingSafeEqual(want, given) || Date.now() > ticket.exp) return "denied";
-    await rm(this.ticketFile(sha), { force: true });
-    if (await this.stat(sha)) return "exists";
-    const tmp = `${this.file(sha)}.${randomBytes(6).toString("hex")}.tmp`;
+    await rm(this.ticketFile(tid), { force: true });
+    const dest = this.staged(tid);
+    const tmp = `${dest}.${randomBytes(6).toString("hex")}.tmp`;
     let count = 0;
     const limit = ticket.size;
     try {
@@ -177,7 +231,7 @@ export class DirAudioStore implements AudioStore {
       );
       if (count !== limit) return "size";
       try {
-        await link(tmp, this.file(sha));
+        await link(tmp, dest);
       } catch {
         return "exists";
       }
@@ -187,6 +241,41 @@ export class DirAudioStore implements AudioStore {
     } finally {
       await rm(tmp, { force: true });
     }
+  }
+
+  async adopt(tid: string, sha: string) {
+    const from = this.staged(tid);
+    try {
+      await link(from, this.file(sha));
+    } catch (e) {
+      // Already in its place (the same bytes: it is content-addressed).
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw Error("Storage move failed");
+    }
+    await rm(from, { force: true });
+  }
+
+  async dropStaged(tids: string[]) {
+    for (const tid of tids) await rm(this.staged(tid), { force: true });
+  }
+
+  async listStaged() {
+    const out: { tid: string; at: number }[] = [];
+    let names: string[] = [];
+    try {
+      names = await readdir(join(this.root, "u"));
+    } catch {
+      return out;
+    }
+    for (const name of names) {
+      const tid = name.slice(0, -4);
+      if (!name.endsWith(".mp3") || !TID_RE.test(tid)) continue;
+      try {
+        out.push({ tid, at: (await stat(join(this.root, "u", name))).mtimeMs });
+      } catch {
+        // gone in the meantime
+      }
+    }
+    return out;
   }
 
   async remove(sha: string) {

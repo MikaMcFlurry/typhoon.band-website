@@ -502,38 +502,68 @@ Finished listening exports of a recording day ("Live-2", "08b", with and without
 organ) are MP3s on the studio PC, not in Drive. They are uploaded straight into a
 **private** audio bucket of the same Supabase project (`mix-audio`, created once by the
 admin's `prepare`: `public: false`, 40 MiB per file, `audio/mpeg` only; an existing
-bucket is never changed, and a public one stops everything). No storage policies, no
-public or signed read links: every read goes through the auth-checked audio route,
-like the Drive files, so login, share, binding and feedback work unchanged.
+bucket is never changed). No storage policies, no public or signed read links: every
+read goes through the auth-checked audio route, like the Drive files, so login, share,
+binding and feedback work unchanged.
+
+The bucket's state is read fresh before anything stores, checks, lists, publishes,
+imports or plays a Hörmix (a "private" answer is reused for one minute). Public or
+missing: all of that stops with a clear error (409), the sync keeps the last catalog,
+and `status` says which it is. `status` and `remove` work in any state.
 
 Upload, from the studio PC with `tools/mixing-hoermix/hoermix.mjs` (admin session):
 
-1. `ticket` – the server hands out a one-use signed upload URL for exactly the path
-   `h/<sha256>.mp3` (no overwrite). The bytes go from the PC to the bucket; they never
-   pass through Vercel.
-2. `verify` – the server reads the stored object back in full and hashes it. Only
-   when sha256 and size are the announced ones does it write the check
-   `hoermix/ok/<sha>-<size>-<time>.json` into the private store; otherwise it deletes
-   the object.
+1. `ticket` – the server stores a ticket record (file, size, expiry; 2 h) under a
+   fresh random upload id and hands out a signed upload URL for that id's staging
+   object `u/<upload id>.mp3` only (no overwrite), never for a file's own place. The
+   bytes go from the PC to the bucket; they never pass through Vercel.
+2. `verify` with the ticket – the server consumes the ticket record first (a ticket is
+   checked once, whatever the outcome), reads the staged object in full and hashes it.
+   Only when sha256 and size are the announced ones does it move the object to
+   `h/<sha256>.mp3` and write the check `hoermix/ok/<sha>-<size>-<time>.json` into the
+   private store. The staging object is deleted either way. A signed upload URL stays
+   usable until it expires, but what it writes after its ticket is used is never
+   checked or moved; staging objects without a live ticket are swept (after 10 min) on
+   the next `ticket`.
+   `verify` without a ticket re-checks a file already in its place; a missing or other
+   file takes its check (and the object) with it.
 3. `publish` – a small list (`config/hoermix.json`: day, number, title, take, version,
    newest, note, variants with sha256, size and name) is checked field by field and
-   saved; then the catalog is read in again. Only verified files are imported.
+   merged into the stored one: a set of the same day, number, take and version is
+   replaced, every other stored set stays (`--replace`: the given sets become the whole
+   list). `publish` refuses while a selected file is not verified. Then the catalog is
+   read in again. Only verified files are imported.
+
+A stored list that is not valid (broken JSON or a field) stops the sync before
+anything is saved: the last catalog stays with its Hörmixe. `status` says so, and
+only a `publish --replace` repairs it.
 
 Each set becomes a group ("Hörmix 08b · Aufnahme 29.12.") in front of the song that
 has the production group of the same day and number, else the main song with the same
 number and title, else a song of its own (sets with the same `song` key share one).
 Once placed, a group stays in its song (notes are stored per song) unless the list
-sets `join`. Entry ids depend on day, number, take, version and variant, not on the
-file: a replaced file keeps the notes of its version, but an earlier share no longer
-fits (new fingerprint). Nothing is shared by the import. A song with a newest Hörmix
-marks its other versions as "Frühere Fassung" (display only; for a band member only
-once that Hörmix is shared with them).
+sets `join`: also when its `song` key changes or its song is missing from an import
+(then a song of its own with the same id, number and name stands in until it is back).
+Entry ids depend on day, number, take, version and variant, not on the file: a
+replaced file keeps the notes of its version, but an earlier share no longer fits (new
+fingerprint). Nothing is shared by the import. A song with a newest Hörmix marks its
+other versions as "Frühere Fassung" (display only; for a band member only once that
+Hörmix is shared with them).
 
 The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts through
-the audio route and saves it only when size and sha256 match the check.
+the audio route and saves it only when size and sha256 match the check. A 206 answer
+from the bucket must be exactly the part asked for, or the read fails.
+
+The tool prints no titles, file names, paths, hashes, tickets or tokens: each file is
+named by its set and variant key (`01-08b/mit-orgel`), each server refusal by a fixed
+reason (`ticket`, `missing`, `size`, `hash`), and unexpected errors by their kind only.
+`check` fails when a planned file is not in the catalog, when the bucket is not
+private, or when a direct read of the bucket without the service key is not refused
+(also when the answer is unclear).
 
 Local runs use `MIXING_AUDIO_DIR` (a folder) and a local upload stand-in
-(`PUT /api/mixing/hoermix-upload/<sha>`, one-use ticket, 404 on Vercel).
+(`PUT /api/mixing/hoermix-upload/<upload id>`, one-use token for one staging path,
+404 on Vercel).
 
 ## Feedback and export
 
@@ -614,7 +644,8 @@ Tests:
 
   Both test files refuse to run against non-localhost URLs.
 - Hörmixe: `tests/mixing-hoermix.test.mjs` (list checks, placement, visibility, local
-  audio store); the `hoermix` stage of the local check runs the real tool against a
+  audio store, admin actions against a stand-in bucket: one-use tickets, private
+  bucket, merge and replace, broken list); the `hoermix` stage of the local check runs the real tool against a
   local server (`tests/mixing-hoermix-e2e.mjs`: upload, swapped file refused, import,
   band access, seek past 3 MiB, full download, timestamp note, share and unshare) and
   then the browser view (`tests/mixing-hoermix-ui.mjs`). The test MP3s are silent
@@ -625,7 +656,7 @@ Tests:
 | | |
 |---|---|
 | `src/app/mixing/` | page, layout (noindex, own root layout), UI components, `mixing.css`; `_ui/stems/` is the multitrack player (`engine.ts` audio engine, `useStems.ts`, `StemPanel.tsx`) |
-| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production,hoermix}`, `hoermix-upload/[sha]` (local only) |
-| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter), `hoermix.ts` (Hörmix list and import), `audio-store.ts` / `audio-supabase.ts` (private audio bucket) |
+| `src/app/api/mixing/` | `session`, `catalog`, `audio/[fileId]`, `info/[entryId]`, `feedback`, `setup`, `admin/{share,sync,notes,export,song,access,production,hoermix}`, `hoermix-upload/[tid]` (local only) |
+| `src/lib/mixing/` | access/sessions, store (file, memory, Supabase), Drive and placeholder sources, importer (incl. `Spuren.json`), production-mix import (`production.ts`), catalog, feedback, views, HTTP guards, `mp3.ts` (frame scanner), `loudness.ts` (BS.1770 meter), `hoermix.ts` (Hörmix list and import), `hoermix-admin.ts` (the admin's Hörmix actions), `audio-store.ts` / `audio-supabase.ts` (private audio bucket) |
 | `tools/mixing-hoermix/` | upload tool for Hörmix exports (run on the studio PC) |
 | `src/middleware.ts` | passes `/mixing` through without locale redirect; adds noindex and no-store headers |
