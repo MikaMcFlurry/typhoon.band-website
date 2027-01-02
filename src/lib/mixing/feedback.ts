@@ -1,6 +1,7 @@
 import { isOpaqueId, token } from "./crypto.ts";
+import { markAt } from "./marks.ts";
 import { arrange, type SongOrder } from "./order.ts";
-import { recTake } from "./recname.ts";
+import { isComparisonTake, recTake } from "./recname.ts";
 import { getJSON, putJSON, type Store } from "./store.ts";
 import {
   NOTE_CATEGORIES,
@@ -15,6 +16,7 @@ import {
   type RatingEvent,
   type Session,
   type StatusEvent,
+  type TimeMark,
 } from "./types.ts";
 
 // Feedback is an append-only log of small immutable files per song,
@@ -265,12 +267,21 @@ export function acceptedRows(
 ): ExportRow[] {
   // Where each version is shown: under its song of the song order (with the
   // recording), or under its stored song.
-  const place = new Map<string, { song: string; code: string; take: string; version: string; num: number }>();
+  const place = new Map<string, { song: string; code: string; take: string; version: string; num: number; marks?: TimeMark[] }>();
   for (const song of arrange(catalog, order)) {
     const name = `${song.code} – ${song.ordered ? song.title : (titles[song.id] ?? song.label)}`;
     for (const { take, rec } of song.takes) {
+      // A Hörvergleich's own label already says so ("Hörvergleich · Aufnahme 29.12.").
       const kind =
-        take.kind === "production" ? `Produktionsmix · ${take.label}` : take.kind === "hoermix" ? `Hörmix · ${take.label}` : take.code ? `Take ${take.code}` : "";
+        take.kind === "production"
+          ? `Produktionsmix · ${take.label}`
+          : isComparisonTake(take)
+            ? take.label
+            : take.kind === "hoermix"
+              ? `Hörmix · ${take.label}`
+              : take.code
+                ? `Take ${take.code}`
+                : "";
       // Under a recording: what the take holds, never the recording twice (the same words as the panel).
       const inRec = rec
         ? recTake(
@@ -280,7 +291,8 @@ export function acceptedRows(
           )
         : null;
       const takeName = rec && inRec ? [`Aufnahme ${rec.label}`, inRec.kind, inRec.sub].filter(Boolean).join(" · ") : kind;
-      for (const e of take.entries) place.set(e.id, { song: name, code: song.code, take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999 });
+      for (const e of take.entries)
+        place.set(e.id, { song: name, code: song.code, take: takeName, version: `${e.code} – ${e.label}`, num: e.num ?? 999, marks: e.marks });
     }
   }
   const rows: (ExportRow & { sort: string })[] = [];
@@ -291,11 +303,13 @@ export function acceptedRows(
       if (ev.t !== "note" || statuses.get(ev.id)?.status !== "akzeptiert") continue;
       const found = place.get(ev.entryId);
       if (!found) continue;
+      // In a comparison the time also says which version was playing ("0:31 · 09").
+      const mark = markAt(found.marks, ev.pos);
       rows.push({
         song: found.song,
         take: found.take,
         version: found.version,
-        time: fmtTime(ev.pos),
+        time: mark ? `${fmtTime(ev.pos)} · ${mark.label}` : fmtTime(ev.pos),
         category: ev.cat ?? "",
         text: ev.text,
         by: ev.by,

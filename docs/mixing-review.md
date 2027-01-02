@@ -567,6 +567,37 @@ fingerprint). Nothing is shared by the import. A song with a newest Hörmix mark
 other versions as "Frühere Fassung" (display only; for a band member only once that
 Hörmix is shared with them).
 
+Two optional set kinds, for listening side by side without replacing anything:
+
+- `candidate: true` – a new version to compare ("Neu zum Vergleich · noch nicht
+  bewerbungsfertig"). It never marks others as earlier and is never marked earlier
+  itself; the newest set stays the current Hörmix ("Aktuelle Hörfassung") and keeps
+  opening first. It cannot be `newest` at the same time.
+- `kind: "vergleich"` – a Hörvergleich: each variant is one passage with several
+  versions played one after the other, equally loud and not mastered, with `marks`
+  (2–8 starts in seconds, the first at 0, rising, at most one hour, labels of up to
+  24 letters; rounded to 0.1 s). Every passage needs its marks. It is no version:
+  not `newest`, not `candidate`, never "Frühere Fassung", and `marks` are refused
+  anywhere else. The panel calls the variants "Ausschnitte" (the take chip says how
+  many, the song list counts the Hörvergleich once) and shows one button per version
+  (jump and play; a jump made while the file is still loading wins over the place
+  carried from the version before), the starts on the seek bar and which version
+  plays now: its button is filled and marked ▶, and the player line starts with
+  "Jetzt 09 · …" so a narrow screen never cuts it off. Choosing another passage
+  starts it at 0:00; a time from another file (also the tracks' position) is not
+  carried into or out of a comparison. There are no stars for a passage: a note with a time says which
+  version was playing ("0:19 · 09"), in the panel, in the admin's list of notes
+  ("Hörvergleich …") and in the export, counted to 0.1 s like the stored place, so
+  it names the same version before and after saving. A place taken at one version
+  is dropped when the listener jumps to another before writing anything. A note
+  draft (text, place and category) stays with the version or passage it was started on and
+  comes back there; it never moves to another timeline. Its place goes (the text
+  stays) when that version comes back with other audio or other version starts.
+  A save answered late clears the draft only as it was sent; what was written in
+  the meantime stays. The admin can download a
+  comparison like a Hörmix ("… (Hörvergleich, nicht gemastert).mp3"). Entry ids and
+  share fingerprints do not depend on these fields.
+
 The admin can download a whole Hörmix: the browser fetches it in 3 MiB parts through
 the audio route and saves it only when size and sha256 match the check. A 206 answer
 from the bucket must be exactly the part asked for, or the read fails.
@@ -605,7 +636,8 @@ ratings and notes are not touched, nothing is moved or migrated: notes stay per 
 song (`fb/<songId>/…`), every take of the view names the stored song it belongs to,
 and the feedback of a song of the order is read from all of its stored songs
 (`GET /api/mixing/feedback?song=<id>,<id>`, at most 16 per request: the page asks in
-groups, one after another, and a closed panel asks for no further group; the server reads at most 4 logs at a time, for a band member
+groups, one after another, and a closed panel asks for no further group, also not
+after a rating or note answered once it is closed; the server reads at most 4 logs at a time, for a band member
 only those with a version shared right now, and the share documents 16 at a time). A
 panel shows only the notes of its own versions, also to
 the admin (a stored song's log may hold notes on a take shown under another song).
@@ -616,14 +648,17 @@ the ordered songs by number, under each its recording days; two takes or parts o
 day ("Take A", "Teil B", "Schluss") stand under that day, side by side where they fit,
 a source without a day under
 "ohne Datum". Within a recording: the mix versions (called "Bisherige Versionen" once a
-production mix or Hörmix follows them), the production mix, then the Hörmixe, the
-newest last. A chip names what the take holds and, for a song of several takes, the
+production mix or Hörmix follows them), the production mix, then the Hörmixe: earlier
+ones, the current one ("Aktueller Hörmix"), a new one to compare ("Neu zum
+Vergleich"), then the comparisons ("Hörvergleich"). A chip names what the take holds
+and, for a song of several takes, the
 take unless the recording already says it; never the recording twice. Two recordings
 of one song never share day and part. A song opens on its latest recording with a day
 (its newest Hörmix, else its production mix, else its current version); on a phone
 an opened song of the order moves to the top of the screen in one jump, 12 px below
 the edge (/mixing has no fixed site header, so the site's header space does not apply;
-without an order the list behaves as before). With more than one recording the
+without an order the list behaves as before). A jump from the admin note list to its
+place is, with or without an order, the same single jump to 12 px below the edge. With more than one recording the
 version heading, the player line, the rating, the note and the A/B button name it
 (the A/B button whenever two versions of different recordings would otherwise read
 alike, such as two production mixes of one code or "Take A · V01" on two days). The admin note list names a Hörmix take
@@ -732,8 +767,10 @@ Tests:
   audio store, admin actions against a stand-in bucket: one-use tickets, private
   bucket, merge and replace, broken list); the `hoermix` stage of the local check runs the real tool against a
   local server (`tests/mixing-hoermix-e2e.mjs`: upload, swapped file refused, import,
-  band access, seek past 3 MiB, full download, timestamp note, share and unshare) and
-  then the browser view (`tests/mixing-hoermix-ui.mjs`). The test MP3s are silent
+  band access, seek past 3 MiB, full download, timestamp note, share and unshare, a
+  new version to compare and a comparison with the version in the export) and then
+  the browser view (`tests/mixing-hoermix-ui.mjs`, also: jump marks, the playing
+  version, no stars, comparison download). The test MP3s are silent
   frames made by the test.
 
 ## Files

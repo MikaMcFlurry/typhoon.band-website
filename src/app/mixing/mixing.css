@@ -574,6 +574,32 @@
   background: var(--gaffer);
   pointer-events: none;
 }
+/* Where a version of a comparison starts: a line across the track, apart
+   from the notes (short, above it). */
+.mx-tick-mark {
+  top: 12px;
+  height: 20px;
+  background: var(--chalk);
+}
+/* The version of a comparison playing now: filled (neutral, pink stays for
+   the chosen file) and marked with a play sign, not by colour alone. */
+.mx-chip-mark[aria-current="true"] {
+  background: var(--chalk);
+  border-color: var(--chalk);
+  color: var(--on-tape);
+}
+.mx-chip-mark[aria-current="true"] .mx-chip-sub {
+  opacity: 1;
+}
+/* The play sign keeps its place on every version button, so a button never
+   grows (and the row never re-wraps) when its version starts playing. */
+.mx-chip-mark .mx-mark-name::before {
+  content: "\25b6\00a0";
+  visibility: hidden;
+}
+.mx-chip-mark[aria-current="true"] .mx-mark-name::before {
+  visibility: visible;
+}
 
 .mx-details > summary {
   min-height: 44px;

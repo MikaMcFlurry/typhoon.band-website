@@ -24,6 +24,7 @@ export function mixLabel(entry: CatEntry): string {
   if (main.role === "master") return "Master";
   // The take button already says "Hörmix"; the badge only adds what is new.
   if (entry.kind === "hoermix") return "MP3 · nicht gemastert";
+  if (entry.kind === "comparison" && main.src.startsWith(HM_SRC)) return "MP3 · gleich laut · nicht gemastert";
   // Production mixes: say what the file is called, nothing more.
   if (entry.kind === "production") return /Hörmix$/.test(main.label) ? "Hörmix (MP3)" : "Hörkopie (MP3)";
   if (main.role === "hoerkopie") return "Hörkopie des Masters";
@@ -101,6 +102,8 @@ function entryView(
     stems: stemsView(entry, stems, admin, shared.get(entry.id)),
   };
   if (entry.kind === "hoermix" && entry.newest) out.newest = true;
+  if (entry.kind === "hoermix" && entry.candidate) out.candidate = true;
+  if (entry.marks?.length) out.marks = entry.marks.map((m) => ({ at: m.at, label: m.label }));
   if (superseded) out.superseded = true;
   if (admin) {
     out.shared = shared.has(entry.id);
@@ -130,8 +133,9 @@ export function catalogView(
     // when that Hörmix is shared with them.
     const group = (t: ArrangedTake) => t.rec?.key ?? "";
     const withNewest = new Set(song.takes.filter((t) => t.take.kind === "hoermix" && t.take.entries.some((e) => e.newest && visible(e))).map(group));
+    // A new version to compare is newer than the newest one, not earlier.
     const superseded = (t: ArrangedTake, e: CatEntry) =>
-      withNewest.has(group(t)) && !(e.kind === "hoermix" && e.newest) && e.kind !== "comparison" && e.kind !== "loose";
+      withNewest.has(group(t)) && !(e.kind === "hoermix" && (e.newest || e.candidate)) && e.kind !== "comparison" && e.kind !== "loose";
     const takes: ClientTake[] = song.takes
       .map((t) => ({
         id: t.take.id,

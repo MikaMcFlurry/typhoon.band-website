@@ -19,6 +19,9 @@ export function ownParts(label: string, recLabel: string): string[] {
     .filter((p) => p && !p.startsWith("Aufnahme ") && !rec.has(p));
 }
 
+/** A Hörvergleich: a Hörmix take of comparison passages only (with or without a recording above it). */
+export const isComparisonTake = (t: NamedTake) => t.kind === "hoermix" && t.entries.length > 0 && t.entries.every((e) => e.kind === "comparison");
+
 const isMain = (t: NamedTake) => t.kind !== "production" && t.kind !== "hoermix" && t.code !== "A/B" && !t.entries.every((e) => e.kind === "loose");
 
 /**
@@ -28,6 +31,9 @@ const isMain = (t: NamedTake) => t.kind !== "production" && t.kind !== "hoermix"
  */
 export function recTake(t: NamedTake, recLabel: string, inRec: readonly NamedTake[]): { kind: string; sub: string | null } {
   if (t.kind === "production") return { kind: "Produktionsmix", sub: null };
+  // A Hörvergleich holds passages of several versions, not a Hörmix of its own.
+  if (isComparisonTake(t))
+    return { kind: "Hörvergleich", sub: ownParts(t.label, recLabel).filter((p) => p !== "Hörvergleich").join(" · ") || null };
   if (t.kind === "hoermix") return { kind: "Hörmix", sub: ownParts(t.label, recLabel).join(" · ") || null };
   if (t.code === "A/B") return { kind: "A/B-Vergleich", sub: null };
   if (!isMain(t)) return { kind: "Lose Dateien", sub: null };
